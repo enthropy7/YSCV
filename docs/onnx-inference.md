@@ -25,6 +25,8 @@ CPU inference is fully optimized by default:
 - **SIMD**: NEON (aarch64), AVX (x86_64), SSE (x86) — runtime detected, no flags needed
 - **BLAS**: Accelerate (macOS) or OpenBLAS (Linux) for matmul and standard conv
 
+When building a source model modified by `quantize_weights_int4`, select `OptimizationLevel::Disabled` to preserve its DequantizeLinear nodes and quantized initializers. An optimized build may constant-fold all-constant dequantization back into f32 weights.
+
 No special configuration required. Just build with `--release`.
 
 For kernel-level details (fused Conv paths, asm vs intrinsics, and CPU

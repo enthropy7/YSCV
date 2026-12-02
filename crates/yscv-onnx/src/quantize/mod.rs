@@ -45,7 +45,9 @@ use crate::loader::{OnnxAttribute, OnnxModel, OnnxNode};
 ///
 /// The resulting model produces the same outputs as the original at reduced
 /// precision. The packing happens in the initializers; during execution the
-/// DequantizeLinear nodes unpack values back to f32.
+/// DequantizeLinear nodes unpack values back to f32. Build the quantized source
+/// with [`crate::OptimizationLevel::Disabled`] to preserve those nodes and
+/// initializers; an optimized build may constant-fold them back to f32.
 pub fn quantize_weights_int4(model: &mut OnnxModel) -> Result<(), OnnxError> {
     // Collect names of weight initializers that are referenced as conv/matmul
     // weight inputs (skip biases, norms, etc. which are small).

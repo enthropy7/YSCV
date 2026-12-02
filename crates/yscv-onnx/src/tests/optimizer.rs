@@ -762,6 +762,33 @@ fn fuse_conv_relu_merges_pair() {
     assert_eq!(lowered.outputs, vec!["y".to_string()]);
 }
 
+#[test]
+fn optimize_fuses_conv_hardswish_with_typed_ops() {
+    let nodes = vec![
+        onnx::NodeProto {
+            op_type: Some("Conv".into()),
+            name: Some("conv0".into()),
+            input: vec!["x".into(), "w".into()],
+            output: vec!["conv_out".into()],
+            ..Default::default()
+        },
+        onnx::NodeProto {
+            op_type: Some("HardSwish".into()),
+            name: Some("hardswish0".into()),
+            input: vec!["conv_out".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        },
+    ];
+    let bytes = build_minimal_onnx_model(nodes, vec![], vec!["x", "w"], vec!["y"]);
+
+    let model = optimized_model(&bytes);
+
+    assert_eq!(model.nodes.len(), 1);
+    assert_eq!(model.nodes[0].op_type, crate::OnnxOp::ConvHardSwish);
+    assert_eq!(model.nodes[0].outputs, ["y"]);
+}
+
 /// The fusion rewrites the producer's output in place, so it must decline when
 /// anything else reads that intermediate — otherwise the other reader would
 /// observe post-activation values.

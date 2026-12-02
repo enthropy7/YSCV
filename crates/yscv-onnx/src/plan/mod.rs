@@ -84,7 +84,32 @@ pub(crate) fn build_executable(
     if optimization_level == OptimizationLevel::Enabled {
         crate::optimizer::optimize_ir(&mut graph)?;
     }
-    build_executable_from_graph(graph, model.packed_int4_weights.clone())
+    let executable = build_executable_from_graph(graph, model.packed_int4_weights.clone())?;
+
+    if optimization_level == OptimizationLevel::Enabled
+        && std::env::var("YSCV_NCHWC").as_deref() == Ok("on")
+    {
+        let stats = crate::optimizer::analyze_nchwc_nodes(&executable.nodes);
+        eprintln!(
+            "[yscv-onnx] NCHWc stats: capable={}/{} chains={} max_chain={} mean_chain={:.2}",
+            stats.capable_nodes,
+            stats.total_nodes,
+            stats.chain_count,
+            stats.max_chain_len,
+            stats.mean_chain_len,
+        );
+        if !stats.op_types_capable.is_empty() {
+            let top: Vec<String> = stats
+                .op_types_capable
+                .iter()
+                .take(5)
+                .map(|(op, n)| format!("{op}:{n}"))
+                .collect();
+            eprintln!("[yscv-onnx] NCHWc top ops: {}", top.join(" "));
+        }
+    }
+
+    Ok(executable)
 }
 
 pub(crate) fn build_executable_from_graph(
@@ -106,27 +131,6 @@ pub(crate) fn build_executable_from_graph(
         packed_int4_weights,
         runtime_index,
     };
-
-    if std::env::var("YSCV_NCHWC").as_deref() == Ok("on") {
-        let stats = crate::optimizer::analyze_nchwc_nodes(&executable.nodes);
-        eprintln!(
-            "[yscv-onnx] NCHWc stats: capable={}/{} chains={} max_chain={} mean_chain={:.2}",
-            stats.capable_nodes,
-            stats.total_nodes,
-            stats.chain_count,
-            stats.max_chain_len,
-            stats.mean_chain_len,
-        );
-        if !stats.op_types_capable.is_empty() {
-            let top: Vec<String> = stats
-                .op_types_capable
-                .iter()
-                .take(5)
-                .map(|(op, n)| format!("{op}:{n}"))
-                .collect();
-            eprintln!("[yscv-onnx] NCHWc top ops: {}", top.join(" "));
-        }
-    }
 
     Ok(executable)
 }
