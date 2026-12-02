@@ -43,19 +43,25 @@ and PN produces a pair of stick signals in [-1, 1].
 camera intrinsics into a ray, rotated into NED by the mount pitch and the
 body attitude, and filtered by a 6-state KF `[los, los_rate]`. The law is
 proportional navigation `a = N·Vc·(Ω × los)` — an acceleration in m/s²,
-perpendicular to the LOS, with the navigation constant adaptive in [2, 5] and
-the closing velocity from the range EKF, plus a standoff term
-`standoff_kp·(los_y, los_z)`: PN reacts to LOS rotation only, so a held
-pointing offset at a small closing rate would command nothing. No intercept
-point is computed: PN nulls the LOS rotation, which is itself the lead.
-Closer than 4 m a terminal PID takes over; acceleration clamps are
-asymmetric vertically (NED z is down). The flight envelope and the standoff
-gain are caller-owned via `NedFlight` (`Default` is the reference tuning);
-the per-deployment input is the camera calibration (`Cam`) beside
+perpendicular to the LOS, with the navigation constant adaptive in [2, 5] —
+plus a standoff drive over the full unit LOS,
+`standoff_kp·(los − v/closing_speed)`: at rest it is the LOS itself, so the
+platform is driven along it; it fades as the dead-reckoned velocity (the
+integral of the issued command, decayed for drag) reaches the reference
+closing speed, turns into braking above it and opposes any velocity
+component off the LOS. PN's closing velocity is the range EKF's estimate, at
+least the dead-reckoned speed along the LOS. No intercept point is computed:
+PN nulls the LOS rotation, which is itself the lead. Closer than 4 m a
+terminal PID takes over the lateral axes while the standoff drive keeps the
+forward one; acceleration clamps are asymmetric vertically (NED z is down).
+The flight envelope, the standoff gain and the reference closing speed are
+caller-owned via `NedFlight` (`Default` is the reference tuning); the
+per-deployment input is the camera calibration (`Cam`) beside
 `GuidanceConfig`.
 
 ## Tests
 
-97 tests covering track lifecycle, assignment, Kalman prediction, Re-ID
+101 tests covering track lifecycle, assignment, Kalman prediction, Re-ID
 matching, and the guidance laws (LOS/range filters, PN geometry and lead
-direction, terminal-PID handover, clamps, coasting, reset).
+direction, velocity-referenced standoff, terminal-PID handover, clamps,
+coasting, reset).

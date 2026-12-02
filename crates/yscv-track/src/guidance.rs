@@ -407,10 +407,18 @@ const INTERCEPT_KP: f32 = 40.0;
 const INTERCEPT_KI: f32 = 0.1;
 const INTERCEPT_KD: f32 = 0.01;
 const INTERCEPT_INT_LIMIT: f32 = 2.0;
-/// reference standoff pointing-error gain, m/s² per rad of lateral LOS
-/// offset: PN reacts to LOS rotation only, so a held offset at a small
-/// closing rate commands next to nothing
+/// reference standoff pointing-error gain, m/s² per unit of LOS offset minus
+/// dead-reckoned velocity over the reference speed: PN reacts to LOS
+/// rotation only, so a held offset at a small closing rate commands next to
+/// nothing
 const STANDOFF_KP: f32 = 2.5;
+/// reference closing speed, m/s: the standoff term is `kp·(los - v/v_ref)` —
+/// at rest the unit LOS itself, fading as the velocity reaches the reference
+/// and turning into braking above it
+const CLOSING_SPEED: f32 = 3.0;
+/// time constant of the velocity decay in the dead reckoning, s: drag, so
+/// the estimate does not run away from the real speed
+const DRAG_TAU: f32 = 10.0;
 const EPS: f32 = 1e-6;
 
 /// Flight envelope and knobs the caller owns; `Default` is the reference
@@ -424,9 +432,12 @@ pub struct NedFlight {
     pub max_lat_acc: f32,
     pub max_up_acc: f32,
     pub max_down_acc: f32,
-    /// standoff pointing-error gain: PN reacts to LOS rotation only, so a
-    /// held offset at a small closing rate commands next to nothing
+    /// standoff pointing-error gain, m/s² per unit of LOS offset minus
+    /// dead-reckoned velocity over the reference closing speed
     pub standoff_kp: f32,
+    /// reference closing speed, m/s; the standoff term is zero once the
+    /// velocity sits on the LOS at this speed
+    pub closing_speed: f32,
 }
 
 impl Default for NedFlight {
@@ -438,6 +449,7 @@ impl Default for NedFlight {
             max_up_acc: MAX_UP_ACC,
             max_down_acc: MAX_DOWN_ACC,
             standoff_kp: STANDOFF_KP,
+            closing_speed: CLOSING_SPEED,
         }
     }
 }
@@ -541,6 +553,19 @@ pub fn pn_accel(los: [f32; 3], los_rate: [f32; 3], n: f32, vc: f32) -> [f32; 3] 
     ]
 }
 
+/// Standoff pointing error referenced to the dead-reckoned velocity,
+/// `kp·(los - v/v_ref)`: at rest the unit LOS itself, a drive along the LOS;
+/// zero once the velocity sits on the LOS at the reference speed; braking
+/// above it and opposing any velocity component off the LOS.
+pub fn standoff_drive(los: [f32; 3], vel: [f32; 3], kp: f32, v_ref: f32) -> [f32; 3] {
+    let v_ref = v_ref.max(VC_MIN);
+    [
+        kp * (los[0] - vel[0] / v_ref),
+        kp * (los[1] - vel[1] / v_ref),
+        kp * (los[2] - vel[2] / v_ref),
+    ]
+}
+
 /// 6-state LOS filter in NED: `x = [los_x, los_y, los_z, rate_x, rate_y, rate_z]`,
 /// measurement is the LOS unit vector, H = [I₃|0]; range and closing velocity
 /// come from the shared [`RangeKf`].
@@ -557,6 +582,8 @@ pub struct NedGuidance {
     n: f32,
     int_y: f32,
     int_z: f32,
+    /// dead-reckoned velocity, m/s: the integral of the issued command
+    vel: [f32; 3],
     last_t: Option<Instant>,
 }
 
@@ -574,6 +601,7 @@ impl NedGuidance {
             n: flight.n_max,
             int_y: 0.0,
             int_z: 0.0,
+            vel: [0.0; 3],
             last_t: None,
         }
     }
@@ -586,6 +614,7 @@ impl NedGuidance {
         self.n = self.fl.n_max;
         self.int_y = 0.0;
         self.int_z = 0.0;
+        self.vel = [0.0; 3];
         self.last_t = None;
     }
 
@@ -633,7 +662,7 @@ impl NedGuidance {
         } else {
             (0.0, 0.0)
         };
-        let vc = self.closing_velocity(z_dot);
+        let vc = self.closing_velocity(z_dot, los);
 
         let omega = cross(los, self.rate());
         // steady LOS -> raise the gain, a maneuvering target -> lower it
@@ -648,15 +677,9 @@ impl NedGuidance {
         } else {
             (self.standoff_accel(los, vc), false)
         };
-
-        NedOut {
-            accel_ned: self.clamp_accel(accel),
-            los_ned: los,
-            range_m: range,
-            v_closing: vc,
-            intercept,
-            n: self.n,
-        }
+        let out = self.clamped(accel, range, vc, intercept);
+        self.integrate(out.accel_ned, dt);
+        out
     }
 
     /// Coasting on a lost target: both filters predicted forward, PN on the
@@ -683,17 +706,12 @@ impl NedGuidance {
         } else {
             (0.0, 0.0)
         };
-        let vc = self.closing_velocity(z_dot);
+        let vc = self.closing_velocity(z_dot, los);
 
         let accel = self.standoff_accel(los, vc);
-        NedOut {
-            accel_ned: self.clamp_accel(accel),
-            los_ned: los,
-            range_m: range,
-            v_closing: vc,
-            intercept: false,
-            n: self.n,
-        }
+        let out = self.clamped(accel, range, vc, false);
+        self.integrate(out.accel_ned, dt);
+        out
     }
 
     fn predict(&mut self, dt: f32) {
@@ -729,33 +747,47 @@ impl NedGuidance {
         }
     }
 
-    fn closing_velocity(&self, z_dot: f32) -> f32 {
-        if self.rng_ready {
-            (-z_dot).clamp(VC_MIN, VC_MAX)
-        } else {
-            VC_NOMINAL
-        }
+    /// PN's closing velocity: the range filter's estimate, at least the
+    /// dead-reckoned speed along the LOS, so the lead scales with the speed
+    /// the law itself commands
+    fn closing_velocity(&self, z_dot: f32, los: [f32; 3]) -> f32 {
+        let along = self.vel[0] * los[0] + self.vel[1] * los[1] + self.vel[2] * los[2];
+        let from_range = if self.rng_ready { -z_dot } else { VC_NOMINAL };
+        from_range.max(along).clamp(VC_MIN, VC_MAX)
     }
 
-    /// PN plus the standoff term on the lateral LOS
+    /// PN plus the standoff drive
     fn standoff_accel(&self, los: [f32; 3], vc: f32) -> [f32; 3] {
         let mut a = pn_accel(los, self.rate(), self.n, vc);
-        a[1] += self.fl.standoff_kp * los[1];
-        a[2] += self.fl.standoff_kp * los[2];
+        for (a, d) in a.iter_mut().zip(self.drive(los)) {
+            *a += d;
+        }
         a
     }
 
+    fn drive(&self, los: [f32; 3]) -> [f32; 3] {
+        standoff_drive(los, self.vel, self.fl.standoff_kp, self.fl.closing_speed)
+    }
+
     /// Terminal law: PID on the lateral LOS error (y/z of the unit LOS, with
-    /// the target dead ahead), rate states of the KF as its derivative.
+    /// the target dead ahead), rate states of the KF as its derivative; the
+    /// standoff drive still carries the forward channel.
     fn intercept_accel(&mut self, los: [f32; 3], dt: f32) -> [f32; 3] {
         let e = [los[1], los[2]];
         integrate_axis(&mut self.int_y, e[0], INTERCEPT_KI, INTERCEPT_INT_LIMIT, dt);
         integrate_axis(&mut self.int_z, e[1], INTERCEPT_KI, INTERCEPT_INT_LIMIT, dt);
         [
-            0.0,
+            self.drive(los)[0],
             INTERCEPT_KP * e[0] + self.int_y + INTERCEPT_KD * self.kf.x[4],
             INTERCEPT_KP * e[1] + self.int_z + INTERCEPT_KD * self.kf.x[5],
         ]
+    }
+
+    /// the issued command builds the dead-reckoned velocity; drag decays it
+    fn integrate(&mut self, a: [f32; 3], dt: f32) {
+        for (v, a) in self.vel.iter_mut().zip(a) {
+            *v += (a - *v / DRAG_TAU) * dt;
+        }
     }
 
     fn clamp_accel(&self, acc: [f32; 3]) -> [f32; 3] {
@@ -766,17 +798,33 @@ impl NedGuidance {
         ]
     }
 
+    fn clamped(&self, accel: [f32; 3], range: f32, vc: f32, intercept: bool) -> NedOut {
+        NedOut {
+            accel_ned: self.clamp_accel(accel),
+            los_ned: self.state_los(),
+            range_m: range,
+            v_closing: vc,
+            intercept,
+            n: self.n,
+        }
+    }
+
+    fn state_los(&self) -> [f32; 3] {
+        normalize3([self.kf.x[0], self.kf.x[1], self.kf.x[2]])
+    }
+
     /// Output for the early-return paths: current state, zero acceleration.
     fn output(&self) -> NedOut {
+        let los = self.state_los();
         NedOut {
             accel_ned: [0.0; 3],
-            los_ned: normalize3([self.kf.x[0], self.kf.x[1], self.kf.x[2]]),
+            los_ned: los,
             range_m: if self.rng_ready {
                 self.rng.x[0].max(Z_MIN)
             } else {
                 0.0
             },
-            v_closing: self.closing_velocity(0.0),
+            v_closing: self.closing_velocity(0.0, los),
             intercept: false,
             n: self.n,
         }
@@ -1163,18 +1211,55 @@ mod tests {
     }
 
     #[test]
-    fn ned_stationary_target_settles_to_zero_accel() {
+    fn ned_stationary_target_is_approached_at_the_reference_speed() {
         let mut g = ned_guidance();
-        for _ in 0..30 {
+        g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        std::thread::sleep(Duration::from_millis(STEP_MS));
+        let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        assert!(out.accel_ned[0] > 2.4, "at rest: the LOS itself {out:?}");
+        // ~1.6 s of commands: the dead-reckoned speed nears the reference, so
+        // the drive fades and PN's closing velocity follows that speed
+        for _ in 0..200 {
             g.step(320.0, 240.0, 0.1, ATT, 0.0);
             std::thread::sleep(Duration::from_millis(STEP_MS));
         }
         let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        assert!(out.accel_ned[0] > 0.3 && out.accel_ned[0] < 1.5, "{out:?}");
+        assert!(out.v_closing > 2.0, "dead-reckoned closing speed: {out:?}");
         assert!(
-            out.accel_ned.iter().all(|v| v.abs() < 0.5),
-            "stationary target must not be chased: {:?}",
+            out.accel_ned[1].abs() < 0.1 && out.accel_ned[2].abs() < 0.1,
+            "dead ahead: no lateral command: {:?}",
             out.accel_ned
         );
+    }
+
+    #[test]
+    fn standoff_drive_follows_the_los_and_fades_with_speed() {
+        let los = [0.8, 0.6, 0.0];
+        let at_rest = standoff_drive(los, [0.0; 3], 2.5, 3.0);
+        assert!(
+            (at_rest[0] - 2.0).abs() < 1e-5 && (at_rest[1] - 1.5).abs() < 1e-5,
+            "{at_rest:?}"
+        );
+        // on the LOS at the reference speed: nothing left to command
+        let v = [los[0] * 3.0, los[1] * 3.0, 0.0];
+        assert!(
+            standoff_drive(los, v, 2.5, 3.0)
+                .iter()
+                .all(|a| a.abs() < 1e-5)
+        );
+        // twice the reference speed along the LOS: full braking
+        let v = [los[0] * 6.0, los[1] * 6.0, 0.0];
+        let brake = standoff_drive(los, v, 2.5, 3.0);
+        assert!(
+            (brake[0] + 2.0).abs() < 1e-5 && (brake[1] + 1.5).abs() < 1e-5,
+            "{brake:?}"
+        );
+        // a velocity component off the LOS is opposed
+        let off = standoff_drive(los, [3.0, 3.0, 0.0], 2.5, 3.0);
+        assert!((off[1] - 2.5 * (0.6 - 1.0)).abs() < 1e-5, "{off:?}");
+        // a zero reference speed must not divide by zero
+        assert!(standoff_drive(los, [0.0; 3], 2.5, 0.0)[0].is_finite());
     }
 
     #[test]
@@ -1206,8 +1291,8 @@ mod tests {
         assert!(out.intercept, "range {:.2} m", out.range_m);
         assert!(out.range_m < 4.0);
         assert!(
-            out.accel_ned[0].abs() < 1e-4,
-            "no forward command: {:?}",
+            out.accel_ned[0] > 0.0,
+            "the standoff drive carries the forward channel: {:?}",
             out.accel_ned
         );
         // los points east of dead ahead: kp=40 drives the lateral error hard
