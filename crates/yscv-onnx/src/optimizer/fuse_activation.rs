@@ -43,12 +43,11 @@ impl FuseActivation {
         }
     }
 
-    pub(crate) fn conv_hardswish() -> Self {
+    pub(crate) const fn conv_hardswish() -> Self {
         Self {
             name: "fuse_conv_hardswish",
             base: Op::Conv,
-            // HardSwish has no interned variant — it rides `Op::Other`.
-            activation: Op::Other("HardSwish".into()),
+            activation: Op::HardSwish,
             fused: Op::ConvHardSwish,
         }
     }

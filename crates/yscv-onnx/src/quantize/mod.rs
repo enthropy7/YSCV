@@ -45,7 +45,9 @@ use crate::loader::{OnnxAttribute, OnnxModel, OnnxNode};
 ///
 /// The resulting model produces the same outputs as the original at reduced
 /// precision. The packing happens in the initializers; during execution the
-/// DequantizeLinear nodes unpack values back to f32.
+/// DequantizeLinear nodes unpack values back to f32. Build the quantized source
+/// with [`crate::OptimizationLevel::Disabled`] to preserve those nodes and
+/// initializers; an optimized build may constant-fold them back to f32.
 pub fn quantize_weights_int4(model: &mut OnnxModel) -> Result<(), OnnxError> {
     // Collect names of weight initializers that are referenced as conv/matmul
     // weight inputs (skip biases, norms, etc. which are small).
@@ -161,7 +163,7 @@ pub fn quantize_weights_int4(model: &mut OnnxModel) -> Result<(), OnnxError> {
 
         // Create DequantizeLinear node: (quantized, scale, zp) -> original_name
         let dequant_node = OnnxNode {
-            op_type: "DequantizeLinear".to_string(),
+            op_type: "DequantizeLinear".into(),
             name: format!("{name}_dequant"),
             inputs: vec![quant_name, scale_name, zp_name],
             outputs: vec![name.clone()],
@@ -187,7 +189,6 @@ pub fn quantize_weights_int4(model: &mut OnnxModel) -> Result<(), OnnxError> {
     let mut dequant_node_list: Vec<OnnxNode> = dequant_nodes.into_iter().map(|(_, n)| n).collect();
     dequant_node_list.append(&mut model.nodes);
     model.nodes = dequant_node_list;
-    model.rebuild_runtime_index();
 
     Ok(())
 }
@@ -215,14 +216,13 @@ mod tests {
                 m
             },
             nodes: vec![OnnxNode {
-                op_type: "Conv".to_string(),
+                op_type: "Conv".into(),
                 name: "conv0".to_string(),
                 inputs: vec!["input".to_string(), "conv_weight".to_string()],
                 outputs: vec!["output".to_string()],
                 attributes: FxHashMap::default(),
             }],
             packed_int4_weights: Default::default(),
-            runtime_index: Default::default(),
         };
 
         let result = quantize_weights_int4(&mut model);
@@ -277,7 +277,6 @@ mod tests {
             },
             nodes: vec![],
             packed_int4_weights: Default::default(),
-            runtime_index: Default::default(),
         };
 
         quantize_weights_int4(&mut model).expect("should succeed");
