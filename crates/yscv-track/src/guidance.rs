@@ -1284,14 +1284,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(STEP_MS));
         let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
         assert!(out.accel_ned[0] > 2.4, "at rest: the LOS itself {out:?}");
-        // ~1.6 s of commands: the dead-reckoned speed nears the reference, so
-        // the drive fades and PN's closing velocity follows that speed
+        // at least 1.6 s of commands, more on a slow runner: the bounds hold
+        // for any elapsed time past that (the drive settles at 0.27, drag
+        // included), so a stretched sleep cannot fail this
         for _ in 0..200 {
             g.step(320.0, 240.0, 0.1, ATT, 0.0);
             std::thread::sleep(Duration::from_millis(STEP_MS));
         }
         let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
-        assert!(out.accel_ned[0] > 0.3 && out.accel_ned[0] < 1.5, "{out:?}");
+        assert!(out.accel_ned[0] > 0.2 && out.accel_ned[0] < 1.5, "{out:?}");
         assert!(out.v_closing > 2.0, "dead-reckoned closing speed: {out:?}");
         assert!(
             out.accel_ned[1].abs() < 0.1 && out.accel_ned[2].abs() < 0.1,
