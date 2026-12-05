@@ -382,6 +382,12 @@ pub fn pn3d_sticks(kp: f32, n: f32, vc_scale: f32, out: &Nav3dOut) -> (f32, f32)
 // the standoff gain are caller-owned via `NedFlight`; everything the law
 // can own itself is a const here. The per-deployment
 // input is the camera calibration (`Cam`) next to `GuidanceConfig`.
+//
+// The first steps after a (re)start are softened by a start ramp: the
+// horizontal pushes (standoff drive, PN) grow along a saturating curve
+// while the velocity brake and the vertical channel act at full gain —
+// a step in the commanded acceleration at the handover shakes the
+// tracker and the platform alike.
 
 /// adaptive navigation constant bounds
 const N_MIN: f32 = 2.0;
@@ -419,6 +425,11 @@ const CLOSING_SPEED: f32 = 3.0;
 /// time constant of the velocity decay in the dead reckoning, s: drag, so
 /// the estimate does not run away from the real speed
 const DRAG_TAU: f32 = 10.0;
+/// start ramp of the horizontal push, `1 − (1 − level)^((t/time)^shape)` over
+/// the seconds since the first step; a level of 1 is no ramp
+const RAMP_TIME: f32 = 1.0;
+const RAMP_LEVEL: f32 = 1.0;
+const RAMP_SHAPE: f32 = 1.0;
 const EPS: f32 = 1e-6;
 
 /// Flight envelope and knobs the caller owns; `Default` is the reference
@@ -438,6 +449,12 @@ pub struct NedFlight {
     /// reference closing speed, m/s; the standoff term is zero once the
     /// velocity sits on the LOS at this speed
     pub closing_speed: f32,
+    /// start ramp of the horizontal push: seconds after the first step at
+    /// which the push has reached `ramp_level` of its full value, and the
+    /// curve's shape (1 = exponential, above 1 = a slower start)
+    pub ramp_time: f32,
+    pub ramp_level: f32,
+    pub ramp_shape: f32,
 }
 
 impl Default for NedFlight {
@@ -450,6 +467,9 @@ impl Default for NedFlight {
             max_down_acc: MAX_DOWN_ACC,
             standoff_kp: STANDOFF_KP,
             closing_speed: CLOSING_SPEED,
+            ramp_time: RAMP_TIME,
+            ramp_level: RAMP_LEVEL,
+            ramp_shape: RAMP_SHAPE,
         }
     }
 }
@@ -485,6 +505,8 @@ pub struct NedOut {
     pub intercept: bool,
     /// current adaptive navigation constant
     pub n: f32,
+    /// dead-reckoned velocity, m/s, NED
+    pub velocity: [f32; 3],
 }
 
 /// Rz(yaw)·Ry(pitch)·Rx(roll), the FRD body → NED rotation.
@@ -566,6 +588,16 @@ pub fn standoff_drive(los: [f32; 3], vel: [f32; 3], kp: f32, v_ref: f32) -> [f32
     ]
 }
 
+/// Start ramp of the horizontal push: `1 − (1 − level)^((t/time)^shape)` —
+/// zero at the first step, `level` at its time, one as it goes on. A level of
+/// 1 (or a non-positive time or shape) is no ramp: the push is full at once.
+pub fn ramp_push(t: f32, time: f32, level: f32, shape: f32) -> f32 {
+    if level >= 1.0 || time <= 0.0 || shape <= 0.0 {
+        return 1.0;
+    }
+    1.0 - (1.0 - level).powf((t / time).powf(shape))
+}
+
 /// 6-state LOS filter in NED: `x = [los_x, los_y, los_z, rate_x, rate_y, rate_z]`,
 /// measurement is the LOS unit vector, H = [I₃|0]; range and closing velocity
 /// come from the shared [`RangeKf`].
@@ -584,6 +616,8 @@ pub struct NedGuidance {
     int_z: f32,
     /// dead-reckoned velocity, m/s: the integral of the issued command
     vel: [f32; 3],
+    /// seconds of commands since the first step: the start ramp's clock
+    age: f32,
     last_t: Option<Instant>,
 }
 
@@ -602,6 +636,7 @@ impl NedGuidance {
             int_y: 0.0,
             int_z: 0.0,
             vel: [0.0; 3],
+            age: 0.0,
             last_t: None,
         }
     }
@@ -615,7 +650,16 @@ impl NedGuidance {
         self.int_y = 0.0;
         self.int_z = 0.0;
         self.vel = [0.0; 3];
+        self.age = 0.0;
         self.last_t = None;
+    }
+
+    /// Replaces the dead-reckoned vertical velocity with a measurement, m/s,
+    /// NED (down positive); the dead reckoning carries on from it.
+    pub fn set_vertical_velocity(&mut self, v_z: f32) {
+        if v_z.is_finite() {
+            self.vel[2] = v_z;
+        }
     }
 
     pub fn step(
@@ -645,6 +689,7 @@ impl NedGuidance {
             }
         };
         self.last_t = Some(now);
+        self.age += dt;
 
         self.predict(dt);
         let h = [
@@ -697,6 +742,7 @@ impl NedGuidance {
             None => return self.output(),
         };
         self.last_t = Some(now);
+        self.age += dt;
 
         self.predict(dt);
         let los = self.renorm_los();
@@ -756,17 +802,36 @@ impl NedGuidance {
         from_range.max(along).clamp(VC_MIN, VC_MAX)
     }
 
-    /// PN plus the standoff drive
+    /// PN plus the standoff drive; the start ramp scales the horizontal
+    /// pushes only, the velocity brake and the vertical channel are at full
+    /// gain from the first step
     fn standoff_accel(&self, los: [f32; 3], vc: f32) -> [f32; 3] {
-        let mut a = pn_accel(los, self.rate(), self.n, vc);
-        for (a, d) in a.iter_mut().zip(self.drive(los)) {
-            *a += d;
+        let mut a = self.drive(los);
+        let pn = pn_accel(los, self.rate(), self.n, vc);
+        let push = self.push();
+        for i in 0..3 {
+            a[i] += pn[i] * if i < 2 { push } else { 1.0 };
         }
         a
     }
 
+    fn push(&self) -> f32 {
+        ramp_push(
+            self.age,
+            self.fl.ramp_time,
+            self.fl.ramp_level,
+            self.fl.ramp_shape,
+        )
+    }
+
     fn drive(&self, los: [f32; 3]) -> [f32; 3] {
-        standoff_drive(los, self.vel, self.fl.standoff_kp, self.fl.closing_speed)
+        let push = self.push();
+        standoff_drive(
+            [los[0] * push, los[1] * push, los[2]],
+            self.vel,
+            self.fl.standoff_kp,
+            self.fl.closing_speed,
+        )
     }
 
     /// Terminal law: PID on the lateral LOS error (y/z of the unit LOS, with
@@ -806,6 +871,7 @@ impl NedGuidance {
             v_closing: vc,
             intercept,
             n: self.n,
+            velocity: self.vel,
         }
     }
 
@@ -827,6 +893,7 @@ impl NedGuidance {
             v_closing: self.closing_velocity(0.0, los),
             intercept: false,
             n: self.n,
+            velocity: self.vel,
         }
     }
 }
@@ -1395,5 +1462,106 @@ mod tests {
         // the range KF re-initializes on this first frame with z_dot = 0, which
         // clamps to the minimum closing velocity — the conservative restart
         assert_eq!(out.v_closing, VC_MIN);
+    }
+
+    #[test]
+    fn ramp_push_follows_the_saturating_schedule() {
+        // 1 − (1 − level)^((t/time)^shape): zero at the start, the level at
+        // its own time, one as it goes on
+        let (time, level, shape) = (0.7, 0.72, 0.9);
+        assert!((ramp_push(0.0, time, level, shape) - 0.0).abs() < 1e-6);
+        assert!((ramp_push(time, time, level, shape) - level).abs() < 1e-5);
+        assert!((ramp_push(20.0 * time, time, level, shape) - 1.0).abs() < 1e-4);
+        // reference points of the curve as specified
+        for (t, want) in [(0.5, 0.6095), (1.0, 0.8271), (2.0, 0.9622)] {
+            let p = ramp_push(t, time, level, shape);
+            assert!((p - want).abs() < 2e-4, "{t} s: {p} vs {want}");
+        }
+        let mut last = 0.0;
+        for k in 1..60 {
+            let p = ramp_push(k as f32 * 0.05, time, level, shape);
+            assert!(p > last && p < 1.0, "monotonic below one: {p} after {last}");
+            last = p;
+        }
+        // shape 1 is the plain exponential
+        assert!((ramp_push(0.5, 1.0, 0.5, 1.0) - 0.2929).abs() < 1e-4);
+        // no ramp: the push is full at once, whatever the clock says
+        assert_eq!(ramp_push(0.0, time, 1.0, shape), 1.0);
+        assert_eq!(ramp_push(0.3, 0.0, level, shape), 1.0);
+        assert_eq!(ramp_push(0.3, time, level, 0.0), 1.0);
+    }
+
+    #[test]
+    fn ned_start_ramp_softens_the_horizontal_push_only() {
+        let fl = NedFlight {
+            ramp_level: 0.5,
+            ramp_time: 1.0,
+            ramp_shape: 1.0,
+            ..Default::default()
+        };
+        let mut g = NedGuidance::new(&GuidanceConfig::default(), ned_cam(), fl);
+        g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        std::thread::sleep(Duration::from_millis(STEP_MS));
+        let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        // dead ahead the full push is standoff_kp = 2.5; the step's age is
+        // capped by DT_MAX whatever the scheduling, so the ramped one stays
+        // under 2.5 · ramp_push(DT_MAX)
+        let bound = 2.5 * ramp_push(DT_MAX, 1.0, 0.5, 1.0);
+        assert!(
+            out.accel_ned[0] > 0.0 && out.accel_ned[0] < bound,
+            "{out:?}"
+        );
+        // the LOS is level: nothing to command vertically
+        assert!(out.accel_ned[2].abs() < 1e-4, "{out:?}");
+        // the target above: the vertical channel is not ramped
+        let mut up = NedGuidance::new(&GuidanceConfig::default(), ned_cam(), fl);
+        up.step(320.0, 10.0, 0.1, ATT, 0.0);
+        std::thread::sleep(Duration::from_millis(STEP_MS));
+        let out = up.step(320.0, 10.0, 0.1, ATT, 0.0);
+        assert!(out.accel_ned[2] < -0.9, "{out:?}");
+        assert!(out.accel_ned[0] < bound, "{out:?}");
+    }
+
+    #[test]
+    fn ned_start_ramp_keeps_the_brake_at_full_gain() {
+        let fl = NedFlight {
+            ramp_level: 0.5,
+            ramp_time: 1.0,
+            ramp_shape: 1.0,
+            ..Default::default()
+        };
+        let mut g = NedGuidance::new(&GuidanceConfig::default(), ned_cam(), fl);
+        g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        std::thread::sleep(Duration::from_millis(STEP_MS));
+        // sinking at 1 m/s on a level LOS: the brake stands from the first step
+        g.set_vertical_velocity(1.0);
+        let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        assert!(
+            (out.accel_ned[2] + STANDOFF_KP / CLOSING_SPEED).abs() < 1e-4,
+            "{out:?}"
+        );
+        // a non-finite measurement leaves the dead reckoning alone
+        let before = g.vel[2];
+        g.set_vertical_velocity(f32::NAN);
+        assert_eq!(g.vel[2], before);
+    }
+
+    #[test]
+    fn ned_out_carries_the_dead_reckoned_velocity() {
+        let mut g = ned_guidance();
+        let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        assert_eq!(out.velocity, [0.0; 3]);
+        for _ in 0..150 {
+            g.step(320.0, 240.0, 0.1, ATT, 0.0);
+            std::thread::sleep(Duration::from_millis(STEP_MS));
+        }
+        let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        assert!(out.velocity[0] > 1.5, "{out:?}");
+        assert!(
+            out.velocity[1].abs() < 0.1 && out.velocity[2].abs() < 0.1,
+            "{out:?}"
+        );
+        // PN's closing velocity follows that speed along the LOS
+        assert!((out.v_closing - out.velocity[0]).abs() < 1e-3, "{out:?}");
     }
 }

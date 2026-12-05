@@ -59,9 +59,18 @@ caller-owned via `NedFlight` (`Default` is the reference tuning); the
 per-deployment input is the camera calibration (`Cam`) beside
 `GuidanceConfig`.
 
+The first steps after a (re)start go through a start ramp
+(`NedFlight::ramp_time` / `ramp_level` / `ramp_shape`, `ramp_push`):
+`1 − (1 − level)^((t/time)^shape)` scales the horizontal pushes — the
+standoff drive and PN — so the commanded acceleration grows along a
+saturating curve instead of stepping in at once, while the velocity brake
+and the vertical channel act at full gain from the first step. A level of
+1 is no ramp. `NedOut::velocity` is the dead-reckoned velocity, m/s, NED;
+`set_vertical_velocity` seeds its vertical axis from a measurement.
+
 ## Tests
 
-101 tests covering track lifecycle, assignment, Kalman prediction, Re-ID
+105 tests covering track lifecycle, assignment, Kalman prediction, Re-ID
 matching, and the guidance laws (LOS/range filters, PN geometry and lead
 direction, velocity-referenced standoff, terminal-PID handover, clamps,
-coasting, reset).
+coasting, reset, start ramp).
