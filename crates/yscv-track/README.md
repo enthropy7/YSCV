@@ -49,7 +49,11 @@ plus a standoff drive over the full unit LOS,
 platform is driven along it; it fades as the dead-reckoned velocity (the
 integral of the issued command, decayed for drag) reaches the reference
 closing speed, turns into braking above it and opposes any velocity
-component off the LOS. PN's closing velocity is the range EKF's estimate, at
+component off the LOS. The horizontal components hand that drag decay back
+along the LOS (`los_xy·(v·los)/DRAG_TAU`), so the count converges on the
+reference speed and the push left there is `closing_speed/DRAG_TAU`; the
+vertical axis keeps the plain drive, its count being a measurement whenever
+the caller has one. PN's closing velocity is the range EKF's estimate, at
 least the dead-reckoned speed along the LOS. No intercept point is computed:
 PN nulls the LOS rotation, which is itself the lead. Closer than 4 m a
 terminal PID takes over the lateral axes while the standoff drive keeps the
@@ -70,7 +74,7 @@ and the vertical channel act at full gain from the first step. A level of
 
 ## Tests
 
-105 tests covering track lifecycle, assignment, Kalman prediction, Re-ID
+107 tests covering track lifecycle, assignment, Kalman prediction, Re-ID
 matching, and the guidance laws (LOS/range filters, PN geometry and lead
-direction, velocity-referenced standoff, terminal-PID handover, clamps,
-coasting, reset, start ramp).
+direction, velocity-referenced standoff converging on the reference speed,
+terminal-PID handover, clamps, coasting, reset, start ramp).

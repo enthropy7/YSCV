@@ -824,14 +824,23 @@ impl NedGuidance {
         )
     }
 
+    /// `standoff_drive` plus, on the horizontal axes, the dead reckoning's own
+    /// drag decay along the LOS, `los_xy·(v·los)/DRAG_TAU`: handed back with the
+    /// push, the count converges on the reference speed instead of settling
+    /// where the push equals the decay. The vertical axis keeps the plain drive:
+    /// its count is a measurement whenever the caller has one.
     fn drive(&self, los: [f32; 3]) -> [f32; 3] {
         let push = self.push();
-        standoff_drive(
+        let mut a = standoff_drive(
             [los[0] * push, los[1] * push, los[2]],
             self.vel,
             self.fl.standoff_kp,
             self.fl.closing_speed,
-        )
+        );
+        let decay = (self.vel[0] * los[0] + self.vel[1] * los[1] + self.vel[2] * los[2]) / DRAG_TAU;
+        a[0] += decay * los[0];
+        a[1] += decay * los[1];
+        a
     }
 
     /// Terminal law: PID on the lateral LOS error (y/z of the unit LOS, with
@@ -1285,8 +1294,8 @@ mod tests {
         let out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
         assert!(out.accel_ned[0] > 2.4, "at rest: the LOS itself {out:?}");
         // at least 1.6 s of commands, more on a slow runner: the bounds hold
-        // for any elapsed time past that (the drive settles at 0.27, drag
-        // included), so a stretched sleep cannot fail this
+        // for any elapsed time past that (the drive settles at the cruise push,
+        // closing_speed / DRAG_TAU = 0.30), so a stretched sleep cannot fail this
         for _ in 0..200 {
             g.step(320.0, 240.0, 0.1, ATT, 0.0);
             std::thread::sleep(Duration::from_millis(STEP_MS));
@@ -1298,6 +1307,57 @@ mod tests {
             out.accel_ned[1].abs() < 0.1 && out.accel_ned[2].abs() < 0.1,
             "dead ahead: no lateral command: {:?}",
             out.accel_ned
+        );
+    }
+
+    #[test]
+    fn ned_count_converges_on_the_reference_speed() {
+        // a stiff drive settles the count within a few steps, and every step
+        // sleeps past DT_MAX: the law sees the same elapsed time on any runner,
+        // however long the sleep stretches
+        let fl = NedFlight {
+            standoff_kp: 12.0,
+            max_lat_acc: 100.0,
+            ..Default::default()
+        };
+        let mut g = NedGuidance::new(&GuidanceConfig::default(), ned_cam(), fl);
+        let mut out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        for _ in 0..7 {
+            std::thread::sleep(Duration::from_millis(205));
+            out = g.step(320.0, 240.0, 0.1, ATT, 0.0);
+        }
+        assert!(out.velocity[0] > 2.99, "count on closing_speed: {out:?}");
+        assert!(out.velocity[0] < 3.001, "count on closing_speed: {out:?}");
+        // on the reference speed only the cruise push is left
+        assert!((out.accel_ned[0] - 3.0 / DRAG_TAU).abs() < 0.03, "{out:?}");
+    }
+
+    #[test]
+    fn ned_horizontal_axes_carry_the_decay_back_not_the_vertical() {
+        // a target below the horizon builds a forward and a downward count;
+        // `NedOut::velocity` is the count the command was computed from
+        let mut g = ned_guidance();
+        g.step(320.0, 470.0, 0.1, ATT, 0.0);
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(STEP_MS));
+            g.step(320.0, 470.0, 0.1, ATT, 0.0);
+        }
+        std::thread::sleep(Duration::from_millis(STEP_MS));
+        let out = g.step(320.0, 470.0, 0.1, ATT, 0.0);
+        let (v, los) = (out.velocity, out.los_ned);
+        let decay = (v[0] * los[0] + v[1] * los[1] + v[2] * los[2]) / DRAG_TAU;
+        let drive = |i: usize| 2.5 * (los[i] - v[i] / 3.0);
+        assert!(
+            (out.accel_ned[0] - (drive(0) + decay * los[0])).abs() < 1e-4,
+            "{out:?}"
+        );
+        assert!(
+            (out.accel_ned[1] - (drive(1) + decay * los[1])).abs() < 1e-4,
+            "{out:?}"
+        );
+        assert!(
+            (out.accel_ned[2] - drive(2)).abs() < 1e-4,
+            "vertical keeps the plain drive: {out:?}"
         );
     }
 
