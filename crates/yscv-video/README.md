@@ -33,7 +33,8 @@ frames from MP4 are returned in presentation order. MKV video packets
 come from the first numbered video track, with AAC metadata available separately.
 `Mp4VideoReader::open_hw` uses software if the selected backend fails before
 returning a frame. When both Linux backends are enabled, it prefers an initialized
-NVDEC decoder.
+NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
+the MP4 sample entry.
 
 ## Direct composition and frame delivery
 
@@ -119,6 +120,6 @@ native-camera = []     # Live camera input
 
 ## Tests
 
-353 default-feature library tests covering decode correctness, container parsing,
+355 default-feature library tests covering decode correctness, container parsing,
 surface/reference pixel parity, SIMD tails, clipping, overflow, independent frame
 readers, close/wakeup races and timeout deadlines.

@@ -265,6 +265,7 @@ pub struct Mp4VideoReader {
     /// Parameter set NALs (SPS/PPS/VPS) — small, kept in memory.
     param_nals_h264: Vec<super::codec::NalUnit>,
     param_nals_hevc: Vec<Vec<u8>>,
+    av1_config_obus: Vec<u8>,
     /// Sample table: (file_offset, size) per video sample. ~12 bytes per frame.
     sample_table: Vec<(u64, u32)>,
     /// MP4 presentation timestamps, stored in sample (decode) order.
@@ -390,6 +391,7 @@ impl Mp4VideoReader {
         // Step 3: Extract parameter sets (tiny — SPS/PPS/VPS < 1KB)
         let mut param_nals_h264 = Vec::new();
         let mut param_nals_hevc = Vec::new();
+        let mut av1_config = Vec::new();
         match detected_codec {
             Mp4Codec::Hevc => {
                 param_nals_hevc = extract_hvcc_nals(&moov_data);
@@ -398,8 +400,7 @@ impl Mp4VideoReader {
                 param_nals_h264 = extract_avcc_nals(&moov_data);
             }
             Mp4Codec::Av1 => {
-                // AV1 uses av1C box; sequence header is embedded in OBU stream,
-                // no separate parameter NALs needed.
+                av1_config.extend_from_slice(av1_config_obus(&moov_data).unwrap_or_default());
             }
         }
 
@@ -419,6 +420,7 @@ impl Mp4VideoReader {
             audio,
             param_nals_h264,
             param_nals_hevc,
+            av1_config_obus: av1_config,
             sample_table,
             sample_timestamps,
             hevc_pending_timestamps,
@@ -461,7 +463,7 @@ impl Mp4VideoReader {
                     }
                 }
                 Mp4Codec::Av1 => {
-                    // AV1: no NAL-based init; sequence header is in OBU stream
+                    init_au.extend_from_slice(&reader.av1_config_obus);
                 }
             }
 
@@ -582,7 +584,9 @@ impl Mp4VideoReader {
                     }
                 }
                 Mp4Codec::Av1 => {
-                    // AV1: sequence header is part of the OBU stream, no separate init needed
+                    if let Mp4Decoder::Av1(ref mut decoder) = self.decoder {
+                        decoder.decode_obu(&self.av1_config_obus, 0)?;
+                    }
                 }
             }
         }
@@ -972,6 +976,36 @@ fn parse_mp4_audio_info(trak_data: &[u8]) -> Option<super::audio::AudioTrackInfo
         duration_ms: 0,
         codec_private: Vec::new(),
     })
+}
+
+fn av1_config_obus(moov: &[u8]) -> Option<&[u8]> {
+    let track = find_video_trak(moov)?;
+    let descriptions = find_box_data(track, b"stsd")?;
+    let sample_entry = find_box_data(descriptions.get(8..)?, b"av01")?;
+    // The VisualSampleEntry fields precede the child boxes.
+    let config = find_box_data(sample_entry.get(78..)?, b"av1C")?;
+    if config.first() != Some(&0x81) {
+        return None;
+    }
+    config.get(4..)
+}
+
+#[cfg(test)]
+#[test]
+fn av1_configuration_is_read_from_the_video_sample_entry() {
+    fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&((body.len() + 8) as u32).to_be_bytes()[..], &tag[..], body].concat()
+    }
+
+    let obus = [0x0a, 0x02, 0x34, 0x56];
+    let config = mp4_box(b"av1C", &[&[0x81, 0, 0, 0][..], &obus].concat());
+    let entry = mp4_box(b"av01", &[&[0; 78][..], &config].concat());
+    let descriptions = mp4_box(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1][..], &entry].concat());
+    let table = mp4_box(b"stbl", &descriptions);
+    let media_info = mp4_box(b"minf", &[&mp4_box(b"vmhd", &[])[..], &table].concat());
+    let track = mp4_box(b"trak", &mp4_box(b"mdia", &media_info));
+    assert_eq!(av1_config_obus(&track), Some(&obus[..]));
+    assert_eq!(av1_config_obus(&config), None);
 }
 
 /// Read the NAL length size from avcC/hvcC config (typically 4).

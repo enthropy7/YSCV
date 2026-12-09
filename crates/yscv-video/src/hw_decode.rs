@@ -1674,10 +1674,8 @@ pub mod vaapi {
             };
 
             // SAFETY: display, context, and surface are live handles owned by self.
-            va_status(
-                unsafe { vaBeginPicture(self.display, self.context, surface) },
-                "vaBeginPicture",
-            )?;
+            let status = unsafe { vaBeginPicture(self.display, self.context, surface) };
+            va_status(status, "vaBeginPicture")?;
             let mut buffers = Vec::with_capacity(2 + 2 * slices.len());
             let render: Result<(), VideoError> = (|| {
                 self.create_buffer(&mut buffers, VA_PICTURE_PARAMETER_BUFFER, &[picture])?;

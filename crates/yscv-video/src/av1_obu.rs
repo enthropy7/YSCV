@@ -907,13 +907,10 @@ pub fn parse_frame_header(
         r.read_bit()? != 0
     };
 
-    let showable_frame = if show_frame
-        && !matches!(frame_type, Av1FrameType::KeyFrame)
-        && !seq.reduced_still_picture_header
-    {
-        r.read_bit()? != 0
+    let showable_frame = if show_frame {
+        frame_type != Av1FrameType::KeyFrame
     } else {
-        false
+        r.read_bit()? != 0
     };
 
     let error_resilient = if matches!(frame_type, Av1FrameType::SwitchFrame)
@@ -1116,16 +1113,19 @@ fn parse_tile_info(
     let sb_cols = frame_width.div_ceil(sb_size);
     let sb_rows = frame_height.div_ceil(sb_size);
 
-    let min_log2_tile_cols = tile_log2(1, sb_cols);
+    let max_tile_width = 4096 / sb_size;
+    let max_tile_area = (4096 * 2304) / (sb_size * sb_size);
+    let min_log2_tile_cols = tile_log2(max_tile_width, sb_cols);
     let max_log2_tile_cols = tile_log2(1, sb_cols.min(64));
     let max_log2_tile_rows = tile_log2(1, sb_rows.min(64));
+    let min_log2_tiles = min_log2_tile_cols.max(tile_log2(max_tile_area, sb_rows * sb_cols));
 
     let uniform_tile_spacing = r.read_bit()? != 0;
 
     let mut tile_col_widths = Vec::new();
     let mut tile_row_heights = Vec::new();
 
-    if uniform_tile_spacing {
+    let tile_bits = if uniform_tile_spacing {
         let mut tile_cols_log2 = min_log2_tile_cols;
         while tile_cols_log2 < max_log2_tile_cols {
             if r.read_bit()? != 0 {
@@ -1134,7 +1134,7 @@ fn parse_tile_info(
                 break;
             }
         }
-        let tile_width_sb = (sb_cols + (1 << tile_cols_log2) - 1) >> tile_cols_log2;
+        let tile_width_sb = sb_cols.div_ceil(1 << tile_cols_log2);
         let mut remaining = sb_cols;
         while remaining > 0 {
             let w = tile_width_sb.min(remaining);
@@ -1142,14 +1142,7 @@ fn parse_tile_info(
             remaining = remaining.saturating_sub(w);
         }
 
-        let min_log2_tile_rows = if (tile_col_widths.len() as u32) > 1 {
-            tile_log2(1, sb_rows)
-        } else {
-            0
-        };
-        let _ = min_log2_tile_rows;
-
-        let mut tile_rows_log2 = 0u32;
+        let mut tile_rows_log2 = min_log2_tiles.saturating_sub(tile_cols_log2);
         // Read tile_rows_log2 increment bits
         while tile_rows_log2 < max_log2_tile_rows {
             if r.read_bit()? != 0 {
@@ -1158,30 +1151,38 @@ fn parse_tile_info(
                 break;
             }
         }
-        let tile_height_sb = (sb_rows + (1 << tile_rows_log2) - 1) >> tile_rows_log2;
+        let tile_height_sb = sb_rows.div_ceil(1 << tile_rows_log2);
         let mut remaining = sb_rows;
         while remaining > 0 {
             let h = tile_height_sb.min(remaining);
             tile_row_heights.push(h);
             remaining = remaining.saturating_sub(h);
         }
+        tile_cols_log2 + tile_rows_log2
     } else {
         // Non-uniform: explicit widths
         let mut remaining = sb_cols;
+        let mut widest = 1;
         while remaining > 0 {
-            let max_w = remaining.min(sb_cols);
-            let w = if max_w > 1 { read_ns(r, max_w)? + 1 } else { 1 };
+            let w = read_ns(r, remaining.min(max_tile_width))? + 1;
             tile_col_widths.push(w);
-            remaining = remaining.saturating_sub(w);
+            remaining -= w;
+            widest = widest.max(w);
         }
+        let area = if min_log2_tiles > 0 {
+            (sb_rows * sb_cols) >> (min_log2_tiles + 1)
+        } else {
+            sb_rows * sb_cols
+        };
+        let max_height = (area / widest).max(1);
         let mut remaining = sb_rows;
         while remaining > 0 {
-            let max_h = remaining.min(sb_rows);
-            let h = if max_h > 1 { read_ns(r, max_h)? + 1 } else { 1 };
+            let h = read_ns(r, remaining.min(max_height))? + 1;
             tile_row_heights.push(h);
-            remaining = remaining.saturating_sub(h);
+            remaining -= h;
         }
-    }
+        tile_log2(1, tile_col_widths.len() as u32) + tile_log2(1, tile_row_heights.len() as u32)
+    };
 
     let tile_cols = tile_col_widths.len() as u32;
     let tile_rows = tile_row_heights.len() as u32;
@@ -1190,10 +1191,13 @@ fn parse_tile_info(
     let mut context_update_tile_id = 0u32;
     let mut tile_size_bytes = 4u8;
 
-    if tile_count > 1 {
-        let tile_bits = tile_log2(1, tile_count);
-        if tile_bits > 0 {
-            context_update_tile_id = r.read_bits(tile_bits as u8)?;
+    if tile_bits > 0 {
+        context_update_tile_id = r.read_bits(tile_bits as u8)?;
+        if context_update_tile_id >= tile_count {
+            return Err(VideoError::FieldOutOfRange {
+                field: "AV1 context_update_tile_id",
+                value: context_update_tile_id.into(),
+            });
         }
         tile_size_bytes = (r.read_bits(2)? as u8) + 1;
     }
@@ -1572,6 +1576,27 @@ pub fn parse_obus(data: &[u8]) -> Result<Vec<Av1Obu>, VideoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_tile_info_reads_signaled_grid() -> Result<(), VideoError> {
+        // Sequence header from a libaom 128x96 stream using 64x64 superblocks.
+        let seq = parse_sequence_header(&[
+            0x00, 0x00, 0x00, 0x03, 0x37, 0xfb, 0xe6, 0xd7, 0xc8, 0x81, 0x01, 0x03, 0x02,
+        ])?;
+        let mut single = BitstreamReader::new(&[0b1000_0000]);
+        let tile = parse_tile_info(&mut single, &seq, 128, 96)?;
+        assert_eq!((tile.tile_cols, tile.tile_rows), (1, 1));
+        assert_eq!(single.bits_consumed(), 3);
+
+        // Uniform spacing, 2 column bits, 3 row bits, context tile 7, two size bytes.
+        let mut multi = BitstreamReader::new(&[0b1111_1100, 0b1110_1000]);
+        let tile = parse_tile_info(&mut multi, &seq, 192, 320)?;
+        assert_eq!((tile.tile_cols, tile.tile_rows), (3, 5));
+        assert_eq!(tile.context_update_tile_id, 7);
+        assert_eq!(tile.tile_size_bytes, 2);
+        assert_eq!(multi.bits_consumed(), 13);
+        Ok(())
+    }
 
     #[test]
     fn leb128_round_trip() {

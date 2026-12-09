@@ -72,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **AV1 input parsing.** MP4 readers load initialization OBUs from the video
+  sample entry. The software parser reads the signaled tile grid and handles
+  `showable_frame` based on whether the frame is shown immediately.
 - **VA-API H.264 and HEVC display order.** Linux VA-API submits picture,
   quantization and slice parameters for progressive single-reference H.264
   Constrained Baseline. The software MP4 reader presents HEVC frames in timestamp
