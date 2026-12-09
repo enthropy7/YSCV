@@ -338,6 +338,12 @@ fn skip_profile_tier_level(
     reader: &mut BitstreamReader,
     max_sub_layers: u8,
 ) -> Result<(), VideoError> {
+    if max_sub_layers > 7 {
+        return Err(VideoError::FieldOutOfRange {
+            field: "HEVC max sub-layers",
+            value: max_sub_layers.into(),
+        });
+    }
     // general_profile_space(2) + general_tier_flag(1) + general_profile_idc(5) = 8 bits
     reader.read_bits(8)?;
     // general_profile_compatibility_flags (32 bits)
@@ -349,16 +355,19 @@ fn skip_profile_tier_level(
     reader.read_bits(16)?;
     // general_level_idc (8 bits)
     reader.read_bits(8)?;
-    // sub_layer flags (if max_sub_layers > 1)
-    for _ in 1..max_sub_layers {
-        reader.read_bits(2)?; // sub_layer_profile_present + sub_layer_level_present
-    }
-    // Padding: the spec requires reserved_zero_2bits for indices
-    // max_sub_layers_minus1 .. 7. Since max_sub_layers = msm1 + 1,
-    // the range is (max_sub_layers - 1) .. 8.
-    if max_sub_layers > 1 {
-        for _ in (max_sub_layers - 1)..8 {
-            reader.read_bits(2)?; // reserved zero 2 bits
+    let pairs = max_sub_layers.saturating_sub(1);
+    if pairs != 0 {
+        let flags = reader.read_bits(pairs * 2)?;
+        reader.read_bits((8 - pairs) * 2)?; // reserved_zero_2bits
+        for pair in (0..pairs).rev() {
+            if flags & (2 << (pair * 2)) != 0 {
+                reader.read_bits(32)?;
+                reader.read_bits(32)?;
+                reader.read_bits(24)?;
+            }
+            if flags & (1 << (pair * 2)) != 0 {
+                reader.read_bits(8)?;
+            }
         }
     }
     Ok(())
@@ -368,12 +377,101 @@ fn skip_profile_tier_level(
 // SPS parsing
 // ---------------------------------------------------------------------------
 
+fn read_ue_u8(
+    reader: &mut BitstreamReader<'_>,
+    field: &'static str,
+    max: u8,
+) -> Result<u8, VideoError> {
+    let value = reader.read_ue()?;
+    if value > u32::from(max) {
+        return Err(VideoError::FieldOutOfRange {
+            field,
+            value: value.into(),
+        });
+    }
+    Ok(value as u8)
+}
+
+fn read_se_i8(
+    reader: &mut BitstreamReader<'_>,
+    field: &'static str,
+    min: i8,
+    max: i8,
+) -> Result<i8, VideoError> {
+    let value = reader.read_se()?;
+    if !(i32::from(min)..=i32::from(max)).contains(&value) {
+        return Err(VideoError::FieldOutOfRange {
+            field,
+            value: value.into(),
+        });
+    }
+    Ok(value as i8)
+}
+
 /// Parse HEVC SPS from NAL unit payload (after the 2-byte NAL header).
 pub fn parse_hevc_sps(data: &[u8]) -> Result<HevcSps, VideoError> {
     parse_hevc_sps_with_window(data).map(|(sps, _)| sps)
 }
 
-fn parse_hevc_sps_with_window(data: &[u8]) -> Result<(HevcSps, [u32; 4]), VideoError> {
+pub(crate) struct HevcSpsMetadata {
+    pub(crate) window: [u32; 4],
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) max_dpb_minus1: [u32; 7],
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) max_reorder: [u32; 7],
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) amp_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) scaling_list_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) uses_long_term_refs: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) temporal_mvp: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) strong_intra_smoothing: bool,
+}
+
+pub(crate) struct HevcWindow {
+    pub(crate) left: usize,
+    pub(crate) top: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl HevcWindow {
+    pub(crate) fn new(sps: &HevcSps, offsets: [u32; 4]) -> Result<Self, VideoError> {
+        let [left, right, top, bottom] = offsets.map(u64::from);
+        let sub_w = sps.sub_width_c() as u64;
+        let sub_h = sps.sub_height_c() as u64;
+        let crop_w = (left + right) * sub_w;
+        let crop_h = (top + bottom) * sub_h;
+        if crop_w >= u64::from(sps.pic_width) || crop_h >= u64::from(sps.pic_height) {
+            return Err(VideoError::Malformed {
+                what: "HEVC conformance window",
+            });
+        }
+        Ok(Self {
+            left: (left * sub_w) as usize,
+            top: (top * sub_h) as usize,
+            width: sps.pic_width as usize - crop_w as usize,
+            height: sps.pic_height as usize - crop_h as usize,
+        })
+    }
+
+    pub(crate) fn crop_rgb(&self, rgb: &mut Vec<u8>, stride_px: usize) {
+        if self.width != stride_px || self.left != 0 || self.top != 0 {
+            for row in 0..self.height {
+                let source = ((self.top + row) * stride_px + self.left) * 3;
+                rgb.copy_within(source..source + self.width * 3, row * self.width * 3);
+            }
+        }
+        rgb.truncate(self.width * self.height * 3);
+    }
+}
+
+pub(crate) fn parse_hevc_sps_with_window(
+    data: &[u8],
+) -> Result<(HevcSps, HevcSpsMetadata), VideoError> {
     let rbsp = super::h264_params::remove_emulation_prevention(data);
     let mut reader = BitstreamReader::new(&rbsp);
     let vps_id = reader.read_bits(4)? as u8;
@@ -383,8 +481,8 @@ fn parse_hevc_sps_with_window(data: &[u8]) -> Result<(HevcSps, [u32; 4]), VideoE
     // Skip profile_tier_level (simplified — fixed-length approximation)
     skip_profile_tier_level(&mut reader, max_sub_layers)?;
 
-    let sps_id = reader.read_ue()? as u8;
-    let chroma_format_idc = reader.read_ue()? as u8;
+    let sps_id = read_ue_u8(&mut reader, "HEVC sps_seq_parameter_set_id", 15)?;
+    let chroma_format_idc = read_ue_u8(&mut reader, "HEVC chroma_format_idc", 3)?;
     let separate_colour_plane_flag = if chroma_format_idc == 3 {
         reader.read_bit()? != 0
     } else {
@@ -436,18 +534,45 @@ fn parse_hevc_sps_with_window(data: &[u8]) -> Result<(HevcSps, [u32; 4]), VideoE
     } else {
         max_sub_layers - 1
     };
-    for _ in start..max_sub_layers {
-        reader.read_ue()?; // max_dec_pic_buffering_minus1
-        reader.read_ue()?; // max_num_reorder_pics
+    let mut _max_dpb_minus1 = [0; 7];
+    let mut _max_reorder = [0; 7];
+    for layer in usize::from(start)..usize::from(max_sub_layers) {
+        _max_dpb_minus1[layer] = reader.read_ue()?;
+        _max_reorder[layer] = reader.read_ue()?;
         reader.read_ue()?; // max_latency_increase_plus1
     }
+    if start != 0 {
+        let previous = usize::from(start);
+        let dpb = _max_dpb_minus1[previous];
+        let reorder = _max_reorder[previous];
+        _max_dpb_minus1[..previous].fill(dpb);
+        _max_reorder[..previous].fill(reorder);
+    }
 
-    let log2_min_cb_size = reader.read_ue()? as u8 + 3;
-    let log2_diff_max_min_cb_size = reader.read_ue()? as u8;
-    let log2_min_transform_size = reader.read_ue()? as u8 + 2;
-    let log2_diff_max_min_transform_size = reader.read_ue()? as u8;
-    let max_transform_hierarchy_depth_inter = reader.read_ue()? as u8;
-    let max_transform_hierarchy_depth_intra = reader.read_ue()? as u8;
+    let log2_min_cb_size = read_ue_u8(
+        &mut reader,
+        "HEVC log2_min_luma_coding_block_size_minus3",
+        3,
+    )? + 3;
+    let log2_diff_max_min_cb_size = read_ue_u8(
+        &mut reader,
+        "HEVC log2_diff_max_min_luma_coding_block_size",
+        4,
+    )?;
+    let log2_min_transform_size = read_ue_u8(
+        &mut reader,
+        "HEVC log2_min_luma_transform_block_size_minus2",
+        3,
+    )? + 2;
+    let log2_diff_max_min_transform_size = read_ue_u8(
+        &mut reader,
+        "HEVC log2_diff_max_min_luma_transform_block_size",
+        3,
+    )?;
+    let max_transform_hierarchy_depth_inter =
+        read_ue_u8(&mut reader, "HEVC max_transform_hierarchy_depth_inter", 4)?;
+    let max_transform_hierarchy_depth_intra =
+        read_ue_u8(&mut reader, "HEVC max_transform_hierarchy_depth_intra", 4)?;
 
     // scaling_list_enabled_flag
     let scaling_list_enabled = reader.read_bit()? != 0;
@@ -473,7 +598,8 @@ fn parse_hevc_sps_with_window(data: &[u8]) -> Result<(HevcSps, [u32; 4]), VideoE
         reader.read_bit()?; // pcm_loop_filter_disabled_flag
     }
 
-    let num_short_term_ref_pic_sets = reader.read_ue()? as u8;
+    let num_short_term_ref_pic_sets =
+        read_ue_u8(&mut reader, "HEVC num_short_term_ref_pic_sets", 64)?;
     // Skip actual short-term ref pic set parsing (complex; fill defaults below)
 
     // For remaining flags that require parsing the ref pic sets first,
@@ -503,7 +629,43 @@ fn parse_hevc_sps_with_window(data: &[u8]) -> Result<(HevcSps, [u32; 4]), VideoE
         strong_intra_smoothing_enabled: false,
         lt_ref_pic_poc_lsb_sps: Vec::new(),
     };
-    Ok((sps, window))
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    let (_uses_long_term_refs, _temporal_mvp, _strong_intra_smoothing) =
+        if num_short_term_ref_pic_sets == 0 {
+            let long_term = reader.read_bit().unwrap_or(1) != 0;
+            // Hardware decoding currently accepts explicit slice-local RPS only.
+            if long_term {
+                (true, false, false)
+            } else {
+                (
+                    false,
+                    reader.read_bit().unwrap_or(0) != 0,
+                    reader.read_bit().unwrap_or(0) != 0,
+                )
+            }
+        } else {
+            (true, false, false)
+        };
+    Ok((
+        sps,
+        HevcSpsMetadata {
+            window,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            max_dpb_minus1: _max_dpb_minus1,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            max_reorder: _max_reorder,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            amp_enabled: _amp_enabled != 0,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            scaling_list_enabled,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            uses_long_term_refs: _uses_long_term_refs,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            temporal_mvp: _temporal_mvp,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            strong_intra_smoothing: _strong_intra_smoothing,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -514,9 +676,27 @@ fn parse_hevc_sps_with_window(data: &[u8]) -> Result<(HevcSps, [u32; 4]), VideoE
 pub fn parse_hevc_pps(data: &[u8]) -> Result<HevcPps, VideoError> {
     let rbsp = super::h264_params::remove_emulation_prevention(data);
     let mut reader = BitstreamReader::new(&rbsp);
+    read_hevc_pps(&mut reader).map(|(pps, _)| pps)
+}
 
-    let pps_id = reader.read_ue()? as u8;
-    let sps_id = reader.read_ue()? as u8;
+pub(crate) struct HevcPpsMetadata {
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) qp_delta_depth: u32,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) slice_chroma_qp_offsets_present: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) transquant_bypass_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) beta_offset_div2: i32,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    pub(crate) tc_offset_div2: i32,
+}
+
+pub(crate) fn read_hevc_pps(
+    reader: &mut BitstreamReader<'_>,
+) -> Result<(HevcPps, HevcPpsMetadata), VideoError> {
+    let pps_id = read_ue_u8(reader, "HEVC pps_pic_parameter_set_id", 63)?;
+    let sps_id = read_ue_u8(reader, "HEVC pps_seq_parameter_set_id", 15)?;
     let dependent_slice_segments_enabled = reader.read_bit()? != 0;
     let output_flag_present = reader.read_bit()? != 0;
     let num_extra_slice_header_bits = reader.read_bits(3)? as u8;
@@ -538,16 +718,17 @@ pub fn parse_hevc_pps(data: &[u8]) -> Result<HevcPps, VideoError> {
     }
     let num_ref_idx_l0_default = num_ref_idx_l0_default_minus1 as u8 + 1;
     let num_ref_idx_l1_default = num_ref_idx_l1_default_minus1 as u8 + 1;
-    let init_qp_minus26 = reader.read_se()?;
-    let init_qp = (26 + init_qp_minus26) as i8;
+    let init_qp = read_se_i8(reader, "HEVC init_qp_minus26", -74, 25)? + 26;
     let constrained_intra_pred = reader.read_bit()? != 0;
     let transform_skip_enabled = reader.read_bit()? != 0;
     let cu_qp_delta_enabled = reader.read_bit()? != 0;
-    if cu_qp_delta_enabled {
-        reader.read_ue()?; // diff_cu_qp_delta_depth
-    }
-    let cb_qp_offset = reader.read_se()? as i8;
-    let cr_qp_offset = reader.read_se()? as i8;
+    let _qp_delta_depth = if cu_qp_delta_enabled {
+        reader.read_ue()?
+    } else {
+        0
+    };
+    let cb_qp_offset = read_se_i8(reader, "HEVC pps_cb_qp_offset", -12, 12)?;
+    let cr_qp_offset = read_se_i8(reader, "HEVC pps_cr_qp_offset", -12, 12)?;
     let _slice_chroma_qp_offsets_present = reader.read_bit()?;
     let weighted_pred_flag = reader.read_bit()? != 0;
     let weighted_bipred_flag = reader.read_bit()? != 0;
@@ -574,7 +755,7 @@ pub fn parse_hevc_pps(data: &[u8]) -> Result<HevcPps, VideoError> {
             }
         }
     }
-    if tiles_enabled || entropy_coding_sync_enabled {
+    if tiles_enabled {
         loop_filter_across_tiles_enabled = reader.read_bit()? != 0;
     }
 
@@ -582,16 +763,17 @@ pub fn parse_hevc_pps(data: &[u8]) -> Result<HevcPps, VideoError> {
     let deblocking_filter_control_present = reader.read_bit()? != 0;
     let mut deblocking_filter_override_enabled = false;
     let mut deblocking_filter_disabled = false;
+    let (mut _beta_offset_div2, mut _tc_offset_div2) = (0, 0);
     if deblocking_filter_control_present {
         deblocking_filter_override_enabled = reader.read_bit()? != 0;
         deblocking_filter_disabled = reader.read_bit()? != 0;
         if !deblocking_filter_disabled {
-            reader.read_se()?; // pps_beta_offset_div2
-            reader.read_se()?; // pps_tc_offset_div2
+            _beta_offset_div2 = reader.read_se()?;
+            _tc_offset_div2 = reader.read_se()?;
         }
     }
 
-    Ok(HevcPps {
+    let pps = HevcPps {
         pps_id,
         sps_id,
         dependent_slice_segments_enabled,
@@ -619,7 +801,22 @@ pub fn parse_hevc_pps(data: &[u8]) -> Result<HevcPps, VideoError> {
         loop_filter_across_tiles_enabled,
         weighted_pred_flag,
         weighted_bipred_flag,
-    })
+    };
+    Ok((
+        pps,
+        HevcPpsMetadata {
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            qp_delta_depth: _qp_delta_depth,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            slice_chroma_qp_offsets_present: _slice_chroma_qp_offsets_present != 0,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            transquant_bypass_enabled: _transquant_bypass_enabled != 0,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            beta_offset_div2: _beta_offset_div2,
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            tc_offset_div2: _tc_offset_div2,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1827,9 +2024,9 @@ impl HevcDecoder {
                 Ok(None)
             }
             HevcNalUnitType::SpsNut => {
-                let (sps, window) = parse_hevc_sps_with_window(payload)?;
+                let (sps, metadata) = parse_hevc_sps_with_window(payload)?;
                 self.sps = Some(sps);
-                self.conformance_window = window;
+                self.conformance_window = metadata.window;
                 Ok(None)
             }
             HevcNalUnitType::PpsNut => {
@@ -1909,18 +2106,7 @@ impl HevcDecoder {
                 height: h,
             });
         }
-        let [left, right, top, bottom] = self.conformance_window.map(u64::from);
-        let sub_w = sps.sub_width_c() as u64;
-        let sub_h = sps.sub_height_c() as u64;
-        let crop_w = (left + right) * sub_w;
-        let crop_h = (top + bottom) * sub_h;
-        if crop_w >= w as u64 || crop_h >= h as u64 {
-            return Err(VideoError::Malformed {
-                what: "HEVC conformance window",
-            });
-        }
-        let width = w - crop_w as usize;
-        let height = h - crop_h as usize;
+        let window = HevcWindow::new(sps, self.conformance_window)?;
         let ctu_size_log2 = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
         if !(3..=7).contains(&ctu_size_log2) {
             return Err(VideoError::FieldOutOfRange {
@@ -2192,17 +2378,7 @@ impl HevcDecoder {
                 sps.sub_width_c(),
                 sps.sub_height_c(),
             );
-            if width != w || height != h {
-                let left = (left * sub_w) as usize;
-                let top = (top * sub_h) as usize;
-                if width != w || left != 0 || top != 0 {
-                    for row in 0..height {
-                        let source = ((top + row) * w + left) * 3;
-                        rgb.copy_within(source..source + width * 3, row * width * 3);
-                    }
-                }
-                rgb.truncate(width * height * 3);
-            }
+            window.crop_rgb(&mut rgb, w);
             rgb
         };
 
@@ -2239,8 +2415,8 @@ impl HevcDecoder {
         self.recon_cr = recon_cr;
 
         Ok(Some(crate::DecodedFrame {
-            width,
-            height,
+            width: window.width,
+            height: window.height,
             rgb8_data: rgb,
             timestamp_us: 0,
             keyframe: is_keyframe,
@@ -2335,6 +2511,18 @@ pub fn parse_hevc_annex_b(data: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_tier_level_skips_signalled_sublayer_fields() -> Result<(), VideoError> {
+        let mut data = [0; 27];
+        data[12] = 0xc0; // Profile and level present for the first sublayer.
+        data[25] = 120; // Level for the first sublayer.
+        data[26] = 0xa5; // First byte following profile_tier_level.
+        let mut reader = BitstreamReader::new(&data);
+        skip_profile_tier_level(&mut reader, 2)?;
+        assert_eq!(reader.read_bits(8)?, 0xa5);
+        Ok(())
+    }
     use crate::BitstreamReader;
 
     // -- Test helpers (same convention as h264_decoder.rs) -------------------

@@ -17,6 +17,85 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
+#[test]
+#[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]
+fn vaapi_hevc_main_and_main10_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    use yscv_video::hw_decode::HwBackend;
+
+    // libx265 at 320x238 and 8 fps with B pictures. The weighted stream varies
+    // luma and chroma. The WPP stream uses three temporal sublayers.
+    // FNV-1a digests of the FFmpeg output converted with the same BT.601 matrix.
+    let cases = [
+        (
+            "vaapi_main_weighted_320x238.mp4",
+            8,
+            [
+                0xeff3a24c5fddbb42,
+                0xcc14ddccf3d05dbd,
+                0x89603cf7e7c55e55,
+                0x28a7fde547b59044,
+                0xd81ecaf62fc6e1ce,
+                0x9e6ed21b3da35f66,
+                0x50459160d3a98340,
+                0xc469e88ed0b04431,
+                0x6d53471c1968e1f7,
+            ],
+        ),
+        (
+            "vaapi_main10_320x238.mp4",
+            10,
+            [
+                0xb404b6a7e5f34c5d,
+                0x772ad9d3b5f302be,
+                0x6fcd97f0c2dabf90,
+                0x2f917f700612ff52,
+                0x8764de4cd4168312,
+                0xffab5160b273be2c,
+                0x2f7f60f53b14a602,
+                0xb7b7347d9a73f6dd,
+                0xc270d02307b5be05,
+            ],
+        ),
+        (
+            "vaapi_main_wpp_320x238.mp4",
+            8,
+            [
+                0x8b406b203e1efbf2,
+                0x828f361ab91442cb,
+                0x982d558007ae47a9,
+                0x736a4b0248c1eed6,
+                0xdea2364307ae3f30,
+                0x9f6ce2906d4d8134,
+                0x74210557c07ec3dd,
+                0xce229183ef978c50,
+                0x5afb4e24dbfe215f,
+            ],
+        ),
+    ];
+    for (name, bit_depth, digests) in cases {
+        let mut reader = Mp4VideoReader::open_hw(&fixture(name))?;
+        for (index, digest) in digests.into_iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(reader.hw_backend(), HwBackend::Vaapi);
+            assert_eq!(
+                (frame.width, frame.height, frame.bit_depth),
+                (320, 238, bit_depth)
+            );
+            assert_eq!(frame.timestamp_us, index as u64 * 125_000);
+            let hash = frame
+                .rgb8_data
+                .iter()
+                .fold(0xcbf29ce484222325u64, |hash, &byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+                });
+            assert_eq!(hash, digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn hevc_applies_the_sps_conformance_window() -> Result<(), Box<dyn std::error::Error>> {
     // testsrc2, 128x94 at 8 fps, two libx265 IDRs coded as 128x96.

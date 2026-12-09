@@ -20,7 +20,7 @@ while let Some(frame) = reader.next_frame()? {
 | **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
-| **HW decode** | VideoToolbox (macOS), VA-API (Linux, progressive H.264 Constrained Baseline/Main/High 8-bit 4:2:0 with short-term references and flat scaling matrices), NVDEC, MediaFoundation |
+| **HW decode** | VideoToolbox (macOS), VA-API (Linux, H.264 Constrained Baseline/Main/High and HEVC Main/Main 10), NVDEC, MediaFoundation |
 | **Camera** | Live capture via Nokhwa (optional) |
 | **Audio** | AAC/ALAC/Opus/Vorbis/MP3/FLAC codec detection |
 | **Color** | YUV420→RGB8 with NEON/SSE2 SIMD |
@@ -31,13 +31,20 @@ MP4 selects its codec, configuration and samples from the first video track.
 Tracks that change sample descriptions during playback return an error at open.
 MP4 frames carry presentation timestamps in microseconds. The reader accounts
 for composition offsets and the start of the first media edit. The reader returns
-software HEVC and VA-API H.264 frames in presentation order. The software HEVC
-decoder crops its output to the SPS conformance window. MKV video packets
+software HEVC and VA-API H.264 or HEVC frames in presentation order. HEVC
+crops its output to the SPS conformance window. MKV video packets
 come from the first numbered video track, with AAC metadata available separately.
 `Mp4VideoReader::open_hw` uses software if the selected backend fails before
 returning a frame. When both Linux backends are enabled, it prefers an initialized
 NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
 the MP4 sample entry.
+
+VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
+references and flat scaling matrices. HEVC Main and Main 10 support I/P/B
+pictures, explicit short-term references, weighted prediction, temporal
+sublayers and WPP. HEVC requires independent slices. Tile grids, custom
+scaling matrices and SPS reference sets require another backend. Main 10 reports
+the source bit depth and returns RGB8 converted from the P010 surface.
 
 ## Direct composition and frame delivery
 
@@ -127,9 +134,11 @@ native-camera = []     # Live camera input
 surface/reference pixel parity, SIMD tails, clipping, overflow, independent frame
 readers, close/wakeup races and timeout deadlines.
 
-Run the H.264 High reference check on Linux with a VA-API render node.
+Run the H.264 High and HEVC reference checks on Linux with a VA-API render node.
 
 ```sh
 cargo test -p yscv-video --features vaapi --test h264_integration \
   vaapi_h264_high_b_frames_match_ffmpeg -- --ignored
+cargo test -p yscv-video --features vaapi --test hevc_integration \
+  vaapi_hevc_main_and_main10_match_ffmpeg -- --ignored
 ```
