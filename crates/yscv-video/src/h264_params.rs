@@ -353,6 +353,10 @@ pub struct Pps {
 
 /// Parses a PPS NAL unit (without the NAL header byte).
 pub fn parse_pps(nal_data: &[u8]) -> Result<Pps, VideoError> {
+    parse_pps_with_constraints(nal_data).map(|(pps, _)| pps)
+}
+
+pub(crate) fn parse_pps_with_constraints(nal_data: &[u8]) -> Result<(Pps, bool), VideoError> {
     if nal_data.is_empty() {
         return Err(VideoError::Truncated { what: "H.264 PPS" });
     }
@@ -422,7 +426,7 @@ pub fn parse_pps(nal_data: &[u8]) -> Result<Pps, VideoError> {
     // chroma_qp_index_offset
     let chroma_qp_index_offset = r.read_se()?;
     let deblocking_filter_control_present_flag = r.read_bit()? == 1;
-    let _constrained_intra_pred_flag = r.read_bit()?;
+    let constrained_intra_pred_flag = r.read_bit()? != 0;
     let redundant_pic_cnt_present_flag = r.read_bit()? == 1;
 
     // High-profile PPS extension (transform_8x8_mode_flag, pic_scaling_matrix,
@@ -437,7 +441,7 @@ pub fn parse_pps(nal_data: &[u8]) -> Result<Pps, VideoError> {
     // Remaining high-profile fields (pic_scaling_matrix, second_chroma_qp_index_offset)
     // are not needed for the current decode path.
 
-    Ok(Pps {
+    let pps = Pps {
         pps_id,
         sps_id,
         entropy_coding_mode_flag,
@@ -459,7 +463,8 @@ pub fn parse_pps(nal_data: &[u8]) -> Result<Pps, VideoError> {
         transform_8x8_mode_flag,
         bottom_field_pic_order_present,
         redundant_pic_cnt_present_flag,
-    })
+    };
+    Ok((pps, constrained_intra_pred_flag))
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +693,16 @@ pub(crate) fn parse_slice_header(
     is_idr: bool,
     is_reference: bool,
 ) -> Result<SliceHeader, VideoError> {
+    parse_slice_header_with_marking(r, sps, pps, is_idr, is_reference).map(|(header, _)| header)
+}
+
+pub(crate) fn parse_slice_header_with_marking(
+    r: &mut BitstreamReader<'_>,
+    sps: &Sps,
+    pps: &Pps,
+    is_idr: bool,
+    is_reference: bool,
+) -> Result<(SliceHeader, bool), VideoError> {
     let first_mb_in_slice = r.read_ue()?;
     let slice_type = r.read_ue()?;
     let pps_id = r.read_ue()?;
@@ -810,12 +825,14 @@ pub(crate) fn parse_slice_header(
     // streams use op 1 to explicitly retire a B reference after its mini-GOP,
     // so the sliding-window FIFO alone would keep the wrong DPB entries.
     let mut mmco: Vec<(u32, u32)> = Vec::new();
+    let mut explicit_marking = false;
     if is_idr {
         let _no_output_of_prior_pics = r.read_bit()?;
-        let _long_term_reference_flag = r.read_bit()?;
+        explicit_marking = r.read_bit()? != 0;
     } else if is_reference {
         let adaptive = r.read_bit()? == 1;
         if adaptive {
+            explicit_marking = true;
             loop {
                 let op = r.read_ue()?;
                 if op == 0 {
@@ -887,7 +904,7 @@ pub(crate) fn parse_slice_header(
         }
     }
 
-    Ok(SliceHeader {
+    let header = SliceHeader {
         first_mb_in_slice,
         slice_type,
         pps_id,
@@ -909,5 +926,6 @@ pub(crate) fn parse_slice_header(
         num_ref_idx_l1_active,
         ref_list_mods_l1,
         mmco,
-    })
+    };
+    Ok((header, explicit_marking))
 }

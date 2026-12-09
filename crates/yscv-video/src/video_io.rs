@@ -1,4 +1,5 @@
 use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -268,6 +269,10 @@ pub struct Mp4VideoReader {
     sample_table: Vec<(u64, u32)>,
     /// MP4 presentation timestamps, stored in sample (decode) order.
     sample_timestamps: Vec<u64>,
+    /// Earliest timestamp at or after each sample, present for reordered HEVC.
+    hevc_pending_timestamps: Vec<u64>,
+    /// Reconstructed HEVC frames waiting for earlier presentation timestamps.
+    hevc_frames: BTreeMap<(u64, usize), super::codec::DecodedFrame>,
     /// NAL length size from avcC/hvcC (typically 4).
     nal_length_size: usize,
     /// Current sample index.
@@ -372,6 +377,15 @@ impl Mp4VideoReader {
             });
         }
         let sample_timestamps = sample_timestamps(&moov_data, sample_table.len());
+        let mut hevc_pending_timestamps = Vec::new();
+        if detected_codec == Mp4Codec::Hevc && !sample_timestamps.is_sorted() {
+            hevc_pending_timestamps.clone_from(&sample_timestamps);
+            let mut earliest = u64::MAX;
+            for timestamp in hevc_pending_timestamps.iter_mut().rev() {
+                earliest = earliest.min(*timestamp);
+                *timestamp = earliest;
+            }
+        }
 
         // Step 3: Extract parameter sets (tiny — SPS/PPS/VPS < 1KB)
         let mut param_nals_h264 = Vec::new();
@@ -407,6 +421,8 @@ impl Mp4VideoReader {
             param_nals_hevc,
             sample_table,
             sample_timestamps,
+            hevc_pending_timestamps,
+            hevc_frames: BTreeMap::new(),
             nal_length_size,
             current_sample: 0,
             params_fed: false,
@@ -588,6 +604,10 @@ impl Mp4VideoReader {
             return Ok(None);
         }
 
+        if self.codec == Mp4Codec::Hevc {
+            return self.next_hevc_frame();
+        }
+
         // Streaming: read one sample at a time from file
         while self.current_sample < self.sample_table.len() {
             let idx = self.current_sample;
@@ -601,31 +621,17 @@ impl Mp4VideoReader {
                 if nal_data.is_empty() {
                     continue;
                 }
-                match self.codec {
-                    Mp4Codec::H264 => {
-                        let Mp4Decoder::H264(ref mut dec) = self.decoder else {
-                            continue;
-                        };
-                        let header = nal_data[0];
-                        let nal = super::codec::NalUnit {
-                            nal_type: super::codec::NalUnitType::from_byte(header),
-                            nal_ref_idc: (header >> 5) & 3,
-                            data: nal_data,
-                        };
-                        if let Some(frame) = dec.process_nal_at(&nal, timestamp_us)? {
-                            return Ok(Some(frame));
-                        }
-                    }
-                    Mp4Codec::Hevc => {
-                        let Mp4Decoder::Hevc(ref mut dec) = self.decoder else {
-                            continue;
-                        };
-                        if let Some(mut frame) = dec.decode_nal(&nal_data)? {
-                            frame.timestamp_us = timestamp_us;
-                            return Ok(Some(frame));
-                        }
-                    }
-                    Mp4Codec::Av1 => unreachable!("AV1 handled above"),
+                let Mp4Decoder::H264(ref mut dec) = self.decoder else {
+                    continue;
+                };
+                let header = nal_data[0];
+                let nal = super::codec::NalUnit {
+                    nal_type: super::codec::NalUnitType::from_byte(header),
+                    nal_ref_idc: (header >> 5) & 3,
+                    data: nal_data,
+                };
+                if let Some(frame) = dec.process_nal_at(&nal, timestamp_us)? {
+                    return Ok(Some(frame));
                 }
             }
         }
@@ -640,6 +646,44 @@ impl Mp4VideoReader {
             }
         }
         Ok(self.flush_queue.pop_front())
+    }
+
+    fn next_hevc_frame(&mut self) -> Result<Option<super::codec::DecodedFrame>, VideoError> {
+        loop {
+            if let Some((&(timestamp, _), _)) = self.hevc_frames.first_key_value()
+                && self
+                    .hevc_pending_timestamps
+                    .get(self.current_sample)
+                    .is_none_or(|&earliest| timestamp <= earliest)
+            {
+                return Ok(self.hevc_frames.pop_first().map(|(_, frame)| frame));
+            }
+            let index = self.current_sample;
+            if index == self.sample_table.len() {
+                return Ok(None);
+            }
+            let sample = self.read_sample(index)?;
+            self.current_sample += 1;
+            let Mp4Decoder::Hevc(ref mut decoder) = self.decoder else {
+                return Ok(None);
+            };
+            for nal in parse_length_prefixed_nals(&sample, self.nal_length_size) {
+                if let Some(mut frame) = decoder.decode_nal(&nal)? {
+                    frame.timestamp_us = self.sample_timestamps[index];
+                    if self.hevc_pending_timestamps.is_empty() {
+                        return Ok(Some(frame));
+                    }
+                    // HEVC bounds the decoded picture buffer at 16 pictures.
+                    if self.hevc_frames.len() >= 16 {
+                        return Err(VideoError::Malformed {
+                            what: "MP4 HEVC presentation order",
+                        });
+                    }
+                    self.hevc_frames.insert((frame.timestamp_us, index), frame);
+                    break;
+                }
+            }
+        }
     }
 
     /// Decode the next frame in luma-only mode (skip RGB conversion entirely).
@@ -665,6 +709,7 @@ impl Mp4VideoReader {
         self.params_fed = false;
         self.flushed = false;
         self.flush_queue.clear();
+        self.hevc_frames.clear();
         match self.codec {
             Mp4Codec::H264 => {
                 self.decoder = Mp4Decoder::H264(super::h264_decoder::H264Decoder::new());

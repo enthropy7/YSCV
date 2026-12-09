@@ -20,7 +20,7 @@ while let Some(frame) = reader.next_frame()? {
 | **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
-| **HW decode** | VideoToolbox (macOS), VA-API (Linux), NVDEC, MediaFoundation |
+| **HW decode** | VideoToolbox (macOS), VA-API (Linux, single-reference H.264 Constrained Baseline), NVDEC, MediaFoundation |
 | **Camera** | Live capture via Nokhwa (optional) |
 | **Audio** | AAC/ALAC/Opus/Vorbis/MP3/FLAC codec detection |
 | **Color** | YUV420→RGB8 with NEON/SSE2 SIMD |
@@ -28,7 +28,8 @@ while let Some(frame) = reader.next_frame()? {
 | **Frame broadcast** | One retained frame, independent readers, shared pixel buffers, capture timestamps, bounded waits and close notification |
 
 MP4 frames carry presentation timestamps in microseconds. The reader accounts
-for composition offsets and the start of the first media edit. MKV video packets
+for composition offsets and the start of the first media edit. Software HEVC
+frames from MP4 are returned in presentation order. MKV video packets
 come from the first numbered video track, with AAC metadata available separately.
 `Mp4VideoReader::open_hw` uses software if the selected backend fails before
 returning a frame. When both Linux backends are enabled, it prefers an initialized

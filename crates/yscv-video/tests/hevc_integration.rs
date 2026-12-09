@@ -70,7 +70,7 @@ fn hevc_main_pb_decodes_without_panic() {
     let mut reader = Mp4VideoReader::open(&path).expect("open Main P/B HEVC fixture");
 
     let mut decoded_count = 0usize;
-    while let Ok(Some(frame)) = reader.next_frame() {
+    while let Some(frame) = reader.next_frame().expect("decode HEVC P/B frame") {
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 240);
         assert_frame_dimensions(frame.rgb8_data.len(), 320, 240);
@@ -80,11 +80,19 @@ fn hevc_main_pb_decodes_without_panic() {
             max > min,
             "P/B frame {decoded_count} is uniform; decoder may have stalled"
         );
+        // The reference frame interval is 1/15 s. Container timestamps use integer microseconds.
+        assert_eq!(frame.timestamp_us, decoded_count as u64 * 1_000_000 / 15);
         decoded_count += 1;
     }
-    assert!(
-        decoded_count > 0,
-        "Main P/B fixture should produce at least one decoded frame"
+    assert_eq!(decoded_count, 15);
+    reader.seek_start();
+    assert_eq!(
+        reader
+            .next_frame()
+            .expect("decode after seek")
+            .expect("first frame")
+            .timestamp_us,
+        0
     );
 }
 

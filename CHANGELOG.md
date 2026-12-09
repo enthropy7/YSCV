@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **VA-API H.264 and HEVC display order.** Linux VA-API submits picture,
+  quantization and slice parameters for progressive single-reference H.264
+  Constrained Baseline. The software MP4 reader presents HEVC frames in timestamp
+  order when composition offsets reorder samples.
 - **Video compatibility.** MP4 readers preserve sample presentation timestamps
   through H.264 frame reordering and end-of-stream flush. MKV demuxing indexes
   only the selected video track, including in files with AAC audio.

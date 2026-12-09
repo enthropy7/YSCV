@@ -960,8 +960,15 @@ pub mod videotoolbox {
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 #[allow(unsafe_code, non_camel_case_types)]
 pub mod vaapi {
+    use super::super::h264_bitstream::BitstreamReader;
+    use super::super::h264_params::{
+        Pps, Sps, parse_pps_with_constraints, parse_slice_header_with_marking, parse_sps,
+        remove_emulation_prevention,
+    };
     use super::*;
-    use std::ffi::{c_char, c_void};
+    use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
+    use std::os::fd::AsRawFd;
     use std::ptr;
 
     // --- Raw FFI to libva ---
@@ -974,10 +981,19 @@ pub mod vaapi {
     type VAProfile = i32;
     type VAEntrypoint = i32;
 
-    const VA_PROFILE_H264_HIGH: VAProfile = 7;
-    const VA_PROFILE_HEVC_MAIN: VAProfile = 12;
+    const VA_PROFILE_H264_CONSTRAINED_BASELINE: VAProfile = 13;
     const VA_ENTRYPOINT_VLD: VAEntrypoint = 1;
     const VA_STATUS_SUCCESS: VAStatus = 0;
+    const VA_INVALID_ID: u32 = u32::MAX;
+    const VA_PROGRESSIVE: i32 = 1;
+    const VA_RT_FORMAT_YUV420: u32 = 1;
+    const VA_PICTURE_PARAMETER_BUFFER: i32 = 0;
+    const VA_IQ_MATRIX_BUFFER: i32 = 1;
+    const VA_SLICE_PARAMETER_BUFFER: i32 = 4;
+    const VA_SLICE_DATA_BUFFER: i32 = 5;
+    const VA_PICTURE_H264_INVALID: u32 = 1;
+    const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 8;
+    const VA_FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
 
     #[link(name = "va")]
     unsafe extern "C" {
@@ -1034,6 +1050,22 @@ pub mod vaapi {
         fn vaEndPicture(dpy: VADisplay, context: VAContextID) -> VAStatus;
         fn vaSyncSurface(dpy: VADisplay, render_target: VASurfaceID) -> VAStatus;
         fn vaDeriveImage(dpy: VADisplay, surface: VASurfaceID, image: *mut VAImage) -> VAStatus;
+        fn vaCreateImage(
+            dpy: VADisplay,
+            format: *mut VAImageFormat,
+            width: i32,
+            height: i32,
+            image: *mut VAImage,
+        ) -> VAStatus;
+        fn vaGetImage(
+            dpy: VADisplay,
+            surface: VASurfaceID,
+            x: i32,
+            y: i32,
+            width: u32,
+            height: u32,
+            image: u32,
+        ) -> VAStatus;
         fn vaMapBuffer(dpy: VADisplay, buf_id: VABufferID, pbuf: *mut *mut c_void) -> VAStatus;
         fn vaUnmapBuffer(dpy: VADisplay, buf_id: VABufferID) -> VAStatus;
         fn vaDestroyImage(dpy: VADisplay, image_id: u32) -> VAStatus;
@@ -1062,6 +1094,7 @@ pub mod vaapi {
         num_palette_entries: i32,
         entry_bytes: i32,
         component_order: [i8; 4],
+        reserved: [u32; 4],
     }
 
     #[repr(C)]
@@ -1074,379 +1107,367 @@ pub mod vaapi {
         green_mask: u32,
         blue_mask: u32,
         alpha_mask: u32,
+        reserved: [u32; 4],
     }
 
-    const VA_RT_FORMAT_YUV420: u32 = 0x00000001;
-    const VA_SLICE_DATA_BUFFER_TYPE: i32 = 5;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VAPictureH264 {
+        picture_id: VASurfaceID,
+        frame_idx: u32,
+        flags: u32,
+        top_field_order_cnt: i32,
+        bottom_field_order_cnt: i32,
+        reserved: [u32; 4],
+    }
+
+    impl VAPictureH264 {
+        const INVALID: Self = Self {
+            picture_id: VA_INVALID_ID,
+            frame_idx: 0,
+            flags: VA_PICTURE_H264_INVALID,
+            top_field_order_cnt: 0,
+            bottom_field_order_cnt: 0,
+            reserved: [0; 4],
+        };
+    }
+
+    #[repr(C)]
+    struct VAPictureParameterBufferH264 {
+        current: VAPictureH264,
+        references: [VAPictureH264; 16],
+        width_in_mbs_minus1: u16,
+        height_in_mbs_minus1: u16,
+        luma_depth_minus8: u8,
+        chroma_depth_minus8: u8,
+        num_ref_frames: u8,
+        seq_fields: u32,
+        num_slice_groups_minus1: u8,
+        slice_group_map_type: u8,
+        slice_group_change_rate_minus1: u16,
+        pic_init_qp_minus26: i8,
+        pic_init_qs_minus26: i8,
+        chroma_qp_index_offset: i8,
+        second_chroma_qp_index_offset: i8,
+        pic_fields: u32,
+        frame_num: u16,
+        reserved: [u32; 8],
+    }
+
+    #[repr(C)]
+    struct VAIQMatrixBufferH264 {
+        scaling_list_4x4: [[u8; 16]; 6],
+        scaling_list_8x8: [[u8; 64]; 2],
+        reserved: [u32; 4],
+    }
+
+    #[repr(C)]
+    struct VASliceParameterBufferH264 {
+        slice_data_size: u32,
+        slice_data_offset: u32,
+        slice_data_flag: u32,
+        slice_data_bit_offset: u16,
+        first_mb_in_slice: u16,
+        slice_type: u8,
+        direct_spatial_mv_pred_flag: u8,
+        num_ref_idx_l0_active_minus1: u8,
+        num_ref_idx_l1_active_minus1: u8,
+        cabac_init_idc: u8,
+        slice_qp_delta: i8,
+        disable_deblocking_filter_idc: u8,
+        slice_alpha_c0_offset_div2: i8,
+        slice_beta_offset_div2: i8,
+        ref_pic_list0: [VAPictureH264; 32],
+        ref_pic_list1: [VAPictureH264; 32],
+        luma_log2_weight_denom: u8,
+        chroma_log2_weight_denom: u8,
+        luma_weight_l0_flag: u8,
+        luma_weight_l0: [i16; 32],
+        luma_offset_l0: [i16; 32],
+        chroma_weight_l0_flag: u8,
+        chroma_weight_l0: [[i16; 2]; 32],
+        chroma_offset_l0: [[i16; 2]; 32],
+        luma_weight_l1_flag: u8,
+        luma_weight_l1: [i16; 32],
+        luma_offset_l1: [i16; 32],
+        chroma_weight_l1_flag: u8,
+        chroma_weight_l1: [[i16; 2]; 32],
+        chroma_offset_l1: [[i16; 2]; 32],
+        reserved: [u32; 4],
+    }
 
     #[link(name = "va-drm")]
     unsafe extern "C" {
         fn vaGetDisplayDRM(fd: i32) -> VADisplay;
     }
 
-    /// VA-API hardware decoder for H.264/HEVC on Linux.
+    fn va_status(status: VAStatus, op: &'static str) -> Result<(), VideoError> {
+        if status != VA_STATUS_SUCCESS {
+            return Err(VideoError::HwDecode {
+                backend: HwBackend::Vaapi,
+                op,
+                status,
+            });
+        }
+        Ok(())
+    }
+
+    const UNSUPPORTED_H264: VideoError = VideoError::Unavailable {
+        what: "VA-API H.264 requires progressive 8-bit 4:2:0 I/P with one short-term reference",
+    };
+
+    /// VA-API decoder for progressive, single-reference H.264 Constrained Baseline.
     pub struct VaapiDecoder {
-        codec: VideoCodec,
         display: VADisplay,
         config: VAConfigID,
         context: VAContextID,
-        surfaces: Vec<VASurfaceID>,
-        width: u32,
-        height: u32,
-        initialized: bool,
-        surfaces_created: bool,
-        sw_fallback: Option<Box<dyn VideoDecoder>>,
+        surfaces: [VASurfaceID; 2],
+        coded_size: (usize, usize),
+        sps: Option<Sps>,
+        pps: Option<(Pps, bool)>,
+        reference: Option<VAPictureH264>,
+        _render_node: File,
     }
 
     impl VaapiDecoder {
         pub fn new(codec: VideoCodec) -> Result<Self, VideoError> {
-            let profile = match codec {
-                VideoCodec::H264 => VA_PROFILE_H264_HIGH,
-                VideoCodec::H265 => VA_PROFILE_HEVC_MAIN,
-                _ => {
-                    return Err(VideoError::UnsupportedCodec {
-                        backend: HwBackend::Vaapi,
-                        codec,
-                    });
-                }
-            };
-            // Try to open DRM render node
-            // SAFETY: (category 1) path is a null-terminated static byte string.
-            let fd = unsafe { libc_open(c"/dev/dri/renderD128".as_ptr(), 2) };
-            if fd < 0 {
-                // No DRM device — fall back to software
-                let sw: Box<dyn VideoDecoder> = match codec {
-                    VideoCodec::H264 => Box::new(super::super::h264_decoder::H264Decoder::new()),
-                    VideoCodec::H265 => Box::new(super::super::hevc_decoder::HevcDecoder::new()),
-                    _ => {
-                        return Err(VideoError::UnsupportedCodec {
-                            backend: HwBackend::Vaapi,
-                            codec,
-                        });
-                    }
-                };
-                return Ok(VaapiDecoder {
+            if codec != VideoCodec::H264 {
+                return Err(VideoError::UnsupportedCodec {
+                    backend: HwBackend::Vaapi,
                     codec,
-                    display: ptr::null_mut(),
-                    config: 0,
-                    context: 0,
-                    surfaces: Vec::new(),
-                    width: 0,
-                    height: 0,
-                    initialized: false,
-                    surfaces_created: false,
-                    sw_fallback: Some(sw),
                 });
             }
-
-            // SAFETY: (category 1) fd is valid (checked >= 0 above); vaInitialize status
-            // is checked and display is terminated on failure.
-            unsafe {
-                let display = vaGetDisplayDRM(fd);
-                let mut major = 0i32;
-                let mut minor = 0i32;
-                let status = vaInitialize(display, &mut major, &mut minor);
-                if status != VA_STATUS_SUCCESS {
-                    let sw: Box<dyn VideoDecoder> = match codec {
-                        VideoCodec::H264 => {
-                            Box::new(super::super::h264_decoder::H264Decoder::new())
-                        }
-                        _ => Box::new(super::super::hevc_decoder::HevcDecoder::new()),
-                    };
-                    return Ok(VaapiDecoder {
-                        codec,
-                        display: ptr::null_mut(),
-                        config: 0,
-                        context: 0,
-                        surfaces: Vec::new(),
-                        width: 0,
-                        height: 0,
-                        initialized: false,
-                        surfaces_created: false,
-                        sw_fallback: Some(sw),
+            let render_node = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/dri/renderD128")
+                .map_err(|source| VideoError::Io {
+                    op: "open VA-API render node",
+                    path: Some("/dev/dri/renderD128".into()),
+                    source: std::sync::Arc::new(source),
+                })?;
+            let mut config = VA_INVALID_ID;
+            // SAFETY: render_node stays open until after VA teardown, and
+            // both calls use writable storage for outputs.
+            let display = unsafe {
+                let display = vaGetDisplayDRM(render_node.as_raw_fd());
+                if display.is_null() {
+                    return Err(VideoError::Unavailable {
+                        what: "VA-API display",
                     });
                 }
-
-                let mut config_id: VAConfigID = 0;
+                let (mut major, mut minor) = (0, 0);
+                va_status(
+                    vaInitialize(display, &mut major, &mut minor),
+                    "vaInitialize",
+                )?;
                 let status = vaCreateConfig(
                     display,
-                    profile,
+                    VA_PROFILE_H264_CONSTRAINED_BASELINE,
                     VA_ENTRYPOINT_VLD,
                     ptr::null(),
                     0,
-                    &mut config_id,
+                    &mut config,
                 );
-                if status != VA_STATUS_SUCCESS {
+                if let Err(err) = va_status(status, "vaCreateConfig") {
                     vaTerminate(display);
-                    let sw: Box<dyn VideoDecoder> = match codec {
-                        VideoCodec::H264 => {
-                            Box::new(super::super::h264_decoder::H264Decoder::new())
-                        }
-                        _ => Box::new(super::super::hevc_decoder::HevcDecoder::new()),
-                    };
-                    return Ok(VaapiDecoder {
-                        codec,
-                        display: ptr::null_mut(),
-                        config: 0,
-                        context: 0,
-                        surfaces: Vec::new(),
-                        width: 0,
-                        height: 0,
-                        initialized: false,
-                        surfaces_created: false,
-                        sw_fallback: Some(sw),
-                    });
+                    return Err(err);
                 }
-
-                Ok(VaapiDecoder {
-                    codec,
-                    display,
-                    config: config_id,
-                    context: 0,
-                    surfaces: Vec::new(),
-                    width: 0,
-                    height: 0,
-                    initialized: true,
-                    surfaces_created: false,
-                    sw_fallback: None,
-                })
-            }
+                display
+            };
+            Ok(Self {
+                display,
+                config,
+                context: VA_INVALID_ID,
+                surfaces: [VA_INVALID_ID; 2],
+                coded_size: (0, 0),
+                sps: None,
+                pps: None,
+                reference: None,
+                _render_node: render_node,
+            })
         }
 
-        /// Create surfaces and context for the given resolution.
-        unsafe fn create_surfaces(&mut self, width: u32, height: u32) -> Result<(), VideoError> {
-            self.width = width;
-            self.height = height;
-            let num_surfaces: u32 = 4;
-            self.surfaces = vec![0u32; num_surfaces as usize];
-            // SAFETY: display/config were created by `new`, the surfaces buffer
-            // has `num_surfaces` slots, and VA status is checked below.
-            let status = unsafe {
-                vaCreateSurfaces(
-                    self.display,
-                    VA_RT_FORMAT_YUV420,
-                    width,
-                    height,
-                    self.surfaces.as_mut_ptr(),
-                    num_surfaces,
-                    ptr::null(),
-                    0,
-                )
-            };
-            if status != VA_STATUS_SUCCESS {
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaCreateSurfaces",
-                    status,
-                });
-            }
-            let mut ctx: VAContextID = 0;
-            // SAFETY: display/config and surfaces are valid VA handles from the
-            // successful calls above; context creation status is checked below.
-            let status = unsafe {
-                vaCreateContext(
+        fn create_surfaces(&mut self, width: usize, height: usize) -> Result<(), VideoError> {
+            let mut surfaces = [VA_INVALID_ID; 2];
+            let mut context = VA_INVALID_ID;
+            // SAFETY: display/config are owned by self, surfaces has two
+            // entries, and any surfaces created on failure are destroyed.
+            unsafe {
+                va_status(
+                    vaCreateSurfaces(
+                        self.display,
+                        VA_RT_FORMAT_YUV420,
+                        width as u32,
+                        height as u32,
+                        surfaces.as_mut_ptr(),
+                        surfaces.len() as u32,
+                        ptr::null(),
+                        0,
+                    ),
+                    "vaCreateSurfaces",
+                )?;
+                let status = vaCreateContext(
                     self.display,
                     self.config,
                     width as i32,
                     height as i32,
-                    0,
-                    self.surfaces.as_mut_ptr(),
-                    num_surfaces as i32,
-                    &mut ctx,
-                )
-            };
-            if status != VA_STATUS_SUCCESS {
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaCreateContext",
-                    status,
-                });
+                    VA_PROGRESSIVE,
+                    surfaces.as_mut_ptr(),
+                    surfaces.len() as i32,
+                    &mut context,
+                );
+                if let Err(err) = va_status(status, "vaCreateContext") {
+                    vaDestroySurfaces(self.display, surfaces.as_mut_ptr(), surfaces.len() as i32);
+                    return Err(err);
+                }
             }
-            self.context = ctx;
-            self.surfaces_created = true;
+            self.surfaces = surfaces;
+            self.context = context;
+            self.coded_size = (width, height);
             Ok(())
         }
 
-        /// Decode a single slice using the full VA-API pipeline.
-        unsafe fn decode_slice(
-            &mut self,
-            slice_data: &[u8],
-            surface_idx: usize,
-        ) -> Result<Option<DecodedFrame>, VideoError> {
-            let surface = self.surfaces[surface_idx % self.surfaces.len()];
-
-            // Begin picture
-            // SAFETY: display/context/surface are live VA handles owned by self;
-            // the returned status is checked before any dependent call.
-            let status = unsafe { vaBeginPicture(self.display, self.context, surface) };
-            if status != VA_STATUS_SUCCESS {
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaBeginPicture",
-                    status,
-                });
-            }
-
-            // Create and render slice data buffer
-            let mut slice_buf: VABufferID = 0;
-            // SAFETY: slice_data is a live contiguous byte slice for the duration
-            // of the call, and VA returns a buffer handle checked via status.
-            let status = unsafe {
-                vaCreateBuffer(
-                    self.display,
-                    self.context,
-                    VA_SLICE_DATA_BUFFER_TYPE,
-                    slice_data.len() as u32,
-                    1,
-                    slice_data.as_ptr() as *const c_void,
-                    &mut slice_buf,
-                )
-            };
-            if status != VA_STATUS_SUCCESS {
-                // SAFETY: a picture was begun successfully above, so it must be
-                // ended before returning from this error path.
-                unsafe {
-                    vaEndPicture(self.display, self.context);
-                }
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaCreateBuffer(SliceData)",
-                    status,
-                });
-            }
-
-            // SAFETY: slice_buf is a VA buffer handle produced by vaCreateBuffer,
-            // and the one-element handle array lives for the duration of the call.
-            let status = unsafe { vaRenderPicture(self.display, self.context, &mut slice_buf, 1) };
-            if status != VA_STATUS_SUCCESS {
-                // SAFETY: slice_buf is live on this path and the picture was
-                // begun successfully, so both resources are valid to release/end.
-                unsafe {
-                    vaDestroyBuffer(self.display, slice_buf);
-                    vaEndPicture(self.display, self.context);
-                }
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaRenderPicture",
-                    status,
-                });
-            }
-
-            // End picture
-            // SAFETY: the picture was begun successfully and all render calls
-            // completed, so ending the picture is the next VAAPI state transition.
-            let status = unsafe { vaEndPicture(self.display, self.context) };
-            if status != VA_STATUS_SUCCESS {
-                // SAFETY: slice_buf remains live until destroyed on every exit path.
-                unsafe {
-                    vaDestroyBuffer(self.display, slice_buf);
-                }
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaEndPicture",
-                    status,
-                });
-            }
-
-            // Sync
-            // SAFETY: surface is one of self.surfaces and remains owned by this
-            // decoder while the sync operation completes.
-            let status = unsafe { vaSyncSurface(self.display, surface) };
-            if status != VA_STATUS_SUCCESS {
-                // SAFETY: slice_buf remains live until destroyed on every exit path.
-                unsafe {
-                    vaDestroyBuffer(self.display, slice_buf);
-                }
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaSyncSurface",
-                    status,
-                });
-            }
-
-            // Derive image and readback NV12
-            // SAFETY: VAImage is a plain C output struct that VA fills before use.
-            let mut image: VAImage = unsafe { std::mem::zeroed() };
-            // SAFETY: surface is synchronized and live; image points to writable
-            // stack storage and the returned status is checked before reading it.
-            let status = unsafe { vaDeriveImage(self.display, surface, &mut image) };
-            if status != VA_STATUS_SUCCESS {
-                // SAFETY: slice_buf remains live until destroyed on every exit path.
-                unsafe {
-                    vaDestroyBuffer(self.display, slice_buf);
-                }
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaDeriveImage",
-                    status,
-                });
-            }
-
-            let mut buf_ptr: *mut c_void = ptr::null_mut();
-            // SAFETY: image.buf is owned by the derived VAImage on this path and
-            // buf_ptr points to writable stack storage for the mapped pointer.
-            let status = unsafe { vaMapBuffer(self.display, image.buf, &mut buf_ptr) };
-            if status != VA_STATUS_SUCCESS {
-                // SAFETY: image was derived successfully and slice_buf is live.
-                unsafe {
-                    vaDestroyImage(self.display, image.image_id);
-                    vaDestroyBuffer(self.display, slice_buf);
-                }
-                return Err(VideoError::HwDecode {
-                    backend: HwBackend::Vaapi,
-                    op: "vaMapBuffer",
-                    status,
-                });
-            }
-
-            let w = image.width as usize;
-            let h = image.height as usize;
-            let y_pitch = image.pitches[0] as usize;
-            let uv_pitch = image.pitches[1] as usize;
-            let uv_offset = image.offsets[1] as usize;
-
-            let mut rgb = vec![0u8; w * h * 3];
-            // SAFETY: vaMapBuffer returned a mapped NV12 image; pitches/offsets
-            // come from that VAImage, rgb has exactly w*h*3 bytes, and all VA
-            // resources are unmapped/destroyed after conversion.
+        fn create_buffer<T>(
+            &self,
+            buffers: &mut Vec<VABufferID>,
+            kind: i32,
+            data: &[T],
+        ) -> Result<(), VideoError> {
+            let data_size =
+                u32::try_from(std::mem::size_of_val(data)).map_err(|_| UNSUPPORTED_H264)?;
+            let mut buffer = VA_INVALID_ID;
+            // SAFETY: data remains live during upload, and buffer points to
+            // writable storage for the returned handle.
             unsafe {
-                super::nv12_to_rgb8(
-                    buf_ptr as *const u8,
-                    y_pitch,
-                    (buf_ptr as *const u8).add(uv_offset),
-                    uv_pitch,
-                    w,
-                    h,
-                    &mut rgb,
-                );
-
-                vaUnmapBuffer(self.display, image.buf);
-                vaDestroyImage(self.display, image.image_id);
-                vaDestroyBuffer(self.display, slice_buf);
+                va_status(
+                    vaCreateBuffer(
+                        self.display,
+                        self.context,
+                        kind,
+                        data_size,
+                        1,
+                        data.as_ptr().cast(),
+                        &mut buffer,
+                    ),
+                    "vaCreateBuffer",
+                )?;
             }
-
-            Ok(Some(DecodedFrame {
-                width: w,
-                height: h,
-                rgb8_data: rgb,
-                timestamp_us: 0,
-                keyframe: false,
-                bit_depth: 8,
-                rgb16_data: None,
-            }))
+            buffers.push(buffer);
+            Ok(())
         }
-    }
 
-    unsafe extern "C" {
-        // Variadic to match POSIX `open(path, flags, ...)`, the same signature
-        // `framebuffer.rs` and `mavlink.rs` declare for this symbol.
-        #[link_name = "open"]
-        fn libc_open(path: *const c_char, flags: i32, ...) -> i32;
+        fn read_pixels(
+            &self,
+            surface: VASurfaceID,
+            width: usize,
+            height: usize,
+        ) -> Result<Vec<u8>, VideoError> {
+            // SAFETY: the C image descriptor is a plain struct filled by VA.
+            let mut image: VAImage = unsafe { std::mem::zeroed() };
+            // SAFETY: surface belongs to this decoder. The image is destroyed
+            // after use, and a successful mapping is always unmapped.
+            unsafe {
+                va_status(vaSyncSurface(self.display, surface), "vaSyncSurface")?;
+                let derived = vaDeriveImage(self.display, surface, &mut image) == VA_STATUS_SUCCESS;
+                let copy = !derived || image.format.fourcc != VA_FOURCC_NV12;
+                if copy {
+                    if derived {
+                        vaDestroyImage(self.display, image.image_id);
+                    }
+                    let mut format = VAImageFormat {
+                        fourcc: VA_FOURCC_NV12,
+                        byte_order: 1,
+                        bits_per_pixel: 12,
+                        depth: 0,
+                        red_mask: 0,
+                        green_mask: 0,
+                        blue_mask: 0,
+                        alpha_mask: 0,
+                        reserved: [0; 4],
+                    };
+                    va_status(
+                        vaCreateImage(
+                            self.display,
+                            &mut format,
+                            self.coded_size.0 as i32,
+                            self.coded_size.1 as i32,
+                            &mut image,
+                        ),
+                        "vaCreateImage",
+                    )?;
+                }
+                let result = (|| {
+                    if copy {
+                        va_status(
+                            vaGetImage(
+                                self.display,
+                                surface,
+                                0,
+                                0,
+                                self.coded_size.0 as u32,
+                                self.coded_size.1 as u32,
+                                image.image_id,
+                            ),
+                            "vaGetImage",
+                        )?;
+                    }
+                    let y_pitch = image.pitches[0] as usize;
+                    let uv_pitch = image.pitches[1] as usize;
+                    let y_offset = image.offsets[0] as usize;
+                    let uv_offset = image.offsets[1] as usize;
+                    if image.format.fourcc != VA_FOURCC_NV12
+                        || image.num_planes != 2
+                        || width > usize::from(image.width)
+                        || height > usize::from(image.height)
+                        || y_pitch < width
+                        || uv_pitch < width
+                        || y_offset as u64 + y_pitch as u64 * (height as u64 - 1) + width as u64
+                            > u64::from(image.data_size)
+                        || uv_offset as u64
+                            + uv_pitch as u64 * (height as u64 / 2 - 1)
+                            + width as u64
+                            > u64::from(image.data_size)
+                    {
+                        return Err(VideoError::Unavailable {
+                            what: "VA-API NV12 surface",
+                        });
+                    }
+                    let mut mapped: *mut c_void = ptr::null_mut();
+                    va_status(
+                        vaMapBuffer(self.display, image.buf, &mut mapped),
+                        "vaMapBuffer",
+                    )?;
+                    let result = if mapped.is_null() {
+                        Err(VideoError::Unavailable {
+                            what: "VA-API mapped image",
+                        })
+                    } else {
+                        let mapped = mapped.cast::<u8>();
+                        let mut rgb = vec![0; width * height * 3];
+                        super::nv12_to_rgb8(
+                            mapped.add(y_offset),
+                            y_pitch,
+                            mapped.add(uv_offset),
+                            uv_pitch,
+                            width,
+                            height,
+                            &mut rgb,
+                        );
+                        Ok(rgb)
+                    };
+                    vaUnmapBuffer(self.display, image.buf);
+                    result
+                })();
+                vaDestroyImage(self.display, image.image_id);
+                result
+            }
+        }
     }
 
     impl VideoDecoder for VaapiDecoder {
         fn codec(&self) -> VideoCodec {
-            self.codec
+            VideoCodec::H264
         }
 
         fn decode(
@@ -1454,94 +1475,297 @@ pub mod vaapi {
             data: &[u8],
             timestamp_us: u64,
         ) -> Result<Option<DecodedFrame>, VideoError> {
-            if let Some(ref mut sw) = self.sw_fallback {
-                return sw.decode(data, timestamp_us);
-            }
-
-            // Parse Annex B NAL units
             let nals = crate::parse_annex_b(data);
-            if nals.is_empty() {
-                return Ok(None);
-            }
-
-            // Create surfaces on first non-empty frame if not done yet.
-            // Default to 1920x1080; real implementation would parse SPS for resolution.
-            if !self.surfaces_created {
-                // SAFETY: (category 1) VA display was initialized successfully.
-                unsafe {
-                    self.create_surfaces(1920, 1080)?;
-                }
-            }
-
-            // Concatenate all non-parameter NALs as slice data
-            let mut slice_data = Vec::new();
+            let mut slices = Vec::new();
             for nal in &nals {
-                if nal.data.is_empty() {
-                    continue;
-                }
-                let is_param = match self.codec {
-                    VideoCodec::H264 => matches!(nal.data[0] & 0x1F, 7 | 8),
-                    VideoCodec::H265 => matches!((nal.data[0] >> 1) & 0x3F, 32..=34),
-                    _ => false,
-                };
-                if !is_param {
-                    slice_data.extend_from_slice(&nal.data);
+                match nal.nal_type {
+                    crate::NalUnitType::Sps => {
+                        let sps = parse_sps(&nal.data[1..])?;
+                        if sps.profile_idc != 66
+                            || nal.data.get(2).is_none_or(|flags| flags & 0x40 == 0)
+                            || !sps.frame_mbs_only_flag
+                            || sps.chroma_format_idc != 1
+                            || sps.pic_order_cnt_type != 2
+                            || sps.max_num_ref_frames > 1
+                            || sps.frame_crop_left != 0
+                            || sps.frame_crop_top != 0
+                        {
+                            return Err(UNSUPPORTED_H264);
+                        }
+                        self.sps = Some(sps);
+                    }
+                    crate::NalUnitType::Pps => {
+                        let (pps, constrained) = parse_pps_with_constraints(&nal.data[1..])?;
+                        if pps.entropy_coding_mode_flag
+                            || pps.num_slice_groups != 1
+                            || pps.weighted_pred_flag
+                            || pps.weighted_bipred_idc != 0
+                            || pps.transform_8x8_mode_flag
+                        {
+                            return Err(UNSUPPORTED_H264);
+                        }
+                        self.pps = Some((pps, constrained));
+                    }
+                    crate::NalUnitType::Idr | crate::NalUnitType::Slice => slices.push(nal),
+                    crate::NalUnitType::SliceA
+                    | crate::NalUnitType::SliceB
+                    | crate::NalUnitType::SliceC => {
+                        return Err(UNSUPPORTED_H264);
+                    }
+                    _ => {}
                 }
             }
 
-            if slice_data.is_empty() {
+            let Some(first) = slices.first() else {
                 return Ok(None);
+            };
+            let sps = self.sps.as_ref().ok_or(VideoError::Missing {
+                what: "H.264 SPS before slice",
+            })?;
+            let (pps, constrained) = self.pps.as_ref().ok_or(VideoError::Missing {
+                what: "H.264 PPS before slice",
+            })?;
+            let (coded_width, coded_height) = (sps.width(), sps.height());
+            let (width, height) = (sps.cropped_width(), sps.cropped_height());
+            if coded_width > 8192
+                || coded_height > 8192
+                || width < 2
+                || height < 2
+                || sps.sps_id != pps.sps_id
+            {
+                return Err(UNSUPPORTED_H264);
+            }
+            let is_idr = first.nal_type == crate::NalUnitType::Idr;
+            let is_reference = first.nal_ref_idc != 0;
+            let reference = if is_idr { None } else { self.reference };
+            let mut parameters = Vec::with_capacity(slices.len());
+            let mut frame_num = 0;
+            for (index, nal) in slices.iter().enumerate() {
+                let rbsp = remove_emulation_prevention(&nal.data[1..]);
+                let mut reader = BitstreamReader::new(&rbsp);
+                let (header, explicit_marking) =
+                    parse_slice_header_with_marking(&mut reader, sps, pps, is_idr, is_reference)?;
+                if index == 0 {
+                    frame_num = header.frame_num;
+                }
+                let slice_type = header.slice_type % 5;
+                let predict = slice_type == 0;
+                let num_refs = header
+                    .num_ref_idx_l0_active
+                    .unwrap_or(pps.num_ref_idx_l0_default_active);
+                if header.frame_num != frame_num
+                    || nal.nal_type != first.nal_type
+                    || (nal.nal_ref_idc != 0) != is_reference
+                    || header.pps_id != pps.pps_id
+                    || header.slice_type > 9
+                    || (!predict && slice_type != 2)
+                    || explicit_marking
+                    || !header.ref_list_mods_l0.is_empty()
+                    || (predict && (reference.is_none() || num_refs != 1))
+                    || (index == 0 && header.first_mb_in_slice != 0)
+                    || header.first_mb_in_slice
+                        >= sps.pic_width_in_mbs * sps.pic_height_in_map_units
+                    || !(0..=51).contains(&header.qp)
+                    || header.disable_deblocking_filter_idc > 2
+                {
+                    return Err(UNSUPPORTED_H264);
+                }
+                // SAFETY: the C slice parameter contains only integers and arrays.
+                let mut parameter: VASliceParameterBufferH264 = unsafe { std::mem::zeroed() };
+                parameter.slice_data_size =
+                    u32::try_from(nal.data.len()).map_err(|_| UNSUPPORTED_H264)?;
+                parameter.slice_data_bit_offset =
+                    u16::try_from(reader.bits_consumed() + 8).map_err(|_| UNSUPPORTED_H264)?;
+                parameter.first_mb_in_slice =
+                    u16::try_from(header.first_mb_in_slice).map_err(|_| UNSUPPORTED_H264)?;
+                parameter.slice_type = slice_type as u8;
+                parameter.slice_qp_delta =
+                    i8::try_from(header.qp - pps.pic_init_qp).map_err(|_| UNSUPPORTED_H264)?;
+                parameter.disable_deblocking_filter_idc =
+                    header.disable_deblocking_filter_idc as u8;
+                parameter.slice_alpha_c0_offset_div2 = (header.alpha_c0_offset / 2) as i8;
+                parameter.slice_beta_offset_div2 = (header.beta_offset / 2) as i8;
+                parameter.ref_pic_list0 = [VAPictureH264::INVALID; 32];
+                parameter.ref_pic_list1 = [VAPictureH264::INVALID; 32];
+                if predict && let Some(reference) = reference {
+                    parameter.ref_pic_list0[0] = reference;
+                }
+                parameters.push(parameter);
             }
 
-            // Full VA-API pipeline: vaBeginPicture → vaCreateBuffer(SliceData) →
-            // vaRenderPicture → vaEndPicture → vaSyncSurface → vaDeriveImage →
-            // vaMapBuffer → NV12→RGB readback
-            // SAFETY: (category 1) surfaces/context created and status checked at each step.
-            unsafe {
-                let mut frame = self.decode_slice(&slice_data, 0)?;
-                if let Some(ref mut f) = frame {
-                    f.timestamp_us = timestamp_us;
-                }
-                Ok(frame)
+            let seq_fields = 1
+                | (1 << 4)
+                | (u32::from(sps.direct_8x8_inference) << 6)
+                | (1 << 7)
+                | ((sps.log2_max_frame_num - 4) << 8)
+                | (2 << 12);
+            let pic_fields = (u32::from(*constrained) << 6)
+                | (u32::from(pps.bottom_field_pic_order_present) << 7)
+                | (u32::from(pps.deblocking_filter_control_present_flag) << 8)
+                | (u32::from(pps.redundant_pic_cnt_present_flag) << 9)
+                | (u32::from(is_reference) << 10);
+            let num_ref_frames = sps.max_num_ref_frames as u8;
+            let max_frame_num = 1i32 << sps.log2_max_frame_num;
+            let pic_init_qp_minus26 =
+                i8::try_from(pps.pic_init_qp - 26).map_err(|_| UNSUPPORTED_H264)?;
+            let chroma_qp_index_offset =
+                i8::try_from(pps.chroma_qp_index_offset).map_err(|_| UNSUPPORTED_H264)?;
+            if self.context == VA_INVALID_ID {
+                self.create_surfaces(coded_width, coded_height)?;
+            } else if self.coded_size != (coded_width, coded_height) {
+                return Err(UNSUPPORTED_H264);
             }
+
+            let surface = self.surfaces
+                [usize::from(reference.is_some_and(|r| r.picture_id == self.surfaces[0]))];
+            let frame_num_offset = reference.map_or(0, |r| {
+                r.top_field_order_cnt / (2 * max_frame_num) * max_frame_num
+                    + if r.frame_idx > frame_num {
+                        max_frame_num
+                    } else {
+                        0
+                    }
+            });
+            let poc = frame_num_offset
+                .checked_add(frame_num as i32)
+                .and_then(|frame| frame.checked_mul(2))
+                .ok_or(UNSUPPORTED_H264)?
+                - i32::from(!is_reference);
+            let current = VAPictureH264 {
+                picture_id: surface,
+                frame_idx: frame_num,
+                flags: if is_reference {
+                    VA_PICTURE_H264_SHORT_TERM_REFERENCE
+                } else {
+                    0
+                },
+                top_field_order_cnt: poc,
+                bottom_field_order_cnt: poc,
+                reserved: [0; 4],
+            };
+            let mut references = [VAPictureH264::INVALID; 16];
+            if let Some(reference) = reference {
+                references[0] = reference;
+            }
+            let picture = VAPictureParameterBufferH264 {
+                current,
+                references,
+                width_in_mbs_minus1: (coded_width / 16 - 1) as u16,
+                height_in_mbs_minus1: (coded_height / 16 - 1) as u16,
+                luma_depth_minus8: 0,
+                chroma_depth_minus8: 0,
+                num_ref_frames,
+                seq_fields,
+                num_slice_groups_minus1: 0,
+                slice_group_map_type: 0,
+                slice_group_change_rate_minus1: 0,
+                pic_init_qp_minus26,
+                pic_init_qs_minus26: 0,
+                chroma_qp_index_offset,
+                second_chroma_qp_index_offset: chroma_qp_index_offset,
+                pic_fields,
+                frame_num: frame_num as u16,
+                reserved: [0; 8],
+            };
+            let matrix = VAIQMatrixBufferH264 {
+                scaling_list_4x4: [[16; 16]; 6],
+                scaling_list_8x8: [[16; 64]; 2],
+                reserved: [0; 4],
+            };
+
+            // SAFETY: display, context, and surface are live handles owned by self.
+            va_status(
+                unsafe { vaBeginPicture(self.display, self.context, surface) },
+                "vaBeginPicture",
+            )?;
+            let mut buffers = Vec::with_capacity(2 + 2 * slices.len());
+            let render: Result<(), VideoError> = (|| {
+                self.create_buffer(&mut buffers, VA_PICTURE_PARAMETER_BUFFER, &[picture])?;
+                self.create_buffer(&mut buffers, VA_IQ_MATRIX_BUFFER, &[matrix])?;
+                for (nal, parameter) in slices.iter().zip(parameters) {
+                    self.create_buffer(&mut buffers, VA_SLICE_PARAMETER_BUFFER, &[parameter])?;
+                    self.create_buffer(&mut buffers, VA_SLICE_DATA_BUFFER, &nal.data)?;
+                }
+                // SAFETY: all handles are live and belong to this picture.
+                let status = unsafe {
+                    vaRenderPicture(
+                        self.display,
+                        self.context,
+                        buffers.as_mut_ptr(),
+                        buffers.len() as i32,
+                    )
+                };
+                va_status(status, "vaRenderPicture")
+            })();
+            // SAFETY: every successful begin gets an end, even after render
+            // failure. Buffers stay live until the driver ends the picture.
+            let end = unsafe {
+                let end = vaEndPicture(self.display, self.context);
+                for buffer in buffers {
+                    vaDestroyBuffer(self.display, buffer);
+                }
+                end
+            };
+            render?;
+            va_status(end, "vaEndPicture")?;
+
+            let rgb = self.read_pixels(surface, width, height)?;
+            if is_reference {
+                self.reference = Some(current);
+            }
+            Ok(Some(DecodedFrame {
+                width,
+                height,
+                rgb8_data: rgb,
+                timestamp_us,
+                keyframe: is_idr,
+                bit_depth: 8,
+                rgb16_data: None,
+            }))
         }
 
         fn flush(&mut self) -> Result<Vec<DecodedFrame>, VideoError> {
-            if let Some(ref mut sw) = self.sw_fallback {
-                return sw.flush();
-            }
             Ok(Vec::new())
         }
     }
 
     impl Drop for VaapiDecoder {
         fn drop(&mut self) {
-            if self.initialized && !self.display.is_null() {
-                // SAFETY: (category 1) display/config/context/surfaces are valid
-                // (self.initialized + null checks guard); VA-API teardown order is respected.
-                unsafe {
-                    if self.surfaces_created {
-                        if self.context != 0 {
-                            vaDestroyContext(self.display, self.context);
-                        }
-                        if !self.surfaces.is_empty() {
-                            vaDestroySurfaces(
-                                self.display,
-                                self.surfaces.as_mut_ptr(),
-                                self.surfaces.len() as i32,
-                            );
-                        }
-                    }
-                    if self.config != 0 {
-                        vaDestroyConfig(self.display, self.config);
-                    }
-                    vaTerminate(self.display);
+            // SAFETY: owned VA resources are released in reverse order while
+            // the display and render node are still live.
+            unsafe {
+                if self.context != VA_INVALID_ID {
+                    vaDestroyContext(self.display, self.context);
+                    vaDestroySurfaces(
+                        self.display,
+                        self.surfaces.as_mut_ptr(),
+                        self.surfaces.len() as i32,
+                    );
                 }
+                vaDestroyConfig(self.display, self.config);
+                vaTerminate(self.display);
             }
         }
     }
 
+    // SAFETY: the handles are owned by the decoder and decode requires &mut self.
     unsafe impl Send for VaapiDecoder {}
+
+    #[cfg(test)]
+    #[test]
+    fn h264_buffers_match_libva_layout() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<VAImage>(), 120);
+        assert_eq!(offset_of!(VAImage, pitches), 68);
+        assert_eq!(size_of::<VAImageFormat>(), 48);
+        assert_eq!(size_of::<VAPictureH264>(), 36);
+        assert_eq!(size_of::<VAPictureParameterBufferH264>(), 672);
+        assert_eq!(offset_of!(VAPictureParameterBufferH264, seq_fields), 620);
+        assert_eq!(size_of::<VAIQMatrixBufferH264>(), 240);
+        assert_eq!(size_of::<VASliceParameterBufferH264>(), 3128);
+        assert_eq!(offset_of!(VASliceParameterBufferH264, ref_pic_list0), 28);
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
