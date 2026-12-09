@@ -125,6 +125,80 @@ fn vaapi_hevc_main_and_main10_match_ffmpeg() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
+#[test]
+#[ignore = "requires a VA-API render node with HEVC Main support"]
+fn vaapi_hevc_tiles_and_dependent_segments_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>>
+{
+    use yscv_video::hw_decode::HwBackend;
+
+    // Kvazaar testsrc2 clips at 8 fps. The uniform grid uses one slice, the
+    // explicit grid uses a slice per tile, and the WPP clip uses a dependent
+    // segment per row after the first. The latter's entry points were removed
+    // from the first slice header because each row is in its own NAL unit.
+    let cases: [(_, _, _, &[u64]); 3] = [
+        (
+            "vaapi_main_tiles_uniform_520x152.mp4",
+            520,
+            152,
+            &[
+                0x4bb4b4d4c9fe461a,
+                0xaa7cb79f0a2c9e56,
+                0x106513c417f07dac,
+                0x617711b982c054ec,
+                0x23bed65d023dffa8,
+                0xca8a387577f028c2,
+                0x973dc11044486102,
+                0x1689a84775000978,
+                0xbec9bab411610cad,
+            ],
+        ),
+        (
+            "vaapi_main_tiles_explicit_648x200.mp4",
+            648,
+            200,
+            &[
+                0xae15009d399ceea2,
+                0x332710404dc2d44e,
+                0xb0175748219153bd,
+                0xa35eb3ac8265e342,
+                0x656ba5de35a27292,
+                0xd7a6915c8bd68543,
+                0x7ef7e6d515c6caa7,
+                0xbe82c56d24d8ec95,
+                0x0a75883f6997b8cf,
+            ],
+        ),
+        (
+            "vaapi_main_dependent_wpp_328x200.mp4",
+            328,
+            200,
+            &[
+                0x9723d2a03dcbd295,
+                0x316ed01113027122,
+                0x836ae64b1708e4b0,
+                0x79bc7418bd945893,
+                0xe323732984192e63,
+            ],
+        ),
+    ];
+    for (name, width, height, digests) in cases {
+        let mut reader = Mp4VideoReader::open_hw(&fixture(name))?;
+        for (index, &digest) in digests.iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(reader.hw_backend(), HwBackend::Vaapi);
+            assert_eq!(
+                (frame.width, frame.height, frame.bit_depth),
+                (width, height, 8)
+            );
+            assert_eq!(frame.timestamp_us, index as u64 * 125_000);
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn hevc_applies_the_sps_conformance_window() -> Result<(), Box<dyn std::error::Error>> {
     // testsrc2, 128x94 at 8 fps, two libx265 IDRs coded as 128x96.

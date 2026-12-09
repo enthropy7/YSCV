@@ -48,9 +48,9 @@ source bit depth. General HEVC streams still use experimental reconstruction.
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
 references and flat scaling matrices. HEVC Main and Main 10 support I/P/B
 pictures, explicit short-term references, weighted prediction, temporal
-sublayers and WPP. HEVC requires independent slices. Tile grids, custom
-scaling matrices and SPS reference sets require another backend. Main 10 reports
-the source bit depth and returns RGB8 converted from the P010 surface.
+sublayers, WPP, uniform and explicit tile grids, and dependent slice segments.
+Custom scaling matrices and SPS reference sets require another backend. Main 10
+reports the source bit depth and returns RGB8 converted from the P010 surface.
 
 ## Direct composition and frame delivery
 
@@ -147,5 +147,5 @@ hardware reference checks on Linux with a VA-API render node.
 cargo test -p yscv-video --features vaapi --test h264_integration \
   vaapi_h264_high_b_frames_match_ffmpeg -- --ignored
 cargo test -p yscv-video --features vaapi --test hevc_integration \
-  vaapi_hevc_main_and_main10_match_ffmpeg -- --ignored
+  vaapi_hevc_ -- --ignored
 ```

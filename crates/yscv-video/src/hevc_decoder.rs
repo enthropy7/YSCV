@@ -741,8 +741,8 @@ pub(crate) fn read_hevc_pps(
     let mut loop_filter_across_tiles_enabled = true;
 
     if tiles_enabled {
-        num_tile_columns = reader.read_ue()? + 1;
-        num_tile_rows = reader.read_ue()? + 1;
+        num_tile_columns = u32::from(read_ue_u8(reader, "HEVC num_tile_columns_minus1", 19)?) + 1;
+        num_tile_rows = u32::from(read_ue_u8(reader, "HEVC num_tile_rows_minus1", 21)?) + 1;
         let uniform_spacing = reader.read_bit()? != 0;
         if !uniform_spacing {
             for _ in 0..num_tile_columns.saturating_sub(1) {

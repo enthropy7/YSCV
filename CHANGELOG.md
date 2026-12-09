@@ -80,6 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explicit short-term references use hardware decoding. The MP4 reader
   presents I/P/B pictures in timestamp order. Weighted prediction, temporal
   sublayers, WPP, SPS cropping and P010-to-RGB8 output are supported.
+- **HEVC VA-API tiles and dependent segments.** The backend submits uniform
+  and explicit tile layouts with their entry points. Dependent segments use
+  the preceding segment's header fields and their own data offsets.
 - **H.264 VA-API.** Main and High 8-bit decoding supports CABAC, multiple
   short-term references, weighted prediction and B-picture presentation order.
 - **HEVC frame dimensions.** The software decoder crops output to the SPS

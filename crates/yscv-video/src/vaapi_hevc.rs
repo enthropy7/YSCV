@@ -3,8 +3,9 @@ use super::super::h264_params::{
     remove_emulation_prevention, remove_emulation_prevention_with_mapping,
 };
 use super::super::hevc_decoder::{
-    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcSps, HevcSpsMetadata, HevcWindow,
-    align_hevc_slice_data, parse_hevc_annex_b, parse_hevc_sps_with_window, read_hevc_pps,
+    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcSps, HevcSpsMetadata, HevcTileRect, HevcWindow,
+    align_hevc_slice_data, parse_hevc_annex_b, parse_hevc_sps_with_window, pps_tile_rects,
+    read_hevc_pps,
 };
 use super::vaapi::{
     VA_INVALID_ID, VA_PICTURE_PARAMETER_BUFFER, VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10,
@@ -16,7 +17,7 @@ const MAX_REFERENCES: usize = 15;
 const INVALID_REF: u8 = 0xff;
 const VA_SUBSETS_PARAMETER_BUFFER: i32 = 57;
 const UNSUPPORTED: VideoError = VideoError::Unavailable {
-    what: "VA-API HEVC requires Main or Main 10 4:2:0 and independent slices with explicit short-term references",
+    what: "VA-API HEVC requires Main or Main 10 4:2:0 with explicit short-term references",
 };
 
 #[repr(C)]
@@ -104,7 +105,7 @@ fn hevc_buffers_match_libva_layout() {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct VaPredictionWeights {
     delta_luma: [i8; MAX_REFERENCES],
     luma_offset: [i8; MAX_REFERENCES],
@@ -148,7 +149,7 @@ impl VaPredictionWeights {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct VaSliceParameters {
     size: u32,
     offset: u32,
@@ -188,8 +189,7 @@ impl PictureSettings {
         let rbsp = remove_emulation_prevention(payload);
         let mut reader = BitstreamReader::new(&rbsp);
         let (pps, metadata) = read_hevc_pps(&mut reader)?;
-        if pps.tiles_enabled
-            || reader.read_bit()? != 0 // pps_scaling_list_data_present_flag
+        if reader.read_bit()? != 0 // pps_scaling_list_data_present_flag
             || !(-6..=6).contains(&metadata.beta_offset_div2)
             || !(-6..=6).contains(&metadata.tc_offset_div2)
         {
@@ -209,6 +209,48 @@ impl PictureSettings {
             slice_header_extension_present,
         })
     }
+}
+
+fn slice_tile_order(tiles: &[HevcTileRect], cols: u32, address: u32) -> Result<u32, VideoError> {
+    if tiles.is_empty() {
+        return Ok(address);
+    }
+    let (x, y) = (address % cols, address / cols);
+    let mut tile_start = 0;
+    for tile in tiles {
+        let width = tile.col_end - tile.col_start;
+        if (tile.col_start..tile.col_end).contains(&x)
+            && (tile.row_start..tile.row_end).contains(&y)
+        {
+            return Ok(tile_start + (y - tile.row_start) * width + x - tile.col_start);
+        }
+        tile_start += width * (tile.row_end - tile.row_start);
+    }
+    Err(UNSUPPORTED)
+}
+
+#[cfg(test)]
+#[test]
+fn slice_addresses_follow_tile_order() -> Result<(), VideoError> {
+    let tiles = [
+        HevcTileRect {
+            col_start: 0,
+            col_end: 2,
+            row_start: 0,
+            row_end: 2,
+        },
+        HevcTileRect {
+            col_start: 2,
+            col_end: 5,
+            row_start: 0,
+            row_end: 2,
+        },
+    ];
+    for (raster, tile_order) in [(0, 0), (5, 2), (2, 4), (7, 7), (9, 9)] {
+        assert_eq!(slice_tile_order(&tiles, 5, raster)?, tile_order);
+    }
+    assert!(slice_tile_order(&tiles, 5, 10).is_err());
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,7 +341,7 @@ fn parse_slice(
     sequence: &HevcSpsMetadata,
     settings: &PictureSettings,
     previous_poc: i32,
-    expected_first: bool,
+    previous_slice: Option<&ParsedSlice>,
 ) -> Result<ParsedSlice, VideoError> {
     let (rbsp, mapping) = remove_emulation_prevention_with_mapping(&nal[2..]);
     let mut reader = BitstreamReader::new(&rbsp);
@@ -310,7 +352,7 @@ fn parse_slice(
     let meta = &settings.metadata;
 
     let first = reader.read_bit()? != 0;
-    if first != expected_first {
+    if first != previous_slice.is_none() {
         return Err(UNSUPPORTED);
     }
     if irap {
@@ -325,16 +367,33 @@ fn parse_slice(
         collocated_ref_idx: INVALID_REF,
         ..Default::default()
     };
-    if !first {
-        if pps.dependent_slice_segments_enabled && reader.read_bit()? != 0 {
-            return Err(UNSUPPORTED);
-        }
+    if let Some(previous) = previous_slice {
+        let dependent = pps.dependent_slice_segments_enabled && reader.read_bit()? != 0;
         let ctb = 1u32 << (sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size);
         let count = sps.pic_width.div_ceil(ctb) * sps.pic_height.div_ceil(ctb);
         params.segment_address =
             reader.read_bits((u32::BITS - (count - 1).leading_zeros()) as u8)?;
         if params.segment_address == 0 || params.segment_address >= count {
             return Err(UNSUPPORTED);
+        }
+        if dependent {
+            params = VaSliceParameters {
+                size: params.size,
+                segment_address: params.segment_address,
+                flags: previous.params.flags | (1 << 1),
+                ..previous.params
+            };
+            let entry_points =
+                read_slice_data_header(&mut reader, &mapping, sps, settings, &mut params)?;
+            return Ok(ParsedSlice {
+                poc: previous.poc,
+                slice_type: previous.slice_type,
+                references: previous.references.clone(),
+                negative_count: previous.negative_count,
+                rps_bits: previous.rps_bits,
+                entry_points,
+                params,
+            });
         }
     }
     reader.read_bits(pps.num_extra_slice_header_bits)?;
@@ -473,12 +532,47 @@ fn parse_slice(
         } else {
             pps.loop_filter_across_slices_enabled
         };
+    let entry_points = read_slice_data_header(&mut reader, &mapping, sps, settings, &mut params)?;
+    params.flags = (slice_type << 2)
+        | (u32::from(sao_luma) << 6)
+        | (u32::from(sao_chroma) << 7)
+        | (u32::from(mvd_l1_zero) << 8)
+        | (u32::from(cabac_init) << 9)
+        | (u32::from(temporal_mvp) << 10)
+        | (u32::from(deblock_disabled) << 11)
+        | (u32::from(collocated_l0) << 12)
+        | (u32::from(loop_filter) << 13);
+
+    Ok(ParsedSlice {
+        poc,
+        slice_type,
+        references,
+        negative_count,
+        rps_bits,
+        entry_points,
+        params,
+    })
+}
+
+fn read_slice_data_header(
+    reader: &mut BitstreamReader<'_>,
+    mapping: &[usize],
+    sps: &HevcSps,
+    settings: &PictureSettings,
+    params: &mut VaSliceParameters,
+) -> Result<Vec<u32>, VideoError> {
+    let pps = &settings.pps;
     let mut entry_points = Vec::new();
     let mut entry_bytes = 0u64;
-    if pps.entropy_coding_sync_enabled {
+    if pps.tiles_enabled || pps.entropy_coding_sync_enabled {
         let count = reader.read_ue()?;
         let ctb = 1u32 << (sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size);
-        if count >= sps.pic_height.div_ceil(ctb) {
+        let rows = if pps.entropy_coding_sync_enabled {
+            sps.pic_height.div_ceil(ctb)
+        } else {
+            pps.num_tile_rows
+        };
+        if count >= rows * pps.num_tile_columns {
             return Err(UNSUPPORTED);
         }
         if count != 0 {
@@ -502,33 +596,15 @@ fn parse_slice(
             reader.read_bits(8)?;
         }
     }
-    let header_bytes = align_hevc_slice_data(&mut reader)?;
+    let header_bytes = align_hevc_slice_data(reader)?;
     let encoded_bytes = *mapping.get(header_bytes).ok_or(UNSUPPORTED)?;
-    if entry_bytes >= (nal.len() - 2 - encoded_bytes) as u64 {
+    if entry_bytes + encoded_bytes as u64 + 2 >= u64::from(params.size) {
         return Err(UNSUPPORTED);
     }
     params.header_byte_size = u32::try_from(header_bytes + 2).map_err(|_| UNSUPPORTED)?;
     params.header_emulation_bytes =
         u16::try_from(encoded_bytes - header_bytes).map_err(|_| UNSUPPORTED)?;
-    params.flags = (slice_type << 2)
-        | (u32::from(sao_luma) << 6)
-        | (u32::from(sao_chroma) << 7)
-        | (u32::from(mvd_l1_zero) << 8)
-        | (u32::from(cabac_init) << 9)
-        | (u32::from(temporal_mvp) << 10)
-        | (u32::from(deblock_disabled) << 11)
-        | (u32::from(collocated_l0) << 12)
-        | (u32::from(loop_filter) << 13);
-
-    Ok(ParsedSlice {
-        poc,
-        slice_type,
-        references,
-        negative_count,
-        rps_bits,
-        entry_points,
-        params,
-    })
+    Ok(entry_points)
 }
 
 #[derive(Default)]
@@ -623,6 +699,23 @@ impl HevcVaapiDecoder {
         {
             return Err(UNSUPPORTED);
         }
+        let ctb = 1 << (sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size);
+        let (cols, rows) = (sps.pic_width.div_ceil(ctb), sps.pic_height.div_ceil(ctb));
+        let tiles = if pps.tiles_enabled {
+            for (count, extent, sizes) in [
+                (pps.num_tile_columns, cols, &pps.tile_col_widths_ctu),
+                (pps.num_tile_rows, rows, &pps.tile_row_heights_ctu),
+            ] {
+                if count > extent
+                    || sizes.iter().copied().map(u64::from).sum::<u64>() >= u64::from(extent)
+                {
+                    return Err(UNSUPPORTED);
+                }
+            }
+            pps_tile_rects(pps, cols, rows)
+        } else {
+            Vec::new()
+        };
         let kind = HevcNalUnitType::from_header(nal);
         let idr = kind.is_idr();
         let irap = idr || kind == HevcNalUnitType::CraNut;
@@ -634,31 +727,34 @@ impl HevcVaapiDecoder {
             kind,
             HevcNalUnitType::TrailN | HevcNalUnitType::TsaN | HevcNalUnitType::StsaN
         );
-        let mut first = parse_slice(nal, sps, meta, settings, self.previous_poc, true)?;
+        let mut first = parse_slice(nal, sps, meta, settings, self.previous_poc, None)?;
         let mut subsets = std::mem::take(&mut first.entry_points);
         first.params.num_entry_points = subsets.len() as u16;
-        let mut parameters = Vec::with_capacity(slices.len());
-        let mut last_address = first.params.segment_address;
+        let mut following_slices = Vec::with_capacity(slices.len() - 1);
+        let mut last_address = 0;
         for nal in &slices[1..] {
-            let mut next = parse_slice(nal, sps, meta, settings, self.previous_poc, false)?;
+            let previous = following_slices.last().unwrap_or(&first);
+            let mut next =
+                parse_slice(nal, sps, meta, settings, self.previous_poc, Some(previous))?;
+            let address = slice_tile_order(&tiles, cols, next.params.segment_address)?;
             if next.poc != first.poc
                 || next.slice_type != first.slice_type
                 || next.references != first.references
-                || next.params.segment_address <= last_address
+                || address <= last_address
                 || HevcNalUnitType::from_header(nal) != kind
                 || usize::from(nal[1] - 1) != temporal_id
             {
                 return Err(UNSUPPORTED);
             }
-            last_address = next.params.segment_address;
+            last_address = address;
             next.params.entry_offset_to_subset =
                 u16::try_from(subsets.len()).map_err(|_| UNSUPPORTED)?;
             next.params.num_entry_points = next.entry_points.len() as u16;
-            subsets.extend(next.entry_points);
-            parameters.push(next.params);
+            subsets.append(&mut next.entry_points);
+            following_slices.push(next);
         }
-        if let Some(last) = parameters.last_mut() {
-            last.flags |= 1;
+        if let Some(last) = following_slices.last_mut() {
+            last.params.flags |= 1;
         } else {
             first.params.flags |= 1;
         }
@@ -704,7 +800,7 @@ impl HevcVaapiDecoder {
             flags: 0,
             reserved: [0; 4],
         };
-        let picture = VaPictureParameters {
+        let mut picture = VaPictureParameters {
             current,
             references,
             width: width as u16,
@@ -719,6 +815,7 @@ impl HevcVaapiDecoder {
                 | (u32::from(pps.weighted_pred_flag) << 11)
                 | (u32::from(pps.weighted_bipred_flag) << 12)
                 | (u32::from(settings.metadata.transquant_bypass_enabled) << 13)
+                | (u32::from(pps.tiles_enabled) << 14)
                 | (u32::from(pps.entropy_coding_sync_enabled) << 15)
                 | (u32::from(pps.loop_filter_across_slices_enabled) << 16)
                 | (u32::from(pps.loop_filter_across_tiles_enabled) << 17)
@@ -760,15 +857,34 @@ impl HevcVaapiDecoder {
             rps_bits: first.rps_bits,
             ..Default::default()
         };
+        if pps.tiles_enabled {
+            let columns = pps.num_tile_columns as usize;
+            picture.num_tile_columns_minus1 = (columns - 1) as u8;
+            picture.num_tile_rows_minus1 = (pps.num_tile_rows - 1) as u8;
+            for (width, tile) in picture
+                .column_width_minus1
+                .iter_mut()
+                .zip(&tiles[..columns])
+            {
+                *width = (tile.col_end - tile.col_start - 1) as u16;
+            }
+            for (height, tile) in picture
+                .row_height_minus1
+                .iter_mut()
+                .zip(tiles.iter().step_by(columns))
+            {
+                *height = (tile.row_end - tile.row_start - 1) as u16;
+            }
+        }
         va.render_picture(surface, 2 + 2 * slices.len(), |buffers| {
             va.create_buffer(buffers, VA_PICTURE_PARAMETER_BUFFER, &[picture])?;
             if !subsets.is_empty() {
                 va.create_buffer(buffers, VA_SUBSETS_PARAMETER_BUFFER, &subsets)?;
             }
-            for (nal, params) in slices
-                .iter()
-                .zip(std::iter::once(first.params).chain(parameters))
-            {
+            for (nal, params) in slices.iter().zip(
+                std::iter::once(first.params)
+                    .chain(following_slices.into_iter().map(|slice| slice.params)),
+            ) {
                 va.create_buffer(buffers, VA_SLICE_PARAMETER_BUFFER, &[params])?;
                 va.create_buffer(buffers, VA_SLICE_DATA_BUFFER, nal)?;
             }
