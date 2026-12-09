@@ -9,7 +9,7 @@
 //! regression.
 
 use std::path::PathBuf;
-use yscv_video::{Mp4VideoReader, yuv420_to_rgb8};
+use yscv_video::{Mp4VideoReader, VideoCodec, parse_mp4_boxes, yuv420_to_rgb8};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -86,6 +86,62 @@ fn h264_baseline_pframes_decode_bit_exact() {
         64,
         5,
     );
+}
+
+#[test]
+fn mp4_uses_the_codec_of_the_first_video_track() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    fn moov_range(input: &[u8]) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
+        let moov = parse_mp4_boxes(input)?
+            .into_iter()
+            .find(|entry| &entry.box_type == b"moov")
+            .ok_or("test fixture needs a moov box")?;
+        let start = usize::try_from(moov.offset)?;
+        Ok((
+            start,
+            start + usize::from(moov.header_size),
+            start + usize::try_from(moov.size)?,
+        ))
+    }
+
+    let mut avc = std::fs::read(fixture("pframes_baseline_64x64_nodeblock.mp4"))?;
+    let hevc = std::fs::read(fixture("../hevc/main_ionly_320x240.mp4"))?;
+    let (avc_start, avc_body, avc_end) = moov_range(&avc)?;
+    let (_, hevc_body, hevc_end) = moov_range(&hevc)?;
+    let hevc_track = parse_mp4_boxes(&hevc[hevc_body..hevc_end])?
+        .into_iter()
+        .find(|entry| &entry.box_type == b"trak")
+        .ok_or("HEVC fixture needs a trak box")?;
+    let track_start = hevc_body + usize::try_from(hevc_track.offset)?;
+    let track_end = track_start + usize::try_from(hevc_track.size)?;
+    let track = &hevc[track_start..track_end];
+
+    // Keep the first track's sample offsets valid. The second track supplies
+    // HEVC metadata, and the reader should use only the H.264 samples.
+    let moov_size = u32::try_from(avc_end - avc_body + track.len() + 8)?;
+    avc[avc_start + 4..avc_start + 8].copy_from_slice(b"free");
+    let path = std::env::temp_dir().join(format!("yscv-mp4-mixed-{}.mp4", std::process::id()));
+    let mut file = std::fs::File::create_new(&path)?;
+    let result: Result<_, Box<dyn std::error::Error>> = (|| {
+        file.write_all(&avc)?;
+        file.write_all(&moov_size.to_be_bytes())?;
+        file.write_all(b"moov")?;
+        file.write_all(&avc[avc_body..avc_end])?;
+        file.write_all(track)?;
+        drop(file);
+
+        let mut reader = Mp4VideoReader::open(&path)?;
+        let codec = reader.codec();
+        let mut count = 0;
+        while reader.next_frame()?.is_some() {
+            count += 1;
+        }
+        Ok((codec, count))
+    })();
+    std::fs::remove_file(&path)?;
+    assert_eq!(result?, (VideoCodec::H264, 5));
+    Ok(())
 }
 
 #[test]

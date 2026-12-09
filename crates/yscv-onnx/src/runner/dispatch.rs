@@ -292,7 +292,7 @@ fn execute_node_inner_slow(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), O
         crate::OnnxOp::Asinh => exec_unary(node, env, |v| v.asinh()),
         crate::OnnxOp::Acosh => exec_unary(node, env, |v| v.acosh()),
         crate::OnnxOp::Atanh => exec_unary(node, env, |v| v.atanh()),
-        crate::OnnxOp::Round => exec_unary(node, env, |v| v.round()),
+        crate::OnnxOp::Round => exec_unary(node, env, f32::round_ties_even),
         crate::OnnxOp::Sign => exec_unary(node, env, |v| v.signum()),
         crate::OnnxOp::IsNaN => exec_unary(node, env, |v| if v.is_nan() { 1.0 } else { 0.0 }),
         crate::OnnxOp::IsInf => exec_unary(node, env, |v| if v.is_infinite() { 1.0 } else { 0.0 }),

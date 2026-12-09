@@ -70,7 +70,7 @@ pub enum GpuExecAction {
         /// Relu output name (final output of the fused pattern).
         relu_output: String,
     },
-    /// <Op> → Relu  fused pair (covers Conv+Relu, BN+Relu, Gemm+Relu, Add+Relu).
+    /// `Op` → Relu fused pair (covers Conv+Relu, BN+Relu, Gemm+Relu, Add+Relu).
     /// Node at `relu_idx` is skipped.
     OpRelu {
         relu_idx: usize,
@@ -1565,21 +1565,21 @@ fn binary(
 // G * g * G^T for each (oc, ic) pair.  g is 3x3, result is 4x4.
 // G = [[1, 0, 0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0, 0, 1]]
 // Output layout: [16, IC, OC] (alpha-major, then IC, then OC).
-fn winograd_transform_weights(weight: &Tensor) -> Tensor {
-    let (oc, ic, _kh, _kw) = (
-        weight.shape()[0],
-        weight.shape()[1],
-        weight.shape()[2],
-        weight.shape()[3],
-    );
+fn winograd_transform_weights(weight: &Tensor, is_khwc: bool) -> Tensor {
+    let shape = weight.shape();
+    let (oc, ic, output_stride, input_stride, spatial_stride) = if is_khwc {
+        (shape[3], shape[2], 1, shape[3], shape[2] * shape[3])
+    } else {
+        (shape[0], shape[1], shape[1] * 9, 9, 1)
+    };
     let w = weight.data();
     let mut out = vec![0.0f32; 16 * ic * oc];
 
     for o in 0..oc {
         for c in 0..ic {
             // Load 3x3 kernel g[r][s]
-            let base = ((o * ic + c) * 3) * 3;
-            let g = |r: usize, s: usize| w[base + r * 3 + s];
+            let base = o * output_stride + c * input_stride;
+            let g = |r: usize, s: usize| w[base + (r * 3 + s) * spatial_stride];
 
             // Compute G * g (4x3)
             // G row0: [1, 0, 0]
@@ -1615,6 +1615,18 @@ fn winograd_transform_weights(weight: &Tensor) -> Tensor {
     }
 
     Tensor::from_vec(vec![16, ic, oc], out).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn winograd_preserves_output_channels_in_both_weight_layouts() -> Result<(), OnnxError> {
+    let weights = Tensor::from_vec(vec![4, 3, 3, 3], (0..108).map(|i| i as f32).collect())?;
+    let packed = oihw_to_khwc_cout(&weights)?;
+    let oihw = winograd_transform_weights(&weights, false);
+    let khwc = winograd_transform_weights(&packed, true);
+    assert_eq!(khwc.shape(), &[16, 3, 4]);
+    assert_eq!(khwc.data(), oihw.data());
+    Ok(())
 }
 
 // ── Conv2D (standard + depthwise) ────────────────────────────────
@@ -1678,10 +1690,6 @@ fn exec_conv_act(
     }
 
     if group == 1 {
-        // Winograd F(2,3) needs 3 dispatches + intermediate buffers;
-        // on bandwidth-bound M1 GPU the extra memory traffic outweighs
-        // the 2.25x arithmetic savings. Disable for now (threshold=never).
-        // Winograd F(2,3): disabled for now — extra memory traffic outweighs savings.
         let use_winograd = kh == 3 && kw == 3 && sh == 1 && sw == 1;
 
         if use_winograd {
@@ -1689,7 +1697,7 @@ fn exec_conv_act(
             let wino_key = format!("__w_wino_{}", node.inputs[1]);
             let b_key = format!("__bias_{}", node.inputs[1]);
             if !gc.contains_key(&wino_key) {
-                let wt = winograd_transform_weights(weight);
+                let wt = winograd_transform_weights(weight, is_khwc);
                 gc.insert(
                     wino_key.clone(),
                     GpuTensor {

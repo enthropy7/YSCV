@@ -253,7 +253,9 @@ pub fn parse_mp4_boxes(data: &[u8]) -> Result<Vec<Mp4Box>, VideoError> {
             offset,
         });
 
-        offset += size;
+        offset = offset.checked_add(size).ok_or(VideoError::Malformed {
+            what: "MP4 box size",
+        })?;
     }
 
     Ok(boxes)

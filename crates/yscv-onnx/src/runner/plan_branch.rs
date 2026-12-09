@@ -857,9 +857,7 @@ pub(crate) fn execute_plan_branch(
                         .map(|&v| {
                             let f = (v - dq_zp) * sin;
                             let hs = (alpha * f + beta).clamp(0.0, 1.0);
-                            ((f * hs) / sout + q_zp)
-                                .round_ties_even()
-                                .clamp(-128.0, 127.0)
+                            (((f * hs) / sout).round_ties_even() + q_zp).clamp(-128.0, 127.0)
                         })
                         .collect();
                     tensor = Tensor::from_vec(tensor.shape().to_vec(), out)?;
@@ -876,7 +874,7 @@ pub(crate) fn execute_plan_branch(
                         .iter()
                         .map(|&v| {
                             let f = ((v - dq_zp) * sin).clamp(clamp.0, clamp.1);
-                            (f / sout + q_zp).round_ties_even().clamp(-128.0, 127.0)
+                            ((f / sout).round_ties_even() + q_zp).clamp(-128.0, 127.0)
                         })
                         .collect();
                     tensor = Tensor::from_vec(tensor.shape().to_vec(), out)?;
@@ -969,7 +967,7 @@ pub(crate) fn execute_plan_branch(
                 let y_zp = scalar(quant_node, 2).unwrap_or(0.0);
                 // Fold `Mul(feat, gate[N,C,1,1]) -> Quantize` into one per-channel
                 // scaled f32->i8 pass. Bit-identical: `feat*gate` is the same f32
-                // product the Mul computes, then `(v/scale+zp).round_ties_even()`
+                // product the Mul computes, then `(v/scale).round_ties_even() + zp`
                 // is the same quantise formula. Keeps the SE output as true int8.
                 // Fast path only when the feature is NHWC (channel-contiguous):
                 // then the SE gate broadcasts along the contiguous axis and the

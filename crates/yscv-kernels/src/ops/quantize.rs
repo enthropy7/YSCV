@@ -231,9 +231,7 @@ pub fn quantize_linear_f32_to_f32_i8_scalar(
 ) {
     debug_assert_eq!(data.len(), output.len());
     for (out, &v) in output.iter_mut().zip(data) {
-        *out = (v / scale + zero_point)
-            .round_ties_even()
-            .clamp(-128.0, 127.0);
+        *out = ((v / scale).round_ties_even() + zero_point).clamp(-128.0, 127.0);
     }
 }
 
@@ -247,9 +245,7 @@ pub fn quantize_linear_f32_to_i8_scalar(
 ) {
     debug_assert_eq!(data.len(), output.len());
     for (out, &v) in output.iter_mut().zip(data) {
-        *out = (v / scale + zero_point)
-            .round_ties_even()
-            .clamp(-128.0, 127.0) as i8;
+        *out = ((v / scale).round_ties_even() + zero_point).clamp(-128.0, 127.0) as i8;
     }
 }
 
@@ -273,15 +269,12 @@ unsafe fn quantize_linear_f32_to_f32_i8_avx512(
         let chunks = data.len() / 16;
         for i in 0..chunks {
             let off = i * 16;
-            let x = _mm512_add_ps(
-                _mm512_div_ps(_mm512_loadu_ps(data.as_ptr().add(off)), scale_v),
-                zp,
-            );
+            let x = _mm512_div_ps(_mm512_loadu_ps(data.as_ptr().add(off)), scale_v);
             // Round half to even (IEEE default) to match the ONNX
             // QuantizeLinear spec and ORT.
             let rounded =
                 _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(x);
-            let clamped = _mm512_min_ps(_mm512_max_ps(rounded, lo), hi);
+            let clamped = _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(rounded, zp), lo), hi);
             _mm512_storeu_ps(output.as_mut_ptr().add(off), clamped);
         }
     }
@@ -313,15 +306,12 @@ unsafe fn quantize_linear_f32_to_i8_avx512(
         let chunks = data.len() / 16;
         for i in 0..chunks {
             let off = i * 16;
-            let x = _mm512_add_ps(
-                _mm512_div_ps(_mm512_loadu_ps(data.as_ptr().add(off)), scale_v),
-                zp,
-            );
+            let x = _mm512_div_ps(_mm512_loadu_ps(data.as_ptr().add(off)), scale_v);
             // Round half to even (IEEE default) to match the ONNX
             // QuantizeLinear spec and ORT.
             let rounded =
                 _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(x);
-            let clamped = _mm512_min_ps(_mm512_max_ps(rounded, lo), hi);
+            let clamped = _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(rounded, zp), lo), hi);
             let i32s = _mm512_cvtps_epi32(clamped);
             let i8s = _mm512_cvtsepi32_epi8(i32s);
             _mm_storeu_si128(output.as_mut_ptr().add(off).cast::<__m128i>(), i8s);
@@ -356,13 +346,10 @@ unsafe fn quantize_linear_f32_to_f32_i8_avx2(
         let chunks = data.len() / 8;
         for i in 0..chunks {
             let off = i * 8;
-            let x = _mm256_add_ps(
-                _mm256_div_ps(_mm256_loadu_ps(data.as_ptr().add(off)), scale_v),
-                zp,
-            );
+            let x = _mm256_div_ps(_mm256_loadu_ps(data.as_ptr().add(off)), scale_v);
             // Round half to even (IEEE default) to match ONNX / ORT.
             let rounded = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(x);
-            let clamped = _mm256_min_ps(_mm256_max_ps(rounded, lo), hi);
+            let clamped = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(rounded, zp), lo), hi);
             _mm256_storeu_ps(output.as_mut_ptr().add(off), clamped);
         }
     }
@@ -394,13 +381,10 @@ unsafe fn quantize_linear_f32_to_i8_avx2(
         let chunks = data.len() / 8;
         for i in 0..chunks {
             let off = i * 8;
-            let x = _mm256_add_ps(
-                _mm256_div_ps(_mm256_loadu_ps(data.as_ptr().add(off)), scale_v),
-                zp,
-            );
+            let x = _mm256_div_ps(_mm256_loadu_ps(data.as_ptr().add(off)), scale_v);
             // Round half to even (IEEE default) to match ONNX / ORT.
             let rounded = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(x);
-            let clamped = _mm256_min_ps(_mm256_max_ps(rounded, lo), hi);
+            let clamped = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(rounded, zp), lo), hi);
             let i32s = _mm256_cvtps_epi32(clamped);
             let lo128 = _mm256_castsi256_si128(i32s);
             let hi128 = _mm256_extracti128_si256::<1>(i32s);
@@ -439,12 +423,9 @@ unsafe fn quantize_linear_f32_to_f32_i8_neon(
         let chunks = data.len() / 4;
         for i in 0..chunks {
             let off = i * 4;
-            let x = vaddq_f32(
-                super::div_invariant_neon(vld1q_f32(data.as_ptr().add(off)), scale_v, recip_v),
-                zp,
-            );
+            let x = super::div_invariant_neon(vld1q_f32(data.as_ptr().add(off)), scale_v, recip_v);
             // Round half to even (IEEE default) to match ONNX / ORT.
-            let rounded = vrndnq_f32(x);
+            let rounded = vaddq_f32(vrndnq_f32(x), zp);
             let clamped = vminq_f32(vmaxq_f32(rounded, lo), hi);
             vst1q_f32(output.as_mut_ptr().add(off), clamped);
         }
@@ -473,14 +454,9 @@ unsafe fn quantize_linear_f32_to_i8_neon(
         let scale_v = vdupq_n_f32(scale);
         let recip_v = vdupq_n_f32(1.0 / scale);
         let zp = vdupq_n_f32(zero_point);
-        // FCVTNS rounds half to even, matching the scalar reference's
-        // `round_ties_even`; the saturating narrows then do the clamp, so
-        // neither an explicit min/max nor a round back through f32 is needed.
         let q = |p: *const f32| {
-            vcvtnq_s32_f32(vaddq_f32(
-                super::div_invariant_neon(vld1q_f32(p), scale_v, recip_v),
-                zp,
-            ))
+            let quotient = super::div_invariant_neon(vld1q_f32(p), scale_v, recip_v);
+            vcvtq_s32_f32(vaddq_f32(vrndnq_f32(quotient), zp))
         };
         let src = data.as_ptr();
         let dst = output.as_mut_ptr();
@@ -829,5 +805,26 @@ mod tests {
         let mut out = [0_i8; 7];
         quantize_linear_f32_to_i8_dispatch(&data, 1.0, 0.0, &mut out);
         assert_eq!(out, [-128, -2, 0, 0, 0, 2, 127]);
+    }
+
+    #[test]
+    fn quantize_linear_rounds_before_adding_odd_zero_point() {
+        let data = [-1000.0, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 1000.0];
+        let expected = [-128, 1, 1, 3, 3, 5, 5, 127];
+        for len in [7, 33, 257] {
+            let input: Vec<f32> = data.into_iter().cycle().take(len).collect();
+            let mut as_i8 = vec![0; len];
+            let mut as_f32 = vec![0.0; len];
+            quantize_linear_f32_to_i8_dispatch(&input, 1.0, 3.0, &mut as_i8);
+            quantize_linear_f32_to_f32_i8_dispatch(&input, 1.0, 3.0, &mut as_f32);
+            for ((int, float), expected) in as_i8
+                .into_iter()
+                .zip(as_f32)
+                .zip(expected.into_iter().cycle())
+            {
+                assert_eq!(int, expected);
+                assert_eq!(float, f32::from(expected));
+            }
+        }
     }
 }

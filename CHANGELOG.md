@@ -72,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **ONNX conformance.** GPU Winograd convolution reads both OIHW and prepacked
+  KHWC weights. `Round` uses ties-to-even and signed INT8 `QuantizeLinear`
+  rounds before adding the zero point in both standalone and fused paths.
+- **MP4 track selection.** The reader uses the selected video track's sample
+  description for its codec, parameter sets and NAL lengths.
+- **Cargo packaging.** All publishable workspace crates include the Apache-2.0
+  licence text alongside their SPDX metadata.
 - **AV1 input parsing.** MP4 readers load initialization OBUs from the video
   sample entry. The software parser reads the signaled tile grid and handles
   `showable_frame` based on whether the frame is shown immediately.

@@ -8,6 +8,15 @@ fn exec_relu_single_op() {
 }
 
 #[test]
+fn exec_round_uses_the_nearest_even_integer() -> Result<(), crate::OnnxError> {
+    let input = Tensor::from_vec(vec![6], vec![-2.5, -1.5, -0.5, 0.5, 1.5, 2.5])?;
+    let out = run_single_op("Round", vec![("x", input)], vec![], vec![], vec!["x"], "y");
+    assert_eq!(out.data(), &[-2.0, -2.0, -0.0, 0.0, 2.0, 2.0]);
+    assert!(out.data()[2].is_sign_negative());
+    Ok(())
+}
+
+#[test]
 fn exec_sigmoid_single_op() {
     let input = Tensor::from_vec(vec![2], vec![0.0, 100.0]).unwrap();
     let out = run_single_op(

@@ -476,9 +476,8 @@ fn se_mul_quantize_nhwc_scalar(
         let frow = &feat[p * c..p * c + c];
         let orow = &mut out[p * c..p * c + c];
         for ch in 0..c {
-            orow[ch] = (frow[ch] * g[ch] / y_scale + y_zp)
-                .round_ties_even()
-                .clamp(-128.0, 127.0) as i8;
+            orow[ch] =
+                ((frow[ch] * g[ch] / y_scale).round_ties_even() + y_zp).clamp(-128.0, 127.0) as i8;
         }
     }
 }
@@ -513,8 +512,8 @@ unsafe fn se_mul_quantize_nhwc_neon(
             while ch < main {
                 let f = vld1q_f32(frow.as_ptr().add(ch));
                 let gg = vld1q_f32(g.as_ptr().add(ch));
-                let v = vaddq_f32(super::div_invariant_neon(vmulq_f32(f, gg), ys, yr), zp);
-                let r = vrndnq_f32(v);
+                let v = super::div_invariant_neon(vmulq_f32(f, gg), ys, yr);
+                let r = vaddq_f32(vrndnq_f32(v), zp);
                 let clamped = vminq_f32(vmaxq_f32(r, lo), hi);
                 let i32s = vcvtq_s32_f32(clamped);
                 let i8s = vqmovn_s16(vcombine_s16(vqmovn_s32(i32s), vdup_n_s16(0)));
@@ -523,8 +522,7 @@ unsafe fn se_mul_quantize_nhwc_neon(
                 ch += 4;
             }
             while ch < c {
-                orow[ch] = (frow[ch] * g[ch] / y_scale + y_zp)
-                    .round_ties_even()
+                orow[ch] = ((frow[ch] * g[ch] / y_scale).round_ties_even() + y_zp)
                     .clamp(-128.0, 127.0) as i8;
                 ch += 1;
             }
@@ -635,7 +633,7 @@ unsafe fn requant_i8_per_channel_neon(
 // (no intermediate f32 buffer, one pass instead of three). Bit-identical to the
 // sequence: DQ `(v - zp_in) * scale_in`, the activation as `f.clamp(lo, hi)` on
 // the real value (Relu is `(0, inf)`, no activation `(-inf, inf)`), Q
-// `(f / scale_out + zp_out).round_ties_even().clamp(-128,127)`. The `/` (not
+// `((f / scale_out).round_ties_even() + zp_out).clamp(-128,127)`. The `/` (not
 // reciprocal-multiply) and `round_ties_even` match the scalar ops exactly.
 // ===========================================================================
 
@@ -680,9 +678,7 @@ pub(crate) fn requant_i8_dq_relu_q_scalar(
 ) {
     for (o, &q) in out.iter_mut().zip(input) {
         let f = ((q as f32 - zp_in) * scale_in).clamp(clamp.0, clamp.1);
-        *o = (f / scale_out + zp_out)
-            .round_ties_even()
-            .clamp(-128.0, 127.0) as i8;
+        *o = ((f / scale_out).round_ties_even() + zp_out).clamp(-128.0, 127.0) as i8;
     }
 }
 
@@ -719,8 +715,8 @@ unsafe fn requant_i8_dq_relu_q_neon(
             let chunk = |f32x4: float32x4_t| -> int16x4_t {
                 let f = vmulq_f32(vsubq_f32(f32x4, v_zp_in), v_sin);
                 let f = vminq_f32(vmaxq_f32(f, act_lo), act_hi);
-                let q = vaddq_f32(super::div_invariant_neon(f, v_sout, v_rout), v_zp_out);
-                let q = vrndnq_f32(q);
+                let quotient = super::div_invariant_neon(f, v_sout, v_rout);
+                let q = vaddq_f32(vrndnq_f32(quotient), v_zp_out);
                 let q = vminq_f32(vmaxq_f32(q, lo), hi);
                 vqmovn_s32(vcvtq_s32_f32(q))
             };
@@ -734,9 +730,8 @@ unsafe fn requant_i8_dq_relu_q_neon(
         }
         while i < n {
             let f = ((*input.get_unchecked(i) as f32 - zp_in) * scale_in).clamp(clamp.0, clamp.1);
-            *out.get_unchecked_mut(i) = (f / scale_out + zp_out)
-                .round_ties_even()
-                .clamp(-128.0, 127.0) as i8;
+            *out.get_unchecked_mut(i) =
+                ((f / scale_out).round_ties_even() + zp_out).clamp(-128.0, 127.0) as i8;
             i += 1;
         }
     }
@@ -747,7 +742,7 @@ unsafe fn requant_i8_dq_relu_q_neon(
 // MobileNetV3 emits HardSwish as `x * HardSigmoid(x)` = DQ -> HardSigmoid ->
 // Mul(dq, hs) -> Q. Fold it into one i8->i8 pass. Bit-identical to the
 // sequence: DQ `(v-zp_in)*s_in`, HardSigmoid `(alpha*f+beta).clamp(0,1)`,
-// Mul `f*hs`, Q `(m/s_out+zp_out).round_ties_even().clamp`.
+// Mul `f*hs`, Q `((m/s_out).round_ties_even() + zp_out).clamp`.
 // ===========================================================================
 
 /// Dispatch the fused i8->i8 `DQ -> HardSwish -> Q` boundary. `alpha`/`beta`
@@ -797,9 +792,7 @@ pub(crate) fn requant_i8_dq_hardswish_q_scalar(
         let f = (q as f32 - zp_in) * scale_in;
         let hs = (alpha * f + beta).clamp(0.0, 1.0);
         let m = f * hs;
-        *o = (m / scale_out + zp_out)
-            .round_ties_even()
-            .clamp(-128.0, 127.0) as i8;
+        *o = ((m / scale_out).round_ties_even() + zp_out).clamp(-128.0, 127.0) as i8;
     }
 }
 
@@ -841,8 +834,9 @@ unsafe fn requant_i8_dq_hardswish_q_neon(
                     one,
                 );
                 let m = vmulq_f32(f, hs);
-                let q = vaddq_f32(super::div_invariant_neon(m, v_sout, v_rout), v_zp_out);
-                let q = vminq_f32(vmaxq_f32(vrndnq_f32(q), lo), hi);
+                let quotient = super::div_invariant_neon(m, v_sout, v_rout);
+                let q = vaddq_f32(vrndnq_f32(quotient), v_zp_out);
+                let q = vminq_f32(vmaxq_f32(q, lo), hi);
                 vqmovn_s32(vcvtq_s32_f32(q))
             };
             let flo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
@@ -854,9 +848,8 @@ unsafe fn requant_i8_dq_hardswish_q_neon(
         while i < n {
             let f = (*input.get_unchecked(i) as f32 - zp_in) * scale_in;
             let hs = (alpha * f + beta).clamp(0.0, 1.0);
-            *out.get_unchecked_mut(i) = ((f * hs) / scale_out + zp_out)
-                .round_ties_even()
-                .clamp(-128.0, 127.0) as i8;
+            *out.get_unchecked_mut(i) =
+                (((f * hs) / scale_out).round_ties_even() + zp_out).clamp(-128.0, 127.0) as i8;
             i += 1;
         }
     }
@@ -869,7 +862,7 @@ unsafe fn requant_i8_dq_hardswish_q_neon(
 // folds `HardSigmoid -> Mul(x, hs) -> Q` (3 f32 passes + 2 intermediate Vec
 // allocations) into one f32->i8 pass. Bit-identical to the op sequence:
 //   hs  = (alpha*x + beta).clamp(0, 1)   (HardSigmoid)
-//   out = (x*hs / y_scale + y_zp).round_ties_even().clamp(-128, 127)  (Mul, Q)
+//   out = ((x*hs / y_scale).round_ties_even() + y_zp).clamp(-128, 127)  (Mul, Q)
 // The vectorised path keeps mul+add separate (not FMA) and uses a real divide
 // (not reciprocal-multiply) so it matches the scalar rounding bit-for-bit.
 // ===========================================================================
@@ -913,9 +906,7 @@ pub(crate) fn hardswish_quantize_f32_to_i8_scalar(
 ) {
     for (o, &v) in out.iter_mut().zip(x) {
         let hs = (alpha * v + beta).clamp(0.0, 1.0);
-        *o = ((v * hs) / y_scale + y_zp)
-            .round_ties_even()
-            .clamp(-128.0, 127.0) as i8;
+        *o = (((v * hs) / y_scale).round_ties_even() + y_zp).clamp(-128.0, 127.0) as i8;
     }
 }
 
@@ -949,12 +940,9 @@ unsafe fn hardswish_quantize_f32_to_i8_neon(
             let v = vld1q_f32(xp.add(i));
             // hs = clamp(alpha*v + beta, 0, 1); mul+add kept separate (not FMA).
             let hs = vminq_f32(vmaxq_f32(vaddq_f32(vmulq_f32(v, va), vb), zero), one);
-            // (v*hs)/y_scale + y_zp, correctly-rounded divide, then FCVTNS.
-            let q = vaddq_f32(
-                super::div_invariant_neon(vmulq_f32(v, hs), vscale, vrecip),
-                vzp,
-            );
-            vcvtnq_s32_f32(q)
+            // Round (v*hs)/y_scale before adding y_zp.
+            let quotient = super::div_invariant_neon(vmulq_f32(v, hs), vscale, vrecip);
+            vcvtq_s32_f32(vaddq_f32(vrndnq_f32(quotient), vzp))
         };
         while i + 16 <= n {
             let r0 = lane(i);
@@ -976,9 +964,7 @@ unsafe fn hardswish_quantize_f32_to_i8_neon(
         while i < n {
             let v = *xp.add(i);
             let hs = (alpha * v + beta).clamp(0.0, 1.0);
-            *op.add(i) = ((v * hs) / y_scale + y_zp)
-                .round_ties_even()
-                .clamp(-128.0, 127.0) as i8;
+            *op.add(i) = (((v * hs) / y_scale).round_ties_even() + y_zp).clamp(-128.0, 127.0) as i8;
             i += 1;
         }
     }
@@ -1121,7 +1107,7 @@ mod tests {
                     .iter()
                     .map(|&q| {
                         let f = ((q as f32 - zin) * sin).clamp(clamp.0, clamp.1);
-                        (f / sout + zout).round_ties_even().clamp(-128.0, 127.0) as i8
+                        ((f / sout).round_ties_even() + zout).clamp(-128.0, 127.0) as i8
                     })
                     .collect();
                 assert_eq!(got, three, "dispatch vs 3-op clamp={clamp:?}");
@@ -1147,9 +1133,7 @@ mod tests {
                 .map(|&q| {
                     let f = (q as f32 - zin) * sin;
                     let hs = (alpha * f + beta).clamp(0.0, 1.0);
-                    ((f * hs) / sout + zout)
-                        .round_ties_even()
-                        .clamp(-128.0, 127.0) as i8
+                    (((f * hs) / sout).round_ties_even() + zout).clamp(-128.0, 127.0) as i8
                 })
                 .collect();
             assert_eq!(got, four, "hardswish dispatch vs 4-op");

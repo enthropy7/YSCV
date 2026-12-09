@@ -295,11 +295,9 @@ pub struct Mp4VideoReader {
 }
 
 impl Mp4VideoReader {
-    /// Open an MP4 file containing H.264 or HEVC video.
+    /// Open the first video track in an MP4 file containing H.264, HEVC or AV1.
     ///
-    /// Reads the entire file, parses MP4 boxes to find the `mdat` box,
-    /// auto-detects the codec from sample entry types (avc1/hvc1/hev1),
-    /// and extracts NAL units from the raw data.
+    /// Reads the track metadata at open and loads individual samples on demand.
     pub fn open(path: &Path) -> Result<Self, VideoError> {
         use std::io::{Read as _, Seek, SeekFrom};
 
@@ -316,8 +314,6 @@ impl Mp4VideoReader {
         let mut moov_data: Vec<u8> = Vec::new();
         let mut pos = 0u64;
         let mut header_buf = [0u8; 8];
-        #[allow(unused_assignments)]
-        let mut detected_codec = Mp4Codec::H264;
 
         while pos < file_size {
             file.seek(SeekFrom::Start(pos))
@@ -359,25 +355,19 @@ impl Mp4VideoReader {
             });
         }
 
-        // Detect codec from moov
-        detected_codec = if moov_data.windows(4).any(|w| w == b"hvc1" || w == b"hev1") {
-            Mp4Codec::Hevc
-        } else if moov_data.windows(4).any(|w| w == b"av01") {
-            Mp4Codec::Av1
-        } else {
-            Mp4Codec::H264
-        };
-
-        // Step 2: Build sample table (just offsets + sizes, no data read)
-        let nal_length_size = find_nal_length_size(&moov_data, detected_codec);
-        let sample_table = build_sample_table(&moov_data)?;
+        // Use the same track for the byte ranges, timing and codec configuration.
+        let track = find_video_trak(&moov_data).ok_or(VideoError::Missing {
+            what: "MP4 video trak",
+        })?;
+        let (sample_table, description_index) = build_sample_table(track)?;
 
         if sample_table.is_empty() {
             return Err(VideoError::Missing {
                 what: "MP4 video samples",
             });
         }
-        let sample_timestamps = sample_timestamps(&moov_data, sample_table.len());
+        let (detected_codec, config) = video_sample_config(track, description_index)?;
+        let sample_timestamps = sample_timestamps(&moov_data, track, sample_table.len());
         let mut hevc_pending_timestamps = Vec::new();
         if detected_codec == Mp4Codec::Hevc && !sample_timestamps.is_sorted() {
             hevc_pending_timestamps.clone_from(&sample_timestamps);
@@ -388,26 +378,34 @@ impl Mp4VideoReader {
             }
         }
 
-        // Step 3: Extract parameter sets (tiny — SPS/PPS/VPS < 1KB)
         let mut param_nals_h264 = Vec::new();
         let mut param_nals_hevc = Vec::new();
         let mut av1_config = Vec::new();
-        match detected_codec {
-            Mp4Codec::Hevc => {
-                param_nals_hevc = extract_hvcc_nals(&moov_data);
-            }
+        let (decoder, nal_length_size) = match detected_codec {
             Mp4Codec::H264 => {
-                param_nals_h264 = extract_avcc_nals(&moov_data);
+                param_nals_h264 = extract_avcc_nals(config);
+                let length = config.get(4).map_or(4, |&byte| usize::from(byte & 3) + 1);
+                (
+                    Mp4Decoder::H264(super::h264_decoder::H264Decoder::new()),
+                    length,
+                )
+            }
+            Mp4Codec::Hevc => {
+                param_nals_hevc = extract_hvcc_nals(config);
+                let length = config.get(21).map_or(4, |&byte| usize::from(byte & 3) + 1);
+                (
+                    Mp4Decoder::Hevc(super::hevc_decoder::HevcDecoder::new()),
+                    length,
+                )
             }
             Mp4Codec::Av1 => {
-                av1_config.extend_from_slice(av1_config_obus(&moov_data).unwrap_or_default());
+                if config.first() == Some(&0x81)
+                    && let Some(obus) = config.get(4..)
+                {
+                    av1_config.extend_from_slice(obus);
+                }
+                (Mp4Decoder::Av1(super::av1_decoder::Av1Decoder::new()), 0)
             }
-        }
-
-        let decoder = match detected_codec {
-            Mp4Codec::H264 => Mp4Decoder::H264(super::h264_decoder::H264Decoder::new()),
-            Mp4Codec::Hevc => Mp4Decoder::Hevc(super::hevc_decoder::HevcDecoder::new()),
-            Mp4Codec::Av1 => Mp4Decoder::Av1(super::av1_decoder::Av1Decoder::new()),
         };
 
         // Parse audio track info (if present)
@@ -823,10 +821,7 @@ fn timing_runs(data: &[u8]) -> impl Iterator<Item = (usize, [u8; 4])> + '_ {
         })
 }
 
-fn sample_timestamps(moov: &[u8], count: usize) -> Vec<u64> {
-    let Some(track) = find_video_trak(moov) else {
-        return vec![0; count];
-    };
+fn sample_timestamps(moov: &[u8], track: &[u8], count: usize) -> Vec<u64> {
     let Some(scale) = find_box_data(track, b"mdhd").and_then(timescale) else {
         return vec![0; count];
     };
@@ -978,57 +973,76 @@ fn parse_mp4_audio_info(trak_data: &[u8]) -> Option<super::audio::AudioTrackInfo
     })
 }
 
-fn av1_config_obus(moov: &[u8]) -> Option<&[u8]> {
-    let track = find_video_trak(moov)?;
-    let descriptions = find_box_data(track, b"stsd")?;
-    let sample_entry = find_box_data(descriptions.get(8..)?, b"av01")?;
-    // The VisualSampleEntry fields precede the child boxes.
-    let config = find_box_data(sample_entry.get(78..)?, b"av1C")?;
-    if config.first() != Some(&0x81) {
-        return None;
-    }
-    config.get(4..)
+fn video_sample_config(track: &[u8], index: u32) -> Result<(Mp4Codec, &[u8]), VideoError> {
+    let descriptions = find_box_data(track, b"stsd")
+        .and_then(|data| data.get(8..))
+        .ok_or(VideoError::Missing {
+            what: "MP4 video sample descriptions",
+        })?;
+    let entry = super::codec::parse_mp4_boxes(descriptions)?
+        .into_iter()
+        .nth(index.checked_sub(1).ok_or(VideoError::Malformed {
+            what: "MP4 video sample description index",
+        })? as usize)
+        .ok_or(VideoError::Missing {
+            what: "MP4 video sample description",
+        })?;
+    let (codec, tag) = match &entry.box_type {
+        b"avc1" | b"avc2" | b"avc3" | b"avc4" => (Mp4Codec::H264, b"avcC"),
+        b"hvc1" | b"hev1" => (Mp4Codec::Hevc, b"hvcC"),
+        b"av01" => (Mp4Codec::Av1, b"av1C"),
+        _ => {
+            return Err(VideoError::Unavailable {
+                what: "MP4 video sample codec",
+            });
+        }
+    };
+    // VisualSampleEntry fields precede the codec configuration boxes.
+    let children = descriptions
+        .get(entry.offset as usize..)
+        .and_then(|data| {
+            data.get(usize::from(entry.header_size) + 78..usize::try_from(entry.size).ok()?)
+        })
+        .ok_or(VideoError::Truncated {
+            what: "MP4 visual sample entry",
+        })?;
+    Ok((codec, find_box_data(children, tag).unwrap_or_default()))
 }
 
 #[cfg(test)]
 #[test]
-fn av1_configuration_is_read_from_the_video_sample_entry() {
+fn codec_configuration_uses_the_selected_video_description() -> Result<(), VideoError> {
     fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
         [&((body.len() + 8) as u32).to_be_bytes()[..], &tag[..], body].concat()
     }
 
-    let obus = [0x0a, 0x02, 0x34, 0x56];
-    let config = mp4_box(b"av1C", &[&[0x81, 0, 0, 0][..], &obus].concat());
-    let entry = mp4_box(b"av01", &[&[0; 78][..], &config].concat());
-    let descriptions = mp4_box(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1][..], &entry].concat());
+    let av1 = [0x81, 0, 0, 0, 0x0a, 0x02, 0x34, 0x56];
+    let avc = [1, 66, 0, 30, 0xff];
+    let av1_box = mp4_box(b"av1C", &av1);
+    let avc_box = mp4_box(b"avcC", &avc);
+    let first = mp4_box(b"avc1", &[&[0; 78][..], &avc_box].concat());
+    let second = mp4_box(b"av01", &[&[0; 78][..], &av1_box].concat());
+    let descriptions = mp4_box(
+        b"stsd",
+        &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &first, &second].concat(),
+    );
     let table = mp4_box(b"stbl", &descriptions);
     let media_info = mp4_box(b"minf", &[&mp4_box(b"vmhd", &[])[..], &table].concat());
-    let track = mp4_box(b"trak", &mp4_box(b"mdia", &media_info));
-    assert_eq!(av1_config_obus(&track), Some(&obus[..]));
-    assert_eq!(av1_config_obus(&config), None);
-}
+    let track = mp4_box(b"mdia", &media_info);
+    assert_eq!(video_sample_config(&track, 1)?, (Mp4Codec::H264, &avc[..]));
+    assert_eq!(video_sample_config(&track, 2)?, (Mp4Codec::Av1, &av1[..]));
+    assert!(video_sample_config(&track, 3).is_err());
 
-/// Read the NAL length size from avcC/hvcC config (typically 4).
-fn find_nal_length_size(moov_data: &[u8], codec: Mp4Codec) -> usize {
-    let tag: &[u8; 4] = match codec {
-        Mp4Codec::H264 => b"avcC",
-        Mp4Codec::Hevc => b"hvcC",
-        Mp4Codec::Av1 => return 0, // AV1 uses OBU framing, not NAL length prefixed
-    };
-    // Scan for the config tag
-    for i in 0..moov_data.len().saturating_sub(8) {
-        if &moov_data[i..i + 4] == tag {
-            let config = &moov_data[i + 4..];
-            if config.len() >= 5 {
-                return match codec {
-                    Mp4Codec::H264 => (config[4] & 0x03) as usize + 1,
-                    Mp4Codec::Hevc => (config[21] & 0x03) as usize + 1,
-                    Mp4Codec::Av1 => unreachable!(),
-                };
-            }
-        }
-    }
-    4 // default
+    let short_entry = mp4_box(b"avc1", &[0; 77]);
+    let descriptions = mp4_box(
+        b"stsd",
+        &[&[0, 0, 0, 0, 0, 0, 0, 1][..], &short_entry].concat(),
+    );
+    assert!(matches!(
+        video_sample_config(&descriptions, 1),
+        Err(VideoError::Truncated { .. })
+    ));
+    Ok(())
 }
 
 /// Parse stco (chunk offset) box → list of absolute file offsets.
@@ -1141,14 +1155,8 @@ fn parse_stsc(box_data: &[u8]) -> Vec<(u32, u32, u32)> {
     entries
 }
 
-/// Extract raw sample data for each video frame using the sample table.
-/// Build sample table: Vec<(file_offset, size)> without reading sample data.
-/// Only reads metadata from moov — O(1) memory relative to file size.
-fn build_sample_table(moov_data: &[u8]) -> Result<Vec<(u64, u32)>, VideoError> {
-    let video_trak = find_video_trak(moov_data).ok_or(VideoError::Missing {
-        what: "MP4 video trak",
-    })?;
-
+/// Build the byte ranges and sample description of one video track.
+fn build_sample_table(video_trak: &[u8]) -> Result<(Vec<(u64, u32)>, u32), VideoError> {
     let chunk_offsets = if let Some(co64_data) = find_box_data(video_trak, b"co64") {
         parse_co64(co64_data)
     } else if let Some(stco_data) = find_box_data(video_trak, b"stco") {
@@ -1173,32 +1181,40 @@ fn build_sample_table(moov_data: &[u8]) -> Result<Vec<(u64, u32)>, VideoError> {
         vec![(1, 1, 1)]
     };
 
-    let num_samples = sample_sizes.len();
-    let num_chunks = chunk_offsets.len();
-    let mut table = Vec::with_capacity(num_samples);
-    let mut sample_idx = 0usize;
+    let mut table = Vec::with_capacity(sample_sizes.len());
+    let mut sample_idx = 0;
+    let mut description_index = None;
 
-    for chunk_idx in 0..num_chunks {
-        let chunk_num = chunk_idx as u32 + 1;
-        let mut samples_in_chunk = 1u32;
-        for entry in stsc_entries.iter().rev() {
-            if chunk_num >= entry.0 {
-                samples_in_chunk = entry.1;
-                break;
-            }
+    for (chunk_idx, mut offset) in chunk_offsets.into_iter().enumerate() {
+        if sample_idx == sample_sizes.len() {
+            break;
         }
-        let mut offset = chunk_offsets[chunk_idx];
-        for _ in 0..samples_in_chunk {
-            if sample_idx >= num_samples {
-                break;
-            }
-            let sz = sample_sizes[sample_idx];
-            table.push((offset, sz));
-            offset += sz as u64;
+        let chunk_num = chunk_idx as u32 + 1;
+        let (_, samples_in_chunk, description) = stsc_entries
+            .iter()
+            .rev()
+            .find(|&&(first, _, _)| chunk_num >= first)
+            .copied()
+            .unwrap_or((1, 1, 1));
+        if samples_in_chunk == 0 {
+            continue;
+        }
+        if *description_index.get_or_insert(description) != description {
+            return Err(VideoError::Unavailable {
+                what: "MP4 video track with changing sample descriptions",
+            });
+        }
+        for &size in sample_sizes
+            .iter()
+            .skip(sample_idx)
+            .take(samples_in_chunk as usize)
+        {
+            table.push((offset, size));
+            offset += u64::from(size);
             sample_idx += 1;
         }
     }
-    Ok(table)
+    Ok((table, description_index.unwrap_or(1)))
 }
 
 /// Parse length-prefixed NAL units from a single sample.
@@ -1227,128 +1243,58 @@ fn parse_length_prefixed_nals(sample: &[u8], nal_length_size: usize) -> Vec<Vec<
     nals
 }
 
-/// Detect video codec from MP4 moov box by scanning for sample entry types.
-/// Extract VPS/SPS/PPS NAL units from an hvcC (HEVC Decoder Configuration Record)
-/// found inside the moov box. Returns raw NAL data suitable for HevcDecoder.
-fn extract_hvcc_nals(moov_data: &[u8]) -> Vec<Vec<u8>> {
+fn read_config_nal<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, rest) = input.split_first_chunk::<2>()?;
+    let (nal, tail) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
+    *input = tail;
+    (!nal.is_empty()).then_some(nal)
+}
+
+/// Extract parameter NALs from an HEVC decoder configuration record.
+fn extract_hvcc_nals(config: &[u8]) -> Vec<Vec<u8>> {
     let mut nals = Vec::new();
-
-    // Scan for "hvcC" tag in moov data
-    for i in 0..moov_data.len().saturating_sub(4) {
-        if &moov_data[i..i + 4] == b"hvcC" {
-            // hvcC box: skip 22 bytes of config header to reach arrays
-            let config_start = i + 4;
-            if config_start + 23 > moov_data.len() {
-                break;
-            }
-            let num_arrays = moov_data[config_start + 22];
-            let mut pos = config_start + 23;
-
-            for _ in 0..num_arrays {
-                if pos + 3 > moov_data.len() {
-                    break;
-                }
-                let _array_completeness_and_type = moov_data[pos];
-                pos += 1;
-                let num_nalus = u16::from_be_bytes([moov_data[pos], moov_data[pos + 1]]) as usize;
-                pos += 2;
-
-                for _ in 0..num_nalus {
-                    if pos + 2 > moov_data.len() {
-                        break;
-                    }
-                    let nal_len = u16::from_be_bytes([moov_data[pos], moov_data[pos + 1]]) as usize;
-                    pos += 2;
-                    if pos + nal_len > moov_data.len() {
-                        break;
-                    }
-                    nals.push(moov_data[pos..pos + nal_len].to_vec());
-                    pos += nal_len;
-                }
-            }
+    let Some((&array_count, mut data)) = config.get(22..).and_then(<[u8]>::split_first) else {
+        return nals;
+    };
+    for _ in 0..array_count {
+        let Some((header, rest)) = data.split_first_chunk::<3>() else {
             break;
+        };
+        data = rest;
+        let count = u16::from_be_bytes([header[1], header[2]]);
+        for _ in 0..count {
+            let Some(nal) = read_config_nal(&mut data) else {
+                return nals;
+            };
+            nals.push(nal.to_vec());
         }
     }
-
     nals
 }
 
-/// Extract SPS/PPS NAL units from an avcC (AVC Decoder Configuration Record)
-/// found inside the moov box. Returns H.264 NalUnit structs ready for the decoder.
-///
-/// avcC format (ISO 14496-15):
-/// ```text
-/// +0   1 byte   configurationVersion (1)
-/// +1   1 byte   AVCProfileIndication
-/// +2   1 byte   profile_compatibility
-/// +3   1 byte   AVCLevelIndication
-/// +4   1 byte   lengthSizeMinusOne (lower 2 bits)
-/// +5   1 byte   numSPS (lower 5 bits)
-/// +6.. SPS array: [2 bytes BE length][SPS NAL data] × numSPS
-///      1 byte   numPPS
-///      PPS array: [2 bytes BE length][PPS NAL data] × numPPS
-/// ```
-pub(crate) fn extract_avcc_nals(moov_data: &[u8]) -> Vec<super::codec::NalUnit> {
+/// Extract SPS and PPS NAL units from an AVC decoder configuration record.
+pub(crate) fn extract_avcc_nals(config: &[u8]) -> Vec<super::codec::NalUnit> {
+    use super::codec::{NalUnit, NalUnitType};
+
     let mut nals = Vec::new();
-
-    // Scan for "avcC" tag in moov data
-    for i in 0..moov_data.len().saturating_sub(4) {
-        if &moov_data[i..i + 4] == b"avcC" {
-            let config_start = i + 4;
-            // Need at least 6 bytes: version(1) + profile(1) + compat(1) + level(1) + lengthSize(1) + numSPS(1)
-            if config_start + 6 > moov_data.len() {
-                break;
-            }
-
-            let num_sps = (moov_data[config_start + 5] & 0x1F) as usize;
-            let mut pos = config_start + 6;
-
-            // Parse SPS NALs
-            for _ in 0..num_sps {
-                if pos + 2 > moov_data.len() {
-                    break;
-                }
-                let sps_len = u16::from_be_bytes([moov_data[pos], moov_data[pos + 1]]) as usize;
-                pos += 2;
-                if pos + sps_len > moov_data.len() || sps_len == 0 {
-                    break;
-                }
-                let header = moov_data[pos];
-                nals.push(super::codec::NalUnit {
-                    nal_type: super::codec::NalUnitType::Sps,
-                    nal_ref_idc: (header >> 5) & 3,
-                    data: moov_data[pos..pos + sps_len].to_vec(),
-                });
-                pos += sps_len;
-            }
-
-            // Parse PPS NALs
-            if pos >= moov_data.len() {
-                break;
-            }
-            let num_pps = moov_data[pos] as usize;
-            pos += 1;
-
-            for _ in 0..num_pps {
-                if pos + 2 > moov_data.len() {
-                    break;
-                }
-                let pps_len = u16::from_be_bytes([moov_data[pos], moov_data[pos + 1]]) as usize;
-                pos += 2;
-                if pos + pps_len > moov_data.len() || pps_len == 0 {
-                    break;
-                }
-                let header = moov_data[pos];
-                nals.push(super::codec::NalUnit {
-                    nal_type: super::codec::NalUnitType::Pps,
-                    nal_ref_idc: (header >> 5) & 3,
-                    data: moov_data[pos..pos + pps_len].to_vec(),
-                });
-                pos += pps_len;
-            }
+    let Some(mut data) = config.get(5..) else {
+        return nals;
+    };
+    for (nal_type, count_mask) in [(NalUnitType::Sps, 0x1f), (NalUnitType::Pps, 0xff)] {
+        let Some((&count, rest)) = data.split_first() else {
             break;
+        };
+        data = rest;
+        for _ in 0..(count & count_mask) {
+            let Some(nal) = read_config_nal(&mut data) else {
+                return nals;
+            };
+            nals.push(NalUnit {
+                nal_type,
+                nal_ref_idc: (nal[0] >> 5) & 3,
+                data: nal.to_vec(),
+            });
         }
     }
-
     nals
 }

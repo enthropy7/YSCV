@@ -27,6 +27,8 @@ while let Some(frame) = reader.next_frame()? {
 | **Composition** | Checked byte surfaces: RGB8, BGRA8, little-endian RGB565; clipped rectangles; cached nearest-neighbor scaling fused with conversion |
 | **Frame broadcast** | One retained frame, independent readers, shared pixel buffers, capture timestamps, bounded waits and close notification |
 
+MP4 selects its codec, configuration and samples from the first video track.
+Tracks that change sample descriptions during playback return an error at open.
 MP4 frames carry presentation timestamps in microseconds. The reader accounts
 for composition offsets and the start of the first media edit. Software HEVC
 frames from MP4 are returned in presentation order. MKV video packets

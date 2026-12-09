@@ -560,38 +560,23 @@ fn mp4_box_parse_basic() {
 #[test]
 fn extract_avcc_nals_parses_sps_pps() {
     // Build a synthetic moov chunk containing an avcC box
-    let mut moov = Vec::new();
-
-    // Some padding (like other boxes before avcC)
-    moov.extend_from_slice(&[0x00; 20]);
-
-    // "avcC" tag
-    moov.extend_from_slice(b"avcC");
-
-    // avcC config: version(1) + profile(66=baseline) + compat(0xC0) + level(30) + lengthSizeMinusOne(0xFF = 3+0xFC)
-    moov.push(1); // configurationVersion
-    moov.push(66); // AVCProfileIndication (Baseline)
-    moov.push(0xC0); // profile_compatibility
-    moov.push(30); // AVCLevelIndication (3.0)
-    moov.push(0xFF); // lengthSizeMinusOne = 3 (lower 2 bits) + reserved bits
-
-    // numSPS = 1 (lower 5 bits of 0xE1 = 1)
-    moov.push(0xE1);
+    // Baseline avcC header with four-byte NAL lengths and one SPS.
+    let mut config = vec![1, 66, 0xC0, 30, 0xFF, 0xE1];
 
     // SPS: length=4, data=[0x67, 0x42, 0xC0, 0x1E] (typical SPS NAL header 0x67 = nal_type=7 SPS)
     let sps_data = [0x67, 0x42, 0xC0, 0x1E];
-    moov.extend_from_slice(&(sps_data.len() as u16).to_be_bytes());
-    moov.extend_from_slice(&sps_data);
+    config.extend_from_slice(&(sps_data.len() as u16).to_be_bytes());
+    config.extend_from_slice(&sps_data);
 
     // numPPS = 1
-    moov.push(1);
+    config.push(1);
 
     // PPS: length=3, data=[0x68, 0xCE, 0x38] (typical PPS NAL header 0x68 = nal_type=8 PPS)
     let pps_data = [0x68, 0xCE, 0x38];
-    moov.extend_from_slice(&(pps_data.len() as u16).to_be_bytes());
-    moov.extend_from_slice(&pps_data);
+    config.extend_from_slice(&(pps_data.len() as u16).to_be_bytes());
+    config.extend_from_slice(&pps_data);
 
-    let nals = super::video_io::extract_avcc_nals(&moov);
+    let nals = super::video_io::extract_avcc_nals(&config);
     assert_eq!(nals.len(), 2, "should extract 1 SPS + 1 PPS");
 
     assert_eq!(nals[0].nal_type, super::codec::NalUnitType::Sps);
@@ -603,8 +588,7 @@ fn extract_avcc_nals_parses_sps_pps() {
 
 #[test]
 fn extract_avcc_nals_empty_on_no_avcc() {
-    let moov = vec![0x00; 100]; // no avcC tag
-    let nals = super::video_io::extract_avcc_nals(&moov);
+    let nals = super::video_io::extract_avcc_nals(&[]);
     assert!(nals.is_empty());
 }
 

@@ -22,6 +22,8 @@ let outputs = runner.run(&[("images", &input)])?;
 
 ## Capabilities
 
+- **ONNX rounding**. `Round` rounds halfway values to the nearest even integer.
+  Signed INT8 `QuantizeLinear` rounds `x / scale` before adding the zero point.
 - **Inference API variants**:
   - `run_onnx_model` (owned `FxHashMap<String, Tensor>`)
   - `run_onnx_model_borrowed` (borrowed `FxHashMap`)
