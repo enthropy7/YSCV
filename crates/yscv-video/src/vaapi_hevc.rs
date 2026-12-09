@@ -4,7 +4,7 @@ use super::super::h264_params::{
 };
 use super::super::hevc_decoder::{
     HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcSps, HevcSpsMetadata, HevcWindow,
-    parse_hevc_annex_b, parse_hevc_sps_with_window, read_hevc_pps,
+    align_hevc_slice_data, parse_hevc_annex_b, parse_hevc_sps_with_window, read_hevc_pps,
 };
 use super::vaapi::{
     VA_INVALID_ID, VA_PICTURE_PARAMETER_BUFFER, VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10,
@@ -502,14 +502,7 @@ fn parse_slice(
             reader.read_bits(8)?;
         }
     }
-    if reader.read_bit()? != 1 {
-        return Err(UNSUPPORTED);
-    }
-    let pad = (8 - reader.bits_consumed() % 8) % 8;
-    if reader.read_bits(pad as u8)? != 0 {
-        return Err(UNSUPPORTED);
-    }
-    let header_bytes = reader.bits_consumed() / 8;
+    let header_bytes = align_hevc_slice_data(&mut reader)?;
     let encoded_bytes = *mapping.get(header_bytes).ok_or(UNSUPPORTED)?;
     if entry_bytes >= (nal.len() - 2 - encoded_bytes) as u64 {
         return Err(UNSUPPORTED);

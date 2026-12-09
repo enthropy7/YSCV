@@ -189,7 +189,7 @@ impl ContextModel {
     pub fn init(&mut self, slice_qp: i32, init_value: u8) {
         let slope = ((init_value >> 4) as i32) * 5 - 45;
         let offset = (((init_value & 15) as i32) << 3) - 16;
-        let init_state = ((slope * (slice_qp.clamp(0, 51) - 16)) >> 4) + offset;
+        let init_state = ((slope * slice_qp.clamp(0, 51)) >> 4) + offset;
         let pre_ctx_state = init_state.clamp(1, 126);
 
         if pre_ctx_state <= 63 {
@@ -392,11 +392,9 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
-    /// Returns the number of unconsumed bytes remaining in the input.
+    /// Returns the number of unconsumed bytes, counting a partial byte as one.
     pub const fn bytes_remaining(&self) -> usize {
-        let consumed = self.offset;
-        let partial = if self.bits_left > 0 { 1 } else { 0 };
-        self.data.len().saturating_sub(consumed) + partial
+        self.data.len().saturating_sub(self.offset) + self.bits_left.div_ceil(8) as usize
     }
 
     /// Reinitialise the arithmetic decoder at a new byte offset within the
@@ -552,7 +550,7 @@ mod tests {
         let ctx = ContextModel::new(154);
         // init_value = 154 => slope = (154 >> 4) * 5 - 45 = 9*5-45 = 0
         // offset = ((154 & 15) << 3) - 16 = (10 << 3) - 16 = 80 - 16 = 64
-        // init_state = (0 * (26-16)) >> 4 + 64 = 64
+        // The zero slope leaves the initial state at 64.
         // pre_ctx_state = clamp(64, 1, 126) = 64
         // pre_ctx_state > 63 => state = 64 - 64 = 0, mps = 1
         assert_eq!(ctx.state, 0);
@@ -564,10 +562,8 @@ mod tests {
         let ctx = ContextModel::new(255);
         // slope = (255 >> 4)*5 - 45 = 15*5-45 = 30
         // offset = ((255 & 15) << 3) - 16 = (15*8)-16 = 104
-        // init_state = (30 * (26-16)) >> 4 + 104 = 300>>4 + 104 = 18+104 = 122
-        // pre_ctx_state = clamp(122, 1, 126) = 122
-        // 122 > 63 => state = 122-64 = 58, mps = 1
-        assert_eq!(ctx.state, 58);
+        // At QP 26 the initial value is 152 before clipping to 126.
+        assert_eq!(ctx.state, 62);
         assert_eq!(ctx.mps, 1);
     }
 
@@ -576,11 +572,19 @@ mod tests {
         let ctx = ContextModel::new(0);
         // slope = 0*5-45 = -45
         // offset = 0-16 = -16
-        // init_state = (-45*(26-16))>>4 + (-16) = -450>>4 + (-16) = -28 + (-16) = -44
-        // pre_ctx_state = clamp(-44, 1, 126) = 1
+        // The negative slope and offset clip the initial state to 1.
         // 1 <= 63 => state = 63 - 1 = 62, mps = 0
         assert_eq!(ctx.state, 62);
         assert_eq!(ctx.mps, 0);
+    }
+
+    #[test]
+    fn context_init_uses_slice_qp_directly() {
+        let mut ctx = ContextModel::new(139);
+        ctx.init(22, 139);
+        assert_eq!((ctx.state, ctx.mps), (1, 1));
+        ctx.init(30, 139);
+        assert_eq!((ctx.state, ctx.mps), (1, 0));
     }
 
     #[test]

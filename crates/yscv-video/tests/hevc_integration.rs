@@ -1,12 +1,8 @@
 //! HEVC integration tests against committed test fixtures.
 //!
-//! These tests run end-to-end through `Mp4VideoReader::open` →
-//! `next_frame()` against pre-generated 320×240 HEVC clips at
-//! `tests/fixtures/hevc/`. They are committed to the repo (~67 KB total)
-//! so CI runs them on every push without needing ffmpeg.
-//!
-//! //! decoder gains coverage for weighted prediction, tiles, WPP, and
-//! dependent slice segments.
+//! The fixtures in `tests/fixtures/hevc/` exercise the public MP4 reader.
+//! Reference checks use digests generated from FFmpeg-decoded YUV samples,
+//! with the same RGB conversion as YSCV. Tests run without FFmpeg installed.
 
 use std::path::PathBuf;
 use yscv_video::Mp4VideoReader;
@@ -15,6 +11,45 @@ fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/hevc")
         .join(name)
+}
+
+fn rgb_digest(rgb: &[u8]) -> u64 {
+    rgb.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+#[test]
+fn software_hevc_fixed_ctu_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    // testsrc2 at 5 fps, libx265 CTU and minimum CU of 16, SAO, deblocking
+    // and WPP disabled. Main uses QP 16 and crops 64×48 to 62×46. Main 10
+    // uses CRF 20 with AQ mode 2, and truncates 10-bit YUV to 8 bits for RGB.
+    let cases: [(_, _, _, _, &[u64]); 2] = [
+        ("main_idr_ctu16_62x46.mp4", 62, 46, 8, &[0x511cd7baaddaada3]),
+        (
+            "main10_idr_ctu16_aq_64x48.mp4",
+            64,
+            48,
+            10,
+            &[0x9f8df2fcdc0027bf, 0xf51f111472748661, 0x6807a102c7a8a9af],
+        ),
+    ];
+    for (name, width, height, bit_depth, digests) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, &digest) in digests.iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(
+                (frame.width, frame.height, frame.bit_depth),
+                (width, height, bit_depth)
+            );
+            assert!(frame.keyframe);
+            assert_eq!(frame.rgb8_data.len(), width * height * 3);
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
@@ -83,13 +118,7 @@ fn vaapi_hevc_main_and_main10_match_ffmpeg() -> Result<(), Box<dyn std::error::E
                 (320, 238, bit_depth)
             );
             assert_eq!(frame.timestamp_us, index as u64 * 125_000);
-            let hash = frame
-                .rgb8_data
-                .iter()
-                .fold(0xcbf29ce484222325u64, |hash, &byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-                });
-            assert_eq!(hash, digest, "{name} frame {index}");
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
         }
         assert!(reader.next_frame()?.is_none());
     }

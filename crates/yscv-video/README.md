@@ -16,7 +16,7 @@ while let Some(frame) = reader.next_frame()? {
 | Feature | Details |
 |---------|---------|
 | **H.264 decode** | 8-bit software decoding with CAVLC, CABAC, I/P/B slices, 4x4/8x8 DCT and weighted prediction |
-| **HEVC decode** | Experimental software decoding with CABAC, tile/WPP support and partial profile coverage |
+| **HEVC decode** | Reference-tested software decoding for fixed-block Main and Main 10 IDRs, with experimental reconstruction outside that subset |
 | **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
@@ -38,6 +38,12 @@ come from the first numbered video track, with AAC metadata available separately
 returning a frame. When both Linux backends are enabled, it prefers an initialized
 NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
 the MP4 sample entry.
+
+Software HEVC has pixel parity tests for 4:2:0 Main and Main 10 IDRs with one
+independent slice, one square coding unit and one unsplit luma transform per
+16×16 CTU, flat scaling, and SAO, deblocking, transform skip, tiles and WPP
+disabled. The decoder applies coding-unit QP deltas and returns RGB8 with the
+source bit depth. General HEVC streams still use experimental reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
 references and flat scaling matrices. HEVC Main and Main 10 support I/P/B
@@ -134,7 +140,8 @@ native-camera = []     # Live camera input
 surface/reference pixel parity, SIMD tails, clipping, overflow, independent frame
 readers, close/wakeup races and timeout deadlines.
 
-Run the H.264 High and HEVC reference checks on Linux with a VA-API render node.
+Software HEVC reference checks run with the default test suite. Run the
+hardware reference checks on Linux with a VA-API render node.
 
 ```sh
 cargo test -p yscv-video --features vaapi --test h264_integration \

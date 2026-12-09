@@ -266,6 +266,57 @@ const DCT8_MATRIX: [[i32; 8]; 8] = [
     [18, -50, 75, -89, 89, -75, 50, -18],
 ];
 
+const DCT16_MATRIX: [[i32; 16]; 16] = [
+    [
+        64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    ],
+    [
+        90, 87, 80, 70, 57, 43, 25, 9, -9, -25, -43, -57, -70, -80, -87, -90,
+    ],
+    [
+        89, 75, 50, 18, -18, -50, -75, -89, -89, -75, -50, -18, 18, 50, 75, 89,
+    ],
+    [
+        87, 57, 9, -43, -80, -90, -70, -25, 25, 70, 90, 80, 43, -9, -57, -87,
+    ],
+    [
+        83, 36, -36, -83, -83, -36, 36, 83, 83, 36, -36, -83, -83, -36, 36, 83,
+    ],
+    [
+        80, 9, -70, -87, -25, 57, 90, 43, -43, -90, -57, 25, 87, 70, -9, -80,
+    ],
+    [
+        75, -18, -89, -50, 50, 89, 18, -75, -75, 18, 89, 50, -50, -89, -18, 75,
+    ],
+    [
+        70, -43, -87, 9, 90, 25, -80, -57, 57, 80, -25, -90, -9, 87, 43, -70,
+    ],
+    [
+        64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64,
+    ],
+    [
+        57, -80, -25, 90, -9, -87, 43, 70, -70, -43, 87, 9, -90, 25, 80, -57,
+    ],
+    [
+        50, -89, 18, 75, -75, -18, 89, -50, -50, 89, -18, -75, 75, 18, -89, 50,
+    ],
+    [
+        43, -90, 57, 25, -87, 70, 9, -80, 80, -9, -70, 87, -25, -57, 90, -43,
+    ],
+    [
+        36, -83, 83, -36, -36, 83, -83, 36, 36, -83, 83, -36, -36, 83, -83, 36,
+    ],
+    [
+        25, -70, 90, -80, 43, 9, -57, 87, -87, 57, -9, -43, 80, -90, 70, -25,
+    ],
+    [
+        18, -50, 75, -89, 89, -75, 50, -18, -18, 50, -75, 89, -89, 75, -50, 18,
+    ],
+    [
+        9, -25, 43, -57, 70, -80, 87, -90, 90, -87, 80, -70, 57, -43, 25, -9,
+    ],
+];
+
 /// Inverse 4x4 DST (HEVC, for intra 4x4 luma).
 pub fn hevc_inverse_dst_4x4(coeffs: &[i32; 16], out: &mut [i32; 16]) {
     // 1-D inverse DST on rows
@@ -365,56 +416,7 @@ fn hevc_inverse_dct_16x16_sse2(coeffs: &[i32; 256], out: &mut [i32; 256]) {
 
 fn hevc_inverse_dct_16x16_scalar(coeffs: &[i32; 256], out: &mut [i32; 256]) {
     // Sparse-aware 16-point DCT: skip zero rows/columns.
-    static HEVC_DCT16: [[i32; 16]; 16] = [
-        [
-            64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-        ],
-        [
-            90, 87, 80, 70, 57, 43, 25, 9, -9, -25, -43, -57, -70, -80, -87, -90,
-        ],
-        [
-            89, 75, 50, 18, -18, -50, -75, -89, -89, -75, -50, -18, 18, 50, 75, 89,
-        ],
-        [
-            87, 57, 9, -43, -80, -90, -70, -25, 25, 70, 90, 80, 43, -9, -57, -87,
-        ],
-        [
-            83, 36, -36, -83, -83, -36, 36, 83, 83, 36, -36, -83, -83, -36, 36, 83,
-        ],
-        [
-            80, 9, -70, -87, -25, 57, 90, 43, -43, -90, -57, 25, 87, 70, -9, -80,
-        ],
-        [
-            75, -18, -89, -50, 50, 89, 18, -75, -75, 18, 89, 50, -50, -89, -18, 75,
-        ],
-        [
-            70, -43, -87, 9, 90, 25, -80, -57, 57, 80, -25, -90, -9, 87, 43, -70,
-        ],
-        [
-            64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64,
-        ],
-        [
-            57, -80, -25, 90, -9, -87, 43, 70, -70, -43, 87, 9, -90, 25, 80, -57,
-        ],
-        [
-            50, -89, 18, 75, -75, -18, 89, -50, -50, 89, -18, -75, 75, 18, -89, 50,
-        ],
-        [
-            43, -90, 57, 25, -87, 70, 9, -80, 80, -9, -70, 87, -25, -57, 90, -43,
-        ],
-        [
-            36, -83, 83, -36, -36, 83, -83, 36, 36, -83, 83, -36, -36, 83, -83, 36,
-        ],
-        [
-            25, -70, 90, -80, 43, 9, -57, 87, -87, 57, -9, -43, 80, -90, 70, -25,
-        ],
-        [
-            18, -50, 75, -89, 89, -75, 50, -18, -18, 50, -75, 89, -89, 75, -50, 18,
-        ],
-        [
-            9, -25, 43, -57, 70, -80, 87, -90, 90, -87, 80, -70, 57, -43, 25, -9,
-        ],
-    ];
+
     let mut tmp = [0i32; 256];
     // Row pass with zero-row skip
     for i in 0..16 {
@@ -427,7 +429,7 @@ fn hevc_inverse_dct_16x16_scalar(coeffs: &[i32; 256], out: &mut [i32; 256]) {
             let mut sum = 0i32;
             for k in 0..=last_nz {
                 if row[k] != 0 {
-                    sum += HEVC_DCT16[k][j] * row[k];
+                    sum += DCT16_MATRIX[k][j] * row[k];
                 }
             }
             tmp[i * 16 + j] = (sum + 64) >> 7;
@@ -447,7 +449,7 @@ fn hevc_inverse_dct_16x16_scalar(coeffs: &[i32; 256], out: &mut [i32; 256]) {
             for k in 0..16 {
                 let t = tmp[k * 16 + j];
                 if t != 0 {
-                    sum += HEVC_DCT16[k][i] * t;
+                    sum += DCT16_MATRIX[k][i] * t;
                 }
             }
             out[i * 16 + j] = (sum + 2048) >> 12;
@@ -462,57 +464,6 @@ fn hevc_inverse_dct_16x16_scalar(coeffs: &[i32; 256], out: &mut [i32; 256]) {
 unsafe fn hevc_inverse_dct_16x16_neon(coeffs: &[i32; 256], out: &mut [i32; 256]) {
     use std::arch::aarch64::*;
 
-    static HEVC_DCT16: [[i32; 16]; 16] = [
-        [
-            64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
-        ],
-        [
-            90, 87, 80, 70, 57, 43, 25, 9, -9, -25, -43, -57, -70, -80, -87, -90,
-        ],
-        [
-            89, 75, 50, 18, -18, -50, -75, -89, -89, -75, -50, -18, 18, 50, 75, 89,
-        ],
-        [
-            87, 57, 9, -43, -80, -90, -70, -25, 25, 70, 90, 80, 43, -9, -57, -87,
-        ],
-        [
-            83, 36, -36, -83, -83, -36, 36, 83, 83, 36, -36, -83, -83, -36, 36, 83,
-        ],
-        [
-            80, 9, -70, -87, -25, 57, 90, 43, -43, -90, -57, 25, 87, 70, -9, -80,
-        ],
-        [
-            75, -18, -89, -50, 50, 89, 18, -75, -75, 18, 89, 50, -50, -89, -18, 75,
-        ],
-        [
-            70, -43, -87, 9, 90, 25, -80, -57, 57, 80, -25, -90, -9, 87, 43, -70,
-        ],
-        [
-            64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64, 64, -64, -64, 64,
-        ],
-        [
-            57, -80, -25, 90, -9, -87, 43, 70, -70, -43, 87, 9, -90, 25, 80, -57,
-        ],
-        [
-            50, -89, 18, 75, -75, -18, 89, -50, -50, 89, -18, -75, 75, 18, -89, 50,
-        ],
-        [
-            43, -90, 57, 25, -87, 70, 9, -80, 80, -9, -70, 87, -25, -57, 90, -43,
-        ],
-        [
-            36, -83, 83, -36, -36, 83, -83, 36, 36, -83, 83, -36, -36, 83, -83, 36,
-        ],
-        [
-            25, -70, 90, -80, 43, 9, -57, 87, -87, 57, -9, -43, 80, -90, 70, -25,
-        ],
-        [
-            18, -50, 75, -89, 89, -75, 50, -18, -18, 50, -75, 89, -89, 75, -50, 18,
-        ],
-        [
-            9, -25, 43, -57, 70, -80, 87, -90, 90, -87, 80, -70, 57, -43, 25, -9,
-        ],
-    ];
-
     let mut tmp = [0i32; 256];
 
     // Row pass: tmp[i][j] = sum_k(DCT[k][j] * coeffs[i][k]) >> 7
@@ -524,10 +475,10 @@ unsafe fn hevc_inverse_dct_16x16_neon(coeffs: &[i32; 256], out: &mut [i32; 256])
                 let c = vld1q_s32(coeff_row.add(k_base));
                 let m = vld1q_s32(
                     [
-                        HEVC_DCT16[k_base][j],
-                        HEVC_DCT16[k_base + 1][j],
-                        HEVC_DCT16[k_base + 2][j],
-                        HEVC_DCT16[k_base + 3][j],
+                        DCT16_MATRIX[k_base][j],
+                        DCT16_MATRIX[k_base + 1][j],
+                        DCT16_MATRIX[k_base + 2][j],
+                        DCT16_MATRIX[k_base + 3][j],
                     ]
                     .as_ptr(),
                 );
@@ -553,10 +504,10 @@ unsafe fn hevc_inverse_dct_16x16_neon(coeffs: &[i32; 256], out: &mut [i32; 256])
                 );
                 let m = vld1q_s32(
                     [
-                        HEVC_DCT16[k_base][i],
-                        HEVC_DCT16[k_base + 1][i],
-                        HEVC_DCT16[k_base + 2][i],
-                        HEVC_DCT16[k_base + 3][i],
+                        DCT16_MATRIX[k_base][i],
+                        DCT16_MATRIX[k_base + 1][i],
+                        DCT16_MATRIX[k_base + 2][i],
+                        DCT16_MATRIX[k_base + 3][i],
                     ]
                     .as_ptr(),
                 );
@@ -1027,127 +978,64 @@ const fn expand_even_rows(even16: &[[i32; 16]; 16]) -> [[i32; 32]; 16] {
     out
 }
 
-/// HEVC dequantisation for a transform block.
-/// Applies `level * scale >> shift` per coefficient.
-#[allow(unsafe_code)]
+pub(crate) fn inverse_intra_block(coeffs: &[i32], out: &mut [i32], luma: bool, bit_depth: u8) {
+    if luma {
+        inverse_block(&DCT16_MATRIX, coeffs, out, bit_depth);
+    } else {
+        inverse_block(&DCT8_MATRIX, coeffs, out, bit_depth);
+    }
+}
+
+fn inverse_block<const N: usize>(
+    matrix: &[[i32; N]; N],
+    coeffs: &[i32],
+    out: &mut [i32],
+    bit_depth: u8,
+) {
+    let mut intermediate = [[0; N]; N];
+    for (row, line) in intermediate.iter_mut().enumerate() {
+        for (col, value) in line.iter_mut().enumerate() {
+            let sum: i32 = coeffs
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .zip(matrix)
+                .map(|(coeffs, basis)| coeffs[col] * basis[row])
+                .sum();
+            *value = ((sum + 64) >> 7).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        }
+    }
+
+    let shift = 20 - bit_depth;
+    let offset = 1 << (shift - 1);
+    for (line, residual) in intermediate.iter().zip(out.as_chunks_mut::<N>().0) {
+        for (col, value) in residual.iter_mut().enumerate() {
+            let sum: i32 = line
+                .iter()
+                .zip(matrix)
+                .map(|(&coeff, basis)| coeff * basis[col])
+                .sum();
+            *value = (sum + offset) >> shift;
+        }
+    }
+}
+
+/// Scale coefficients using a flat scaling matrix and a 15-bit transform range.
+///
+/// `qp` is the adjusted quantization parameter with the bit-depth offset included.
 pub fn hevc_dequant(coeffs: &mut [i32], qp: i32, bit_depth: u8, log2_transform_size: u8) {
-    const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
-    let qp = qp.max(0) as u32;
-    let scale = LEVEL_SCALE[(qp % 6) as usize];
-    let shift_base = qp / 6;
-    let bd_offset = (bit_depth as u32).saturating_sub(8);
-    let max_log2 = 15 + bd_offset;
-    let transform_shift = max_log2 as i32 - bit_depth as i32 - log2_transform_size as i32;
-    let total_shift = shift_base as i32 + transform_shift;
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe {
-            hevc_dequant_neon(coeffs, scale, total_shift);
-        }
+    const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
+    if !(8..=16).contains(&bit_depth) || !(2..=5).contains(&log2_transform_size) {
         return;
     }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe {
-            hevc_dequant_sse2(coeffs, scale, total_shift);
-        }
-        return;
-    }
-
-    #[allow(unreachable_code)]
-    hevc_dequant_scalar(coeffs, scale, total_shift);
-}
-
-fn hevc_dequant_scalar(coeffs: &mut [i32], scale: i32, total_shift: i32) {
-    if total_shift >= 0 {
-        let offset = if total_shift > 0 {
-            1 << (total_shift - 1)
-        } else {
-            0
-        };
-        for c in coeffs.iter_mut() {
-            *c = (*c * scale + offset) >> total_shift;
-        }
-    } else {
-        let left_shift = (-total_shift) as u32;
-        for c in coeffs.iter_mut() {
-            *c = *c * scale * (1 << left_shift);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-#[allow(unsafe_code, unsafe_op_in_unsafe_fn)]
-unsafe fn hevc_dequant_sse2(coeffs: &mut [i32], scale: i32, total_shift: i32) {
-    // SSE2 lacks _mm_mullo_epi32 (SSE4.1), so scalar loop with autovectorization
-    let len = coeffs.len();
-    let p = coeffs.as_mut_ptr();
-
-    if total_shift >= 0 {
-        let offset = if total_shift > 0 {
-            1i32 << (total_shift - 1)
-        } else {
-            0
-        };
-        for i in 0..len {
-            *p.add(i) = (*p.add(i) * scale + offset) >> total_shift;
-        }
-    } else {
-        let left_shift = (-total_shift) as u32;
-        let mul = scale * (1i32 << left_shift);
-        for i in 0..len {
-            *p.add(i) = *p.add(i) * mul;
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[allow(unsafe_code, unsafe_op_in_unsafe_fn)]
-unsafe fn hevc_dequant_neon(coeffs: &mut [i32], scale: i32, total_shift: i32) {
-    use std::arch::aarch64::*;
-    let scale_v = vdupq_n_s32(scale);
-    let len = coeffs.len();
-    let ptr = coeffs.as_mut_ptr();
-
-    if total_shift >= 0 {
-        let offset = if total_shift > 0 {
-            1i32 << (total_shift - 1)
-        } else {
-            0
-        };
-        let offset_v = vdupq_n_s32(offset);
-        let neg_shift = vdupq_n_s32(-total_shift); // negative for right shift
-        let mut i = 0;
-        while i + 4 <= len {
-            let c = vld1q_s32(ptr.add(i));
-            let mul = vmulq_s32(c, scale_v);
-            let added = vaddq_s32(mul, offset_v);
-            let shifted = vshlq_s32(added, neg_shift);
-            vst1q_s32(ptr.add(i), shifted);
-            i += 4;
-        }
-        // Scalar remainder
-        for j in i..len {
-            *ptr.add(j) = (*ptr.add(j) * scale + offset) >> total_shift;
-        }
-    } else {
-        let left_shift = vdupq_n_s32(-total_shift); // positive for left shift
-        let mut i = 0;
-        while i + 4 <= len {
-            let c = vld1q_s32(ptr.add(i));
-            let mul = vmulq_s32(c, scale_v);
-            let shifted = vshlq_s32(mul, left_shift);
-            vst1q_s32(ptr.add(i), shifted);
-            i += 4;
-        }
-        let left_shift_scalar = (-total_shift) as u32;
-        for j in i..len {
-            *ptr.add(j) = *ptr.add(j) * scale * (1 << left_shift_scalar);
-        }
+    let qp = qp.clamp(0, 51 + 6 * (i32::from(bit_depth) - 8)) as usize;
+    let scale = LEVEL_SCALE[qp % 6] << (qp / 6);
+    // H.265 8.6.3, with the flat scaling factor 16 folded into bdShift.
+    let shift = bit_depth + log2_transform_size - 9;
+    let rounding = 1i64 << (shift - 1);
+    for coeff in coeffs {
+        *coeff = ((i64::from(*coeff) * scale + rounding) >> shift)
+            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
     }
 }
 

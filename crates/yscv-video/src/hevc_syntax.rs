@@ -112,8 +112,10 @@ pub const CTX_SIG_COEFF_FLAG: usize = 59;
 pub const CTX_COEFF_ABS_LEVEL_GREATER1: usize = 103;
 /// `coeff_abs_level_greater2_flag` — 6 contexts.
 pub const CTX_COEFF_ABS_LEVEL_GREATER2: usize = 127;
+const CTX_INTRA_SPLIT_TRANSFORM_FLAG: usize = 133;
+const CTX_CU_QP_DELTA_ABS: usize = 136;
 /// Total number of CABAC context models for syntax parsing.
-pub const NUM_CABAC_CONTEXTS: usize = 133;
+pub const NUM_CABAC_CONTEXTS: usize = 138;
 
 // ---------------------------------------------------------------------------
 // Default initialisation values (representative subset from Table 9-4)
@@ -134,7 +136,7 @@ const INIT_VALUES_I_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     // prev_intra_luma_pred_flag (1)
     184,
     // intra_chroma_pred_mode (1)
-    152,
+    63,
     // cbf_luma (2)
     111, 141,
     // cbf_cb (4)
@@ -150,38 +152,42 @@ const INIT_VALUES_I_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     // sig_coeff_flag (44)
     111, 111, 125, 110, 110,  94, 124, 108, 124, 107,
     125, 141, 179, 153, 125, 107, 125, 141, 179, 153,
-    125, 107, 125, 141, 179, 153, 125, 107, 125, 141,
-    179, 153, 125, 141, 140, 139, 182, 182, 152, 136,
-    152, 136, 153, 136,
+    125, 107, 125, 141, 179, 153, 125, 140, 139, 182,
+    182, 152, 136, 152, 136, 153, 136, 139, 111, 136,
+    139, 111, 155, 154,
     // coeff_abs_level_greater1 (24)
     140, 92, 137, 138, 140, 152, 138, 139, 153,  74,
     149,  92, 139, 107, 122, 152, 140, 179, 166, 182,
     140, 227, 122, 197,
     // coeff_abs_level_greater2 (6)
     138, 153, 136, 167, 152, 152,
+    // split_transform_flag (3)
+    224, 167, 122,
+    // cu_qp_delta_abs (2)
+    154, 154,
 ];
 
 // ---------------------------------------------------------------------------
 // Scan orders for coefficient coding (ITU-T H.265, 6.5.3)
 // ---------------------------------------------------------------------------
 
-/// Diagonal up-right scan for 4x4 sub-blocks.
-#[rustfmt::skip]
-const SCAN_ORDER_4X4_DIAG: [u8; 16] = [
-     0,  4,  1,  8,  5,  2, 12,  9,
-     6,  3, 13, 10,  7, 14, 11, 15,
-];
+const fn diagonal_scan<const N: usize>(size: usize) -> [u8; N] {
+    let mut scan = [0; N];
+    let mut index = 0;
+    let mut diagonal = 0;
+    while diagonal < 2 * size - 1 {
+        let mut x = diagonal.saturating_sub(size - 1);
+        while x <= diagonal && x < size {
+            scan[index] = ((diagonal - x) * size + x) as u8;
+            index += 1;
+            x += 1;
+        }
+        diagonal += 1;
+    }
+    scan
+}
 
-/// Scan order for 4x4 sub-block positions within an 8x8 TU (2x2 sub-blocks).
-#[rustfmt::skip]
-const SCAN_ORDER_2X2_DIAG: [u8; 4] = [0, 2, 1, 3];
-
-/// Scan order for 4x4 sub-block positions within a 16x16 TU (4x4 sub-blocks).
-#[rustfmt::skip]
-const SCAN_ORDER_4X4_SUBBLOCK_DIAG: [u8; 16] = [
-     0,  4,  1,  8,  5,  2, 12,  9,
-     6,  3, 13, 10,  7, 14, 11, 15,
-];
+const SCAN_ORDER_4X4_DIAG: [u8; 16] = diagonal_scan(4);
 
 // ---------------------------------------------------------------------------
 // Slice-level CABAC state
@@ -458,21 +464,17 @@ pub fn parse_coding_unit(
 /// Angular-26 as a simplified default (real spec uses neighbour modes).
 #[inline]
 fn parse_intra_mode_luma(state: &mut HevcSliceCabacState<'_>) -> u8 {
-    let ctx_idx = CTX_PREV_INTRA_LUMA_PRED_FLAG;
-    let prev_flag = state.cabac.decode_decision(&mut state.contexts[ctx_idx]);
+    read_intra_luma_mode(state, &build_default_mpm_list())
+}
 
-    if prev_flag {
-        // mpm_idx: truncated unary, max 2, bypass coded
-        let mpm_idx = parse_mpm_idx(state);
-        // Simplified MPM list: {Planar(0), DC(1), Angular-26(26)}
-        let mpm_list = build_default_mpm_list();
-        mpm_list[mpm_idx as usize]
+fn read_intra_luma_mode(state: &mut HevcSliceCabacState<'_>, mpm: &[u8; 3]) -> u8 {
+    if state
+        .cabac
+        .decode_decision(&mut state.contexts[CTX_PREV_INTRA_LUMA_PRED_FLAG])
+    {
+        mpm[usize::from(parse_mpm_idx(state))]
     } else {
-        // rem_intra_luma_pred_mode: 5 bypass bins (0..31)
-        let rem = state.cabac.decode_fl(5) as u8;
-        // Map rem to actual mode, skipping MPM entries (simplified)
-        let mpm_list = build_default_mpm_list();
-        remap_rem_mode(rem, &mpm_list)
+        remap_rem_mode(state.cabac.decode_fl(5) as u8, mpm)
     }
 }
 
@@ -574,7 +576,7 @@ fn parse_intra_chroma_pred_mode(state: &mut HevcSliceCabacState<'_>) -> u8 {
 /// Context index depends on the transform depth within the CU.
 #[inline]
 fn parse_cbf_luma(state: &mut HevcSliceCabacState<'_>, trafo_depth: u32) -> bool {
-    let ctx_idx = CTX_CBF_LUMA + (trafo_depth.min(1) as usize);
+    let ctx_idx = CTX_CBF_LUMA + usize::from(trafo_depth == 0);
     state.cabac.decode_decision(&mut state.contexts[ctx_idx])
 }
 
@@ -587,21 +589,286 @@ fn parse_cbf_chroma(state: &mut HevcSliceCabacState<'_>, trafo_depth: u32) -> bo
     state.cabac.decode_decision(&mut state.contexts[ctx_idx])
 }
 
+/// Decode an IDR slice with one square coding unit and transform unit per 16×16 CTU.
+/// The caller has validated the slice and SPS flags.
+pub(crate) fn decode_intra_ctus(
+    data: &[u8],
+    sps: &HevcSps,
+    pps: &HevcPps,
+    slice_qp: i32,
+    chroma_qp_offset: [i32; 2],
+) -> Option<[Vec<u16>; 3]> {
+    let log2_size = 4;
+    let ctu = 1 << log2_size;
+    let width = sps.pic_width as usize;
+    let height = sps.pic_height as usize;
+    let cols = width / ctu;
+    let rows = height / ctu;
+    let mut state = HevcSliceCabacState::new(data, slice_qp);
+    let depth = sps.bit_depth_luma;
+    let qp_offset = 6 * (i32::from(depth) - 8);
+    let mut luma_qp = slice_qp;
+    let pixels = width * height;
+    let mut planes = [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]];
+    let mut levels = [0i16; 256];
+    let mut scaled = [0; 256];
+    let mut block = [0; 256];
+    for row in 0..rows {
+        let mut left_mode = 1;
+        for col in 0..cols {
+            if !state
+                .cabac
+                .decode_decision(&mut state.contexts[CTX_PART_MODE])
+            {
+                return None;
+            }
+            // The above intra mode is unavailable across CTU rows (H.265 8.4.2).
+            let luma_mode = read_intra_luma_mode(&mut state, &build_mpm_list(left_mode, 1));
+            left_mode = luma_mode;
+            let chroma_mode = match parse_intra_chroma_pred_mode(&mut state) {
+                4 => luma_mode,
+                explicit => {
+                    let mode = [0, 26, 10, 1][usize::from(explicit)];
+                    if mode == luma_mode { 34 } else { mode }
+                }
+            };
+            if sps.max_transform_hierarchy_depth_intra > 0
+                && log2_size > u32::from(sps.log2_min_transform_size)
+                && state.cabac.decode_decision(
+                    &mut state.contexts[CTX_INTRA_SPLIT_TRANSFORM_FLAG + (5 - log2_size) as usize],
+                )
+            {
+                return None;
+            }
+
+            let cbf_cb = parse_cbf_chroma(&mut state, 0);
+            let cbf_cr = parse_cbf_chroma(&mut state, 0);
+            let cbf_y = parse_cbf_luma(&mut state, 0);
+            if pps.cu_qp_delta_enabled && (cbf_y || cbf_cb || cbf_cr) {
+                // Both QP predictors refer to the previous group when there is
+                // only one group per CTU and entropy sync and tiles are disabled.
+                let delta = read_cu_qp_delta(&mut state, qp_offset)?;
+                luma_qp = (luma_qp + delta + qp_offset).rem_euclid(52 + qp_offset) - qp_offset;
+            }
+            let chroma_qp = chroma_qp_offset.map(|offset| {
+                let index = (luma_qp + offset).clamp(-qp_offset, 57);
+                if index < 0 {
+                    index
+                } else {
+                    i32::from(super::hevc_filter::derive_chroma_qp(index as u8))
+                }
+            });
+            for (plane, (luma, coded, mode, qp)) in planes.iter_mut().zip([
+                (true, cbf_y, luma_mode, luma_qp),
+                (false, cbf_cb, chroma_mode, chroma_qp[0]),
+                (false, cbf_cr, chroma_mode, chroma_qp[1]),
+            ]) {
+                let size_log2 = log2_size - u32::from(!luma);
+                let size = 1 << size_log2;
+                let count = size * size;
+                let stride = width >> usize::from(!luma);
+                let x = col * size;
+                let y = row * size;
+                if coded {
+                    if !read_coefficient_levels(
+                        &mut state,
+                        size_log2,
+                        luma,
+                        pps.sign_data_hiding_enabled,
+                        &mut levels,
+                    ) {
+                        return None;
+                    }
+                    for (dst, &level) in scaled[..count].iter_mut().zip(&levels) {
+                        *dst = i32::from(level);
+                    }
+                    super::hevc_transform::hevc_dequant(
+                        &mut scaled[..count],
+                        qp + qp_offset,
+                        depth,
+                        size_log2 as u8,
+                    );
+                    super::hevc_transform::inverse_intra_block(
+                        &scaled[..count],
+                        &mut block[..count],
+                        luma,
+                        depth,
+                    );
+                } else {
+                    block[..count].fill(0);
+                }
+                let prediction =
+                    intra_reference_samples(plane, stride, (x, y), size, mode, luma, depth);
+                for (row, (line, dst)) in block[..count]
+                    .chunks_exact(size)
+                    .zip(plane[y * stride + x..].chunks_mut(stride))
+                    .enumerate()
+                {
+                    for (col, (&residual, sample)) in line.iter().zip(dst).enumerate() {
+                        let prediction = prediction.at(mode, col, row, luma, depth);
+                        *sample = (prediction + residual).clamp(0, (1 << depth) - 1) as u16;
+                    }
+                }
+            }
+            if state.cabac.decode_terminate() != (row + 1 == rows && col + 1 == cols) {
+                return None;
+            }
+        }
+    }
+    Some(planes)
+}
+
+fn read_cu_qp_delta(state: &mut HevcSliceCabacState<'_>, qp_offset: i32) -> Option<i32> {
+    let mut abs = state
+        .cabac
+        .decode_unary(&mut state.contexts[CTX_CU_QP_DELTA_ABS..], 5) as i32;
+    if abs == 5 {
+        let mut order = 0;
+        while state.cabac.decode_bypass() {
+            order += 1;
+            if order == 5 {
+                return None;
+            }
+        }
+        abs += (1 << order) - 1 + state.cabac.decode_fl(order) as i32;
+    }
+    let delta = if abs != 0 && state.cabac.decode_bypass() {
+        -abs
+    } else {
+        abs
+    };
+    ((-26 - qp_offset / 2)..=(25 + qp_offset / 2))
+        .contains(&delta)
+        .then_some(delta)
+}
+
+struct IntraReferences {
+    top: [i32; 33],
+    left: [i32; 33],
+    size: usize,
+    dc: i32,
+}
+
+fn intra_reference_samples(
+    plane: &[u16],
+    stride: usize,
+    (x, y): (usize, usize),
+    size: usize,
+    mode: u8,
+    luma: bool,
+    depth: u8,
+) -> IntraReferences {
+    let mid = 1 << (depth - 1);
+    let mut top = [mid; 33];
+    let mut left = [mid; 33];
+    let corner = match (x != 0, y != 0) {
+        (true, true) => i32::from(plane[(y - 1) * stride + x - 1]),
+        (true, false) => i32::from(plane[y * stride + x - 1]),
+        (false, true) => i32::from(plane[(y - 1) * stride + x]),
+        (false, false) => mid,
+    };
+    let side = size * 2;
+    top[0] = corner;
+    left[0] = corner;
+    for (index, sample) in top[1..=side].iter_mut().enumerate() {
+        *sample = if y > 0 {
+            i32::from(plane[(y - 1) * stride + (x + index).min(stride - 1)])
+        } else {
+            corner
+        };
+    }
+    for (index, sample) in left[1..=side].iter_mut().enumerate() {
+        *sample = if x > 0 {
+            i32::from(plane[(y + index.min(size - 1)) * stride + x - 1])
+        } else {
+            corner
+        };
+    }
+    let dc = (top[1..=size].iter().chain(&left[1..=size]).sum::<i32>() + size as i32)
+        / (size as i32 * 2);
+    let delta = mode.abs_diff(10).min(mode.abs_diff(26));
+    if luma && mode != 1 && delta > 1 {
+        let filtered_corner = (left[1] + 2 * corner + top[1] + 2) >> 2;
+        for line in [&mut top, &mut left] {
+            let original = *line;
+            line[0] = filtered_corner;
+            for i in 1..side {
+                line[i] = (original[i - 1] + 2 * original[i] + original[i + 1] + 2) >> 2;
+            }
+        }
+    }
+    IntraReferences {
+        top,
+        left,
+        size,
+        dc,
+    }
+}
+
+impl IntraReferences {
+    fn at(&self, mode: u8, x: usize, y: usize, luma: bool, depth: u8) -> i32 {
+        if mode == 0 {
+            let n = self.size as i32;
+            let x = x as i32;
+            let y = y as i32;
+            let horizontal =
+                (n - 1 - x) * self.left[y as usize + 1] + (x + 1) * self.top[self.size + 1];
+            let vertical =
+                (n - 1 - y) * self.top[x as usize + 1] + (y + 1) * self.left[self.size + 1];
+            return (horizontal + vertical + n) / (n * 2);
+        }
+        if mode == 1 {
+            return if !luma {
+                self.dc
+            } else {
+                match (x, y) {
+                    (0, 0) => (self.left[1] + 2 * self.dc + self.top[1] + 2) >> 2,
+                    (0, _) => (self.left[y + 1] + 3 * self.dc + 2) >> 2,
+                    (_, 0) => (self.top[x + 1] + 3 * self.dc + 2) >> 2,
+                    _ => self.dc,
+                }
+            };
+        }
+
+        const ANGLES: [i32; 33] = [
+            32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17,
+            -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+        ];
+        let (main, side, across, away) = if mode >= 18 {
+            (&self.top, &self.left, x, y)
+        } else {
+            (&self.left, &self.top, y, x)
+        };
+        let angle = ANGLES[usize::from(mode - 2)];
+        if angle == 0 && luma && across == 0 {
+            return (main[1] + ((side[away + 1] - side[0]) >> 1)).clamp(0, (1 << depth) - 1);
+        }
+        let delta = (away as i32 + 1) * angle;
+        let offset = across as i32 + 1 + (delta >> 5);
+        let index = |offset: i32| {
+            if offset >= 0 {
+                main[offset as usize]
+            } else {
+                let inv_angle = (8192 - angle / 2) / -angle;
+                side[((-offset * inv_angle + 128) >> 8) as usize]
+            }
+        };
+        let frac = delta & 31;
+        if frac == 0 {
+            index(offset)
+        } else {
+            ((32 - frac) * index(offset) + frac * index(offset + 1) + 16) >> 5
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TU-level residual parsing (ITU-T H.265, 7.3.8.11 + 7.3.8.12)
 // ---------------------------------------------------------------------------
 
-/// Parse a transform unit's residual coefficients.
+/// Parse base-profile HEVC transform coefficient levels in diagonal scan order.
 ///
-/// Implements the coefficient coding syntax from ITU-T H.265 section 7.3.8.12
-/// including last-significant-coefficient position, sub-block significance
-/// flags, per-coefficient significance, greater-than-1/2 flags, and bypass-
-/// coded sign/remaining-level.
-///
-/// Returns the dequantised coefficient array in raster order (row-major),
-/// with length `(1 << log2_tu_size)^2`.
-#[inline]
-#[allow(unsafe_code)]
+/// The result is a raster-ordered block of signed levels before scaling.
 pub fn parse_transform_unit(
     state: &mut HevcSliceCabacState<'_>,
     log2_tu_size: u32,
@@ -609,513 +876,237 @@ pub fn parse_transform_unit(
     sign_data_hiding_enabled: bool,
     out_buf: &mut [i16],
 ) {
-    // HEVC transform units are 4x4 through 32x32. This function is public and
-    // may be called with malformed input, so these checks must remain active in
-    // release builds before any raw-pointer write is performed.
-    if !(2..=5).contains(&log2_tu_size) {
-        return;
+    read_coefficient_levels(
+        state,
+        log2_tu_size,
+        is_luma,
+        sign_data_hiding_enabled,
+        out_buf,
+    );
+}
+
+fn read_coefficient_levels(
+    state: &mut HevcSliceCabacState<'_>,
+    log2_size: u32,
+    luma: bool,
+    sign_hiding: bool,
+    out: &mut [i16],
+) -> bool {
+    if !(2..=5).contains(&log2_size) || state.contexts.len() < NUM_CABAC_CONTEXTS {
+        return false;
     }
-    let tu_size = 1u32 << log2_tu_size;
-    let num_coeffs = match (tu_size as usize).checked_mul(tu_size as usize) {
-        Some(n) => n,
-        None => return,
+    let size = 1 << log2_size;
+    let Some(out) = out.get_mut(..size * size) else {
+        return false;
     };
-    if out_buf.len() < num_coeffs {
-        return;
-    }
-    // Zero only via pointer (avoids bounds check in fill)
-    unsafe {
-        std::ptr::write_bytes(out_buf.as_mut_ptr(), 0, num_coeffs);
-    }
-    let coeffs = &mut out_buf[..num_coeffs];
+    out.fill(0);
 
-    // -- Last significant coefficient position ----------------------------
-    let (last_x, last_y) = parse_last_sig_coeff_pos(state, log2_tu_size, is_luma);
-
-    if last_x >= tu_size || last_y >= tu_size {
-        // Out of bounds — treat as all-zero TU.
-        return;
-    }
-
-    // -- Sub-block and coefficient scanning --------------------------------
-    let log2_sub = 2u32; // 4x4 sub-blocks
-    let sub_size = 1u32 << log2_sub;
-    let num_sub_x = tu_size >> log2_sub;
-    let num_sub_total = (num_sub_x * num_sub_x) as usize;
-
-    // Determine which sub-block contains the last significant coeff
-    let last_sub_x = last_x >> log2_sub;
-    let last_sub_y = last_y >> log2_sub;
-    let last_sub_scan = sub_pos_to_scan_idx(last_sub_x, last_sub_y, num_sub_x);
-
-    // Sub-block coded flags — zero only needed portion
-    let mut sub_coded_buf = [false; 256];
-    let n_sub = num_sub_total.min(256);
-    unsafe {
-        std::ptr::write_bytes(sub_coded_buf.as_mut_ptr(), 0, n_sub);
-    }
-    let sub_coded = &mut sub_coded_buf[..n_sub];
-    if last_sub_scan < num_sub_total {
-        sub_coded[last_sub_scan] = true; // last sub-block always coded
-    }
-
-    // Process sub-blocks in reverse scan order
-    let first_sub = if last_sub_scan < num_sub_total {
-        last_sub_scan
+    let (offset, shift) = if luma {
+        (
+            3 * (log2_size - 2) + ((log2_size - 1) >> 2),
+            (log2_size + 1) >> 2,
+        )
     } else {
-        0
+        (15, log2_size - 2)
     };
-
-    for sub_scan in (0..=first_sub).rev() {
-        // Read coded_sub_block_flag for non-last, non-DC sub-blocks
-        if sub_scan < first_sub && sub_scan > 0 {
-            let ctx_idx = CTX_CODED_SUB_BLOCK_FLAG + if is_luma { 0 } else { 2 };
-            sub_coded[sub_scan] = state.cabac.decode_decision(&mut state.contexts[ctx_idx]);
-        } else if sub_scan == 0 && first_sub > 0 {
-            // DC sub-block: infer coded if any higher sub-block is coded
-            sub_coded[0] = true;
-        } else if sub_scan == first_sub {
-            sub_coded[sub_scan] = true;
+    let mut prefixes = [0u32; 2];
+    for (prefix, base) in prefixes
+        .iter_mut()
+        .zip([CTX_LAST_SIG_COEFF_X_PREFIX, CTX_LAST_SIG_COEFF_Y_PREFIX])
+    {
+        while *prefix < 2 * log2_size - 1 {
+            let context = base + (offset + (*prefix >> shift)) as usize;
+            if !state.cabac.decode_decision(&mut state.contexts[context]) {
+                break;
+            }
+            *prefix += 1;
         }
+    }
+    let [x, y] = prefixes.map(|prefix| {
+        if prefix < 4 {
+            prefix
+        } else {
+            let bits = (prefix >> 1) - 1;
+            ((2 + (prefix & 1)) << bits) + state.cabac.decode_fl(bits)
+        }
+    });
+    let x = x as usize;
+    let y = y as usize;
+    let groups = size / 4;
+    let grid = scan_order(groups);
+    let local = &SCAN_ORDER_4X4_DIAG;
+    let last_group = grid
+        .iter()
+        .position(|&i| usize::from(i) == (y / 4) * groups + x / 4);
+    let last_coeff = local
+        .iter()
+        .position(|&i| usize::from(i) == (y % 4) * 4 + x % 4);
+    let (Some(last_group), Some(last_coeff)) = (last_group, last_coeff) else {
+        return false;
+    };
+    let mut coded = [false; 64];
+    let mut c1 = 1;
+    for (group_index, &index) in grid[..=last_group].iter().enumerate().rev() {
+        let index = usize::from(index);
+        let gx = index % groups;
+        let gy = index / groups;
+        let right = gx + 1 < groups && coded[index + 1];
+        let below = gy + 1 < groups && coded[index + groups];
+        let intermediate = group_index != last_group && group_index != 0;
+        if intermediate {
+            let context =
+                CTX_CODED_SUB_BLOCK_FLAG + if luma { 0 } else { 2 } + usize::from(right || below);
+            if !state.cabac.decode_decision(&mut state.contexts[context]) {
+                continue;
+            }
+        }
+        coded[index] = true;
 
-        if !sub_coded[sub_scan] {
+        let mut positions = [0; 16];
+        let mut count = 0usize;
+        let limit = if group_index == last_group {
+            positions[0] = last_coeff;
+            count = 1;
+            last_coeff
+        } else {
+            16
+        };
+        for (cursor, &position) in local[..limit].iter().enumerate().rev() {
+            let px = usize::from(position) % 4;
+            let py = usize::from(position) / 4;
+            let context = CTX_SIG_COEFF_FLAG
+                + significance_context(log2_size, luma, (gx * 4 + px, gy * 4 + py), (right, below));
+            if (cursor == 0 && intermediate && count == 0)
+                || state.cabac.decode_decision(&mut state.contexts[context])
+            {
+                positions[count] = cursor;
+                count += 1;
+            }
+        }
+        if count == 0 {
             continue;
         }
-
-        // Get sub-block position in raster order
-        let (sub_x, sub_y) = scan_idx_to_sub_pos(sub_scan, num_sub_x);
-        let base_x = sub_x * sub_size;
-        let base_y = sub_y * sub_size;
-
-        // Determine the last coeff scan index within this sub-block
-        let last_scan_in_sub = if sub_scan == first_sub {
-            // The sub-block that contains the last significant coeff
-            let local_x = last_x - base_x;
-            let local_y = last_y - base_y;
-            local_pos_to_scan_idx(local_x, local_y)
-        } else {
-            15 // full 4x4 sub-block
-        };
-
-        // Parse significance flags, levels, and signs for this sub-block
-        parse_subblock_coeffs(
-            state,
-            coeffs,
-            tu_size,
-            base_x,
-            base_y,
-            last_scan_in_sub,
-            is_luma,
-            sub_scan == first_sub,
-            sign_data_hiding_enabled,
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Last significant coefficient position
-// ---------------------------------------------------------------------------
-
-/// Parse `last_sig_coeff_x_prefix/suffix` and `last_sig_coeff_y_prefix/suffix`.
-///
-/// Returns `(last_x, last_y)` — the position of the last significant
-/// coefficient in the TU (in scan-to-raster mapped coordinates).
-fn parse_last_sig_coeff_pos(
-    state: &mut HevcSliceCabacState<'_>,
-    log2_tu_size: u32,
-    is_luma: bool,
-) -> (u32, u32) {
-    let last_x = parse_last_sig_coeff_prefix_suffix(state, log2_tu_size, is_luma, true);
-    let last_y = parse_last_sig_coeff_prefix_suffix(state, log2_tu_size, is_luma, false);
-    (last_x, last_y)
-}
-
-/// Parse one component (X or Y) of the last significant coefficient position.
-///
-/// The prefix is truncated-unary coded with context models; the suffix
-/// (if prefix >= 2) is bypass-coded fixed-length.
-fn parse_last_sig_coeff_prefix_suffix(
-    state: &mut HevcSliceCabacState<'_>,
-    log2_tu_size: u32,
-    is_luma: bool,
-    is_x: bool,
-) -> u32 {
-    let tu_size = 1u32 << log2_tu_size;
-    // Maximum prefix value = 2 * (log2_tu_size - 1)  (capped at TU size)
-    let max_prefix = if log2_tu_size > 1 {
-        2 * (log2_tu_size - 1)
-    } else {
-        0
-    };
-    // Context offset depends on component (x/y) and luma/chroma
-    let ctx_base = if is_x {
-        CTX_LAST_SIG_COEFF_X_PREFIX
-    } else {
-        CTX_LAST_SIG_COEFF_Y_PREFIX
-    };
-    let ctx_offset_c = if is_luma { 0usize } else { 9 };
-
-    // Decode prefix as truncated unary
-    let mut prefix = 0u32;
-    while prefix < max_prefix {
-        // Context index: 3 * (log2_tu_size - 2) + (prefix >> 1), capped to 8
-        let ctx_inc = if log2_tu_size >= 2 {
-            let group = (prefix >> 1) as usize;
-            let base = 3 * ((log2_tu_size as usize).saturating_sub(2));
-            (base + group).min(8)
-        } else {
-            0
-        };
-        let ctx_idx = ctx_base + ctx_offset_c + ctx_inc;
-        let ctx_idx = ctx_idx.min(state.contexts.len() - 1);
-        if state.cabac.decode_decision(&mut state.contexts[ctx_idx]) {
-            prefix += 1;
-        } else {
-            break;
+        let positions = &positions[..count];
+        let context_set = 2 * usize::from(luma && group_index > 0) + usize::from(c1 == 0);
+        let mut levels = [1i32; 16];
+        c1 = 1;
+        let mut first_greater = None;
+        for (index, level) in levels[..count.min(8)].iter_mut().enumerate() {
+            let context = CTX_COEFF_ABS_LEVEL_GREATER1
+                + if luma { 0 } else { 16 }
+                + context_set * 4
+                + c1.min(3);
+            if state.cabac.decode_decision(&mut state.contexts[context]) {
+                *level += 1;
+                c1 = 0;
+                first_greater.get_or_insert(index);
+            } else if c1 > 0 {
+                c1 += 1;
+            }
         }
-    }
+        if let Some(first) = first_greater {
+            let context = CTX_COEFF_ABS_LEVEL_GREATER2 + if luma { 0 } else { 4 } + context_set;
+            levels[first] += i32::from(state.cabac.decode_decision(&mut state.contexts[context]));
+        }
 
-    // Decode suffix (if prefix >= 2)
-    if prefix < 2 {
-        return prefix;
-    }
-    let suffix_len = (prefix >> 1) - 1;
-    if suffix_len == 0 {
-        return prefix;
-    }
-    let suffix = state.cabac.decode_fl(suffix_len);
-    let value = (1u32 << suffix_len) + suffix + prefix - 2;
-    value.min(tu_size - 1)
-}
-
-// ---------------------------------------------------------------------------
-// Sub-block coefficient parsing
-// ---------------------------------------------------------------------------
-
-/// Parse significance flags, levels, and signs for one 4x4 sub-block.
-///
-/// # Safety
-/// Uses `get_unchecked` for performance — all indices are bounded by the
-/// scan range (0..=15) and verified by debug_assert.
-#[allow(unsafe_code, clippy::too_many_arguments)]
-fn parse_subblock_coeffs(
-    state: &mut HevcSliceCabacState<'_>,
-    coeffs: &mut [i16],
-    tu_size: u32,
-    base_x: u32,
-    base_y: u32,
-    last_scan_pos: u32,
-    is_luma: bool,
-    is_last_subblock: bool,
-    sign_data_hiding_enabled: bool,
-) {
-    debug_assert!(last_scan_pos <= 15);
-    debug_assert!(coeffs.len() >= (tu_size * tu_size) as usize);
-    debug_assert!(state.contexts.len() >= NUM_CABAC_CONTEXTS);
-
-    let last = last_scan_pos.min(15) as usize;
-    let sig_ctx_table = if is_luma {
-        &SIG_CTX_INC_LUMA
-    } else {
-        &SIG_CTX_INC_CHROMA
-    };
-
-    // Step 1: significance flags — unsafe unchecked indexing
-    let mut sig = [0u8; 16]; // 0/1 instead of bool for branchless math
-    let mut num_sig = 0u32;
-
-    unsafe {
-        let ctxs = state.contexts.as_mut_ptr();
-        let mut i = last;
-        loop {
-            if is_last_subblock && i == last {
-                *sig.get_unchecked_mut(i) = 1;
-                num_sig += 1;
+        let hide = sign_hiding && positions[0] - positions[count - 1] > 3;
+        let mut signs = [false; 16];
+        for sign in &mut signs[..count - usize::from(hide)] {
+            *sign = state.cabac.decode_bypass();
+        }
+        let mut abs_sum = 0i32;
+        let mut rice = 0u32;
+        for (index, &coefficient) in positions.iter().enumerate() {
+            let mut level = levels[index];
+            let escape = if index >= 8 {
+                1
+            } else if first_greater == Some(index) {
+                3
             } else {
-                let ctx_inc = *sig_ctx_table.get_unchecked(i) as usize;
-                let ctx_idx = CTX_SIG_COEFF_FLAG + ctx_inc;
-                let decided = state.cabac.decode_decision(&mut *ctxs.add(ctx_idx));
-                let s = decided as u8;
-                *sig.get_unchecked_mut(i) = s;
-                num_sig += s as u32;
-            }
-            if i == 0 {
-                break;
-            }
-            i -= 1;
-        }
-    }
-
-    if num_sig == 0 {
-        return;
-    }
-
-    // Step 2: greater1 and greater2 flags
-    let mut greater1 = [0u8; 16];
-    let mut greater2 = [0u8; 16];
-    let mut coeff_count = 0u32;
-    let ctx_set = if is_luma { 0usize } else { 12 };
-
-    unsafe {
-        let ctxs = state.contexts.as_mut_ptr();
-        let mut i = last;
-        loop {
-            if *sig.get_unchecked(i) != 0 {
-                if coeff_count < 8 {
-                    let ctx_inc = ctx_set + (coeff_count as usize).min(3);
-                    let ctx_idx = CTX_COEFF_ABS_LEVEL_GREATER1 + ctx_inc;
-                    *greater1.get_unchecked_mut(i) =
-                        state.cabac.decode_decision(&mut *ctxs.add(ctx_idx)) as u8;
-                }
-                coeff_count += 1;
-            }
-            if i == 0 {
-                break;
-            }
-            i -= 1;
-        }
-    }
-
-    // greater2: only for the first coefficient with greater1=1
-    let mut first_g1: u32 = 16; // sentinel
-    unsafe {
-        let mut i = last;
-        loop {
-            if *sig.get_unchecked(i) != 0 && *greater1.get_unchecked(i) != 0 {
-                first_g1 = i as u32;
-                break;
-            }
-            if i == 0 {
-                break;
-            }
-            i -= 1;
-        }
-        if first_g1 < 16 {
-            let ctx_inc = if is_luma { 0usize } else { 3 };
-            let ctx_idx = CTX_COEFF_ABS_LEVEL_GREATER2 + ctx_inc;
-            let ctxs = state.contexts.as_mut_ptr();
-            *greater2.get_unchecked_mut(first_g1 as usize) =
-                state.cabac.decode_decision(&mut *ctxs.add(ctx_idx)) as u8;
-        }
-    }
-
-    // Step 3: signs (bypass coded)
-    let mut signs = [0u8; 16]; // 0=positive, 1=negative
-    unsafe {
-        let mut hidden_count = 0u32;
-        let mut i = last;
-        loop {
-            if *sig.get_unchecked(i) != 0 {
-                hidden_count += 1;
-                let hide = sign_data_hiding_enabled && num_sig > 1 && i == 0 && last_scan_pos > 3;
-                if !hide {
-                    *signs.get_unchecked_mut(i) = state.cabac.decode_bypass() as u8;
-                }
-            }
-            if i == 0 {
-                break;
-            }
-            i -= 1;
-        }
-        let _ = hidden_count;
-    }
-
-    // Step 4: remaining levels + Step 5: write coefficients (fused loop)
-    let mut rice_param = 0u32;
-    unsafe {
-        let coeff_ptr = coeffs.as_mut_ptr();
-        let mut i = last;
-        loop {
-            if *sig.get_unchecked(i) != 0 {
-                let g1 = *greater1.get_unchecked(i) as i32;
-                let g2 = *greater2.get_unchecked(i) as i32;
-                let base_level = 1 + g1 + g2;
-
-                let needs_remaining = g2 != 0 || (g1 != 0 && i as u32 != first_g1);
-                let remaining = if needs_remaining {
-                    decode_coeff_abs_level_remaining(state, rice_param) as i32
-                } else {
-                    0
-                };
-
-                let abs_val = base_level + remaining;
-
-                // Update Rice parameter (branchless)
-                if abs_val > (3i32 << rice_param) {
-                    rice_param = (rice_param + 1).min(4);
-                }
-
-                // Write coefficient — pre-computed scan→position table, branchless sign
-                let (lx, ly) = *SCAN_TO_XY.get_unchecked(i);
-                let px = base_x + lx as u32;
-                let py = base_y + ly as u32;
-                let idx = (py * tu_size + px) as usize;
-                // sign_mask: 0 for positive, -1 for negative
-                let sign = *signs.get_unchecked(i) as i16;
-                let val = abs_val as i16;
-                // Branchless: (val ^ -sign) + sign = negate if sign=1
-                let signed_val = (val ^ (-sign)) + sign;
-                *coeff_ptr.add(idx) = signed_val;
-            }
-            if i == 0 {
-                break;
-            }
-            i -= 1;
-        }
-    }
-}
-
-/// Decode `coeff_abs_level_remaining` using Exp-Golomb-Rice bypass coding
-/// (ITU-T H.265, 9.3.3.11).
-fn decode_coeff_abs_level_remaining(state: &mut HevcSliceCabacState<'_>, rice_param: u32) -> u32 {
-    // Count prefix ones (up to a max to avoid infinite loops)
-    let mut prefix = 0u32;
-    let max_prefix = 28u32; // safety limit
-    while prefix < max_prefix && state.cabac.decode_bypass() {
-        prefix += 1;
-    }
-
-    if prefix < 3 {
-        // Standard Rice coding: suffix has rice_param bits
-        let suffix = if rice_param > 0 {
-            state.cabac.decode_fl(rice_param)
-        } else {
-            0
-        };
-        (prefix << rice_param) + suffix
-    } else {
-        // Exp-Golomb extension: suffix has (prefix - 3 + rice_param) bits
-        let suffix_len = prefix - 3 + rice_param;
-        let suffix = state.cabac.decode_fl(suffix_len);
-        ((1u32 << suffix_len) - 1 + (3u32 << rice_param)).wrapping_add(suffix)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Scan-order helpers
-// ---------------------------------------------------------------------------
-
-// sig_coeff_ctx_inc replaced by pre-computed SIG_CTX_INC_LUMA/CHROMA tables
-
-/// Convert a sub-block scan index to raster (x, y) position within the
-/// sub-block grid.
-const fn scan_idx_to_sub_pos(scan_idx: usize, num_sub_x: u32) -> (u32, u32) {
-    let num_sub = (num_sub_x * num_sub_x) as usize;
-    if num_sub <= 4 {
-        // 2x2 grid
-        let idx = if scan_idx < 4 {
-            SCAN_ORDER_2X2_DIAG[scan_idx] as u32
-        } else {
-            scan_idx as u32
-        };
-        (idx % num_sub_x, idx / num_sub_x)
-    } else if num_sub <= 16 {
-        // 4x4 grid
-        let idx = if scan_idx < 16 {
-            SCAN_ORDER_4X4_SUBBLOCK_DIAG[scan_idx] as u32
-        } else {
-            scan_idx as u32
-        };
-        (idx % num_sub_x, idx / num_sub_x)
-    } else {
-        // Larger: use raster fallback
-        let idx = scan_idx as u32;
-        (idx % num_sub_x, idx / num_sub_x)
-    }
-}
-
-/// Convert a raster sub-block position to a scan index (reverse of above).
-fn sub_pos_to_scan_idx(sub_x: u32, sub_y: u32, num_sub_x: u32) -> usize {
-    let raster = sub_y * num_sub_x + sub_x;
-    let num_sub = (num_sub_x * num_sub_x) as usize;
-    if num_sub <= 4 {
-        for (i, &s) in SCAN_ORDER_2X2_DIAG.iter().enumerate() {
-            if s as u32 == raster {
-                return i;
-            }
-        }
-        raster as usize
-    } else if num_sub <= 16 {
-        for (i, &s) in SCAN_ORDER_4X4_SUBBLOCK_DIAG.iter().enumerate() {
-            if s as u32 == raster {
-                return i;
-            }
-        }
-        raster as usize
-    } else {
-        raster as usize
-    }
-}
-
-// Pre-computed scan→(x,y) table for 4x4 diagonal scan (avoids division per coeff)
-static SCAN_TO_XY: [(u8, u8); 16] = {
-    let mut t = [(0u8, 0u8); 16];
-    let mut i = 0;
-    while i < 16 {
-        let raster = SCAN_ORDER_4X4_DIAG[i];
-        t[i] = (raster % 4, raster / 4);
-        i += 1;
-    }
-    t
-};
-
-// Pre-computed raster→scan reverse lookup (avoids linear search)
-static RASTER_TO_SCAN: [u8; 16] = {
-    let mut t = [0u8; 16];
-    let mut i = 0;
-    while i < 16 {
-        t[SCAN_ORDER_4X4_DIAG[i] as usize] = i as u8;
-        i += 1;
-    }
-    t
-};
-
-// Pre-computed sig_coeff context increment table (avoids match per coeff)
-// Index: scan_idx (0-15), luma offset=0, chroma offset=27
-static SIG_CTX_INC_LUMA: [u8; 16] = {
-    let mut t = [0u8; 16];
-    let mut i = 0u8;
-    while i < 16 {
-        t[i as usize] = match i {
-            0 => 0,
-            1..=4 => 1,
-            5..=8 => 2,
-            9..=12 => 3,
-            _ => 4,
-        };
-        i += 1;
-    }
-    t
-};
-static SIG_CTX_INC_CHROMA: [u8; 16] = {
-    let mut t = [0u8; 16];
-    let mut i = 0u8;
-    while i < 16 {
-        t[i as usize] = 27
-            + match i {
-                0 => 0,
-                1..=4 => 1,
-                5..=8 => 2,
-                9..=12 => 3,
-                _ => 4,
+                2
             };
-        i += 1;
+            if level == escape {
+                let Some(remaining) = read_remaining_level(state, rice) else {
+                    return false;
+                };
+                level += remaining;
+                if level > 3 << rice {
+                    rice = (rice + 1).min(4);
+                }
+            }
+            abs_sum += level;
+            let negative = signs[index] || (hide && index + 1 == count && abs_sum % 2 != 0);
+            let level = if negative { -level } else { level };
+            let Ok(level) = i16::try_from(level) else {
+                return false;
+            };
+            let raster = usize::from(local[coefficient]);
+            out[(gy * 4 + raster / 4) * size + gx * 4 + raster % 4] = level;
+        }
     }
-    t
-};
-
-/// Convert a scan index within a 4x4 sub-block to local (x, y) position.
-#[inline(always)]
-#[cfg_attr(not(test), allow(dead_code))]
-fn scan_to_local_pos(scan_idx: u32) -> (u32, u32) {
-    let (x, y) = SCAN_TO_XY[scan_idx as usize & 15];
-    (x as u32, y as u32)
+    true
 }
 
-/// Convert a local (x, y) within a 4x4 sub-block to a scan index.
-#[inline(always)]
-fn local_pos_to_scan_idx(lx: u32, ly: u32) -> u32 {
-    RASTER_TO_SCAN[(ly * 4 + lx) as usize & 15] as u32
+fn significance_context(
+    log2_size: u32,
+    luma: bool,
+    (x, y): (usize, usize),
+    (right, below): (bool, bool),
+) -> usize {
+    const MAP: [usize; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+    let context_base = if luma { 0 } else { 27 };
+    if log2_size == 2 {
+        return context_base + MAP[y * 4 + x];
+    }
+    if x == 0 && y == 0 {
+        return context_base;
+    }
+    let context = match (right, below) {
+        (false, false) => match (x % 4) + (y % 4) {
+            0 => 2,
+            1 | 2 => 1,
+            _ => 0,
+        },
+        (true, false) => 2usize.saturating_sub(y % 4),
+        (false, true) => 2usize.saturating_sub(x % 4),
+        (true, true) => 2,
+    };
+    let offset = if luma {
+        let group = 3 * usize::from(x >= 4 || y >= 4);
+        group + if log2_size == 3 { 9 } else { 21 }
+    } else if log2_size == 3 {
+        9
+    } else {
+        12
+    };
+    context_base + context + offset
+}
+
+fn read_remaining_level(state: &mut HevcSliceCabacState<'_>, rice: u32) -> Option<i32> {
+    let mut prefix = 0u32;
+    while state.cabac.decode_bypass() {
+        prefix += 1;
+        if prefix > 18 {
+            return None;
+        }
+    }
+    let bits = rice + prefix.saturating_sub(3);
+    let base = if prefix < 3 {
+        prefix << rice
+    } else {
+        (1 << bits) + (2 << rice)
+    };
+    i32::try_from(base + state.cabac.decode_fl(bits)).ok()
+}
+
+fn scan_order(size: usize) -> &'static [u8] {
+    const DIAGONAL8: [u8; 64] = diagonal_scan(8);
+    match size {
+        1 => &[0],
+        2 => &[0, 2, 1, 3],
+        4 => &SCAN_ORDER_4X4_DIAG,
+        _ => &DIAGONAL8,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1978,29 +1969,15 @@ mod tests {
     }
 
     #[test]
-    fn scan_to_local_roundtrip() {
-        for scan_idx in 0..16u32 {
-            let (lx, ly) = scan_to_local_pos(scan_idx);
-            let back = local_pos_to_scan_idx(lx, ly);
-            assert_eq!(back, scan_idx, "roundtrip failed for scan_idx={scan_idx}");
-        }
-    }
-
-    #[test]
-    fn sub_pos_scan_roundtrip_2x2() {
-        for scan_idx in 0..4usize {
-            let (sx, sy) = scan_idx_to_sub_pos(scan_idx, 2);
-            let back = sub_pos_to_scan_idx(sx, sy, 2);
-            assert_eq!(back, scan_idx, "2x2 roundtrip failed at {scan_idx}");
-        }
-    }
-
-    #[test]
-    fn sub_pos_scan_roundtrip_4x4() {
-        for scan_idx in 0..16usize {
-            let (sx, sy) = scan_idx_to_sub_pos(scan_idx, 4);
-            let back = sub_pos_to_scan_idx(sx, sy, 4);
-            assert_eq!(back, scan_idx, "4x4 roundtrip failed at {scan_idx}");
+    fn coefficient_scans_cover_every_position() {
+        for size in [1, 2, 4, 8] {
+            let mut seen = [false; 64];
+            for &entry in scan_order(size) {
+                let entry = entry as usize;
+                assert!(entry < size * size && !seen[entry]);
+                seen[entry] = true;
+            }
+            assert!(seen[..size * size].iter().all(|&value| value));
         }
     }
 }

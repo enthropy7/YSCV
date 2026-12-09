@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HEVC software IDRs.** Fixed CABAC alignment, coefficient parsing,
+  quantization and reconstruction for 4:2:0 Main and Main 10 with one
+  unsplit coding unit and transform per 16×16 CTU. Regression tests compare
+  fixed-QP cropped output and adaptive-QP 10-bit output with FFmpeg.
 - **HEVC VA-API.** Main and Main 10 streams with independent slices and
   explicit short-term references use hardware decoding. The MP4 reader
   presents I/P/B pictures in timestamp order. Weighted prediction, temporal
