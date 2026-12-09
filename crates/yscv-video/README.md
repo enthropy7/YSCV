@@ -16,7 +16,7 @@ while let Some(frame) = reader.next_frame()? {
 | Feature | Details |
 |---------|---------|
 | **H.264 decode** | 8-bit software decoding with CAVLC, CABAC, I/P/B slices, 4x4/8x8 DCT and weighted prediction |
-| **HEVC decode** | Reference-tested software decoding for fixed-block Main and Main 10 IDRs, with experimental reconstruction outside that subset |
+| **HEVC decode** | Reference-tested software decoding for Main and Main 10 IDRs with variable block sizes, with experimental reconstruction outside that subset |
 | **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
@@ -40,10 +40,11 @@ NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
 the MP4 sample entry.
 
 Software HEVC has pixel parity tests for 4:2:0 Main and Main 10 IDRs with one
-independent slice, one square coding unit and one unsplit luma transform per
-16×16 CTU, flat scaling, and SAO, deblocking, transform skip, tiles and WPP
-disabled. The decoder applies coding-unit QP deltas and returns RGB8 with the
-source bit depth. General HEVC streams still use experimental reconstruction.
+independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,
+and adaptive quantization groups. The tested streams use flat scaling and have
+SAO, deblocking, transform skip, tiles and WPP disabled. The decoder returns
+RGB8 with the source bit depth. General HEVC streams still use experimental
+reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
 references and flat scaling matrices. HEVC Main and Main 10 support I/P/B

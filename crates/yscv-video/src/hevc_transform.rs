@@ -819,7 +819,6 @@ unsafe fn hevc_inverse_dct_32x32_neon(coeffs: &[i32; 1024], out: &mut [i32; 1024
 }
 
 /// Build the HEVC 32-point DCT-II transform matrix at compile time.
-#[cfg(any(target_arch = "aarch64", test))]
 const fn hevc_dct32_matrix() -> [[i32; 32]; 32] {
     // Even rows (0,2,4,...,30) come from 16-point matrix expanded to 32 columns.
     // Odd rows (1,3,5,...,31) are the 32-point odd basis from HEVC spec Table 8-7.
@@ -958,7 +957,6 @@ const fn hevc_dct32_matrix() -> [[i32; 32]; 32] {
 ///   M[2r][n] = M[2r][31-n]  for all r and n.
 /// The first 16 columns equal the 16-point DCT matrix, and columns 16..31
 /// mirror columns 15..0.
-#[cfg(any(target_arch = "aarch64", test))]
 const fn expand_even_rows(even16: &[[i32; 16]; 16]) -> [[i32; 32]; 16] {
     let mut out = [[0i32; 32]; 16];
     let mut r = 0;
@@ -979,10 +977,14 @@ const fn expand_even_rows(even16: &[[i32; 16]; 16]) -> [[i32; 32]; 16] {
 }
 
 pub(crate) fn inverse_intra_block(coeffs: &[i32], out: &mut [i32], luma: bool, bit_depth: u8) {
-    if luma {
-        inverse_block(&DCT16_MATRIX, coeffs, out, bit_depth);
-    } else {
-        inverse_block(&DCT8_MATRIX, coeffs, out, bit_depth);
+    static DCT32_MATRIX: [[i32; 32]; 32] = hevc_dct32_matrix();
+    match (coeffs.len(), luma) {
+        (16, true) => inverse_block(&DST4_MATRIX, coeffs, out, bit_depth),
+        (16, false) => inverse_block(&DCT4_MATRIX, coeffs, out, bit_depth),
+        (64, _) => inverse_block(&DCT8_MATRIX, coeffs, out, bit_depth),
+        (256, _) => inverse_block(&DCT16_MATRIX, coeffs, out, bit_depth),
+        (1024, _) => inverse_block(&DCT32_MATRIX, coeffs, out, bit_depth),
+        _ => unreachable!("invalid HEVC intra transform length"),
     }
 }
 

@@ -162,7 +162,7 @@ const INIT_VALUES_I_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     // coeff_abs_level_greater2 (6)
     138, 153, 136, 167, 152, 152,
     // split_transform_flag (3)
-    224, 167, 122,
+    153, 138, 138,
     // cu_qp_delta_abs (2)
     154, 154,
 ];
@@ -468,10 +468,14 @@ fn parse_intra_mode_luma(state: &mut HevcSliceCabacState<'_>) -> u8 {
 }
 
 fn read_intra_luma_mode(state: &mut HevcSliceCabacState<'_>, mpm: &[u8; 3]) -> u8 {
-    if state
+    let previous = state
         .cabac
-        .decode_decision(&mut state.contexts[CTX_PREV_INTRA_LUMA_PRED_FLAG])
-    {
+        .decode_decision(&mut state.contexts[CTX_PREV_INTRA_LUMA_PRED_FLAG]);
+    luma_mode_from_flag(state, previous, mpm)
+}
+
+fn luma_mode_from_flag(state: &mut HevcSliceCabacState<'_>, previous: bool, mpm: &[u8; 3]) -> u8 {
+    if previous {
         mpm[usize::from(parse_mpm_idx(state))]
     } else {
         remap_rem_mode(state.cabac.decode_fl(5) as u8, mpm)
@@ -589,133 +593,332 @@ fn parse_cbf_chroma(state: &mut HevcSliceCabacState<'_>, trafo_depth: u32) -> bo
     state.cabac.decode_decision(&mut state.contexts[ctx_idx])
 }
 
-/// Decode an IDR slice with one square coding unit and transform unit per 16×16 CTU.
-/// The caller has validated the slice and SPS flags.
+/// Decode one independent intra slice with no tiles or entropy synchronization.
 pub(crate) fn decode_intra_ctus(
     data: &[u8],
     sps: &HevcSps,
     pps: &HevcPps,
     slice_qp: i32,
     chroma_qp_offset: [i32; 2],
+    qp_delta_depth: u8,
+    allow_transform_split: bool,
 ) -> Option<[Vec<u16>; 3]> {
-    let log2_size = 4;
-    let ctu = 1 << log2_size;
+    let ctu_log2 = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
+    let ctu = 1 << ctu_log2;
     let width = sps.pic_width as usize;
     let height = sps.pic_height as usize;
-    let cols = width / ctu;
-    let rows = height / ctu;
-    let mut state = HevcSliceCabacState::new(data, slice_qp);
-    let depth = sps.bit_depth_luma;
-    let qp_offset = 6 * (i32::from(depth) - 8);
-    let mut luma_qp = slice_qp;
     let pixels = width * height;
-    let mut planes = [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]];
-    let mut levels = [0i16; 256];
-    let mut scaled = [0; 256];
-    let mut block = [0; 256];
-    for row in 0..rows {
-        let mut left_mode = 1;
-        for col in 0..cols {
-            if !state
-                .cabac
-                .decode_decision(&mut state.contexts[CTX_PART_MODE])
-            {
-                return None;
-            }
-            // The above intra mode is unavailable across CTU rows (H.265 8.4.2).
-            let luma_mode = read_intra_luma_mode(&mut state, &build_mpm_list(left_mode, 1));
-            left_mode = luma_mode;
-            let chroma_mode = match parse_intra_chroma_pred_mode(&mut state) {
-                4 => luma_mode,
-                explicit => {
-                    let mode = [0, 26, 10, 1][usize::from(explicit)];
-                    if mode == luma_mode { 34 } else { mode }
-                }
-            };
-            if sps.max_transform_hierarchy_depth_intra > 0
-                && log2_size > u32::from(sps.log2_min_transform_size)
-                && state.cabac.decode_decision(
-                    &mut state.contexts[CTX_INTRA_SPLIT_TRANSFORM_FLAG + (5 - log2_size) as usize],
-                )
-            {
-                return None;
-            }
-
-            let cbf_cb = parse_cbf_chroma(&mut state, 0);
-            let cbf_cr = parse_cbf_chroma(&mut state, 0);
-            let cbf_y = parse_cbf_luma(&mut state, 0);
-            if pps.cu_qp_delta_enabled && (cbf_y || cbf_cb || cbf_cr) {
-                // Both QP predictors refer to the previous group when there is
-                // only one group per CTU and entropy sync and tiles are disabled.
-                let delta = read_cu_qp_delta(&mut state, qp_offset)?;
-                luma_qp = (luma_qp + delta + qp_offset).rem_euclid(52 + qp_offset) - qp_offset;
-            }
-            let chroma_qp = chroma_qp_offset.map(|offset| {
-                let index = (luma_qp + offset).clamp(-qp_offset, 57);
-                if index < 0 {
-                    index
-                } else {
-                    i32::from(super::hevc_filter::derive_chroma_qp(index as u8))
-                }
-            });
-            for (plane, (luma, coded, mode, qp)) in planes.iter_mut().zip([
-                (true, cbf_y, luma_mode, luma_qp),
-                (false, cbf_cb, chroma_mode, chroma_qp[0]),
-                (false, cbf_cr, chroma_mode, chroma_qp[1]),
-            ]) {
-                let size_log2 = log2_size - u32::from(!luma);
-                let size = 1 << size_log2;
-                let count = size * size;
-                let stride = width >> usize::from(!luma);
-                let x = col * size;
-                let y = row * size;
-                if coded {
-                    if !read_coefficient_levels(
-                        &mut state,
-                        size_log2,
-                        luma,
-                        pps.sign_data_hiding_enabled,
-                        &mut levels,
-                    ) {
-                        return None;
-                    }
-                    for (dst, &level) in scaled[..count].iter_mut().zip(&levels) {
-                        *dst = i32::from(level);
-                    }
-                    super::hevc_transform::hevc_dequant(
-                        &mut scaled[..count],
-                        qp + qp_offset,
-                        depth,
-                        size_log2 as u8,
-                    );
-                    super::hevc_transform::inverse_intra_block(
-                        &scaled[..count],
-                        &mut block[..count],
-                        luma,
-                        depth,
-                    );
-                } else {
-                    block[..count].fill(0);
-                }
-                let prediction =
-                    intra_reference_samples(plane, stride, (x, y), size, mode, luma, depth);
-                for (row, (line, dst)) in block[..count]
-                    .chunks_exact(size)
-                    .zip(plane[y * stride + x..].chunks_mut(stride))
-                    .enumerate()
-                {
-                    for (col, (&residual, sample)) in line.iter().zip(dst).enumerate() {
-                        let prediction = prediction.at(mode, col, row, luma, depth);
-                        *sample = (prediction + residual).clamp(0, (1 << depth) - 1) as u16;
-                    }
-                }
-            }
-            if state.cabac.decode_terminate() != (row + 1 == rows && col + 1 == cols) {
+    let mut picture = IntraPicture {
+        sps,
+        pps,
+        cabac: HevcSliceCabacState::new(data, slice_qp),
+        planes: [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]],
+        modes: vec![1; pixels / 16],
+        coding_depths: vec![0; pixels / 16],
+        ctu_log2,
+        allow_transform_split,
+        qp_group_log2: ctu_log2 - qp_delta_depth,
+        block_qps: vec![0; if qp_delta_depth != 0 { pixels / 16 } else { 0 }],
+        chroma_qp_offset,
+        luma_qp: slice_qp,
+        new_qp_group: false,
+        qp_delta_pending: false,
+        levels: [0; 1024],
+        scaled: [0; 1024],
+        residual: [0; 1024],
+    };
+    for y in (0..height).step_by(ctu) {
+        for x in (0..width).step_by(ctu) {
+            picture.coding_tree(x, y, ctu_log2)?;
+            if picture.cabac.cabac.decode_terminate() != (y + ctu >= height && x + ctu >= width) {
                 return None;
             }
         }
     }
-    Some(planes)
+    Some(picture.planes)
+}
+
+struct IntraPicture<'a> {
+    sps: &'a HevcSps,
+    pps: &'a HevcPps,
+    cabac: HevcSliceCabacState<'a>,
+    planes: [Vec<u16>; 3],
+    modes: Vec<u8>,
+    coding_depths: Vec<u8>,
+    ctu_log2: u8,
+    allow_transform_split: bool,
+    qp_group_log2: u8,
+    block_qps: Vec<i8>,
+    chroma_qp_offset: [i32; 2],
+    luma_qp: i32,
+    new_qp_group: bool,
+    qp_delta_pending: bool,
+    levels: [i16; 1024],
+    scaled: [i32; 1024],
+    residual: [i32; 1024],
+}
+
+impl IntraPicture<'_> {
+    fn coding_tree(&mut self, x: usize, y: usize, log2_size: u8) -> Option<()> {
+        let width = self.sps.pic_width as usize;
+        let height = self.sps.pic_height as usize;
+        let size = 1 << log2_size;
+        let depth = self.ctu_log2 - log2_size;
+        let stride = width / 4;
+        let block = y / 4 * stride + x / 4;
+        if self.pps.cu_qp_delta_enabled && log2_size >= self.qp_group_log2 {
+            self.new_qp_group = true;
+            self.qp_delta_pending = true;
+        }
+        if log2_size > self.sps.log2_min_cb_size {
+            let left = x > 0 && self.coding_depths[block - 1] > depth;
+            let above = y > 0 && self.coding_depths[block - stride] > depth;
+            let ctx = CTX_SPLIT_CU_FLAG + usize::from(left) + usize::from(above);
+            if x + size > width
+                || y + size > height
+                || self
+                    .cabac
+                    .cabac
+                    .decode_decision(&mut self.cabac.contexts[ctx])
+            {
+                let half = size / 2;
+                for (x, y) in [(x, y), (x + half, y), (x, y + half), (x + half, y + half)] {
+                    if x < width && y < height {
+                        self.coding_tree(x, y, log2_size - 1)?;
+                    }
+                }
+                return Some(());
+            }
+        }
+
+        for row in self.coding_depths[block..]
+            .chunks_mut(stride)
+            .take(size / 4)
+        {
+            row[..size / 4].fill(depth);
+        }
+        let nxn = log2_size == self.sps.log2_min_cb_size
+            && !self
+                .cabac
+                .cabac
+                .decode_decision(&mut self.cabac.contexts[CTX_PART_MODE]);
+        let step = if nxn { size / 2 } else { size };
+        let mut previous_mode = [false; 4];
+        let count = if nxn { 4 } else { 1 };
+        for flag in &mut previous_mode[..count] {
+            *flag = self
+                .cabac
+                .cabac
+                .decode_decision(&mut self.cabac.contexts[CTX_PREV_INTRA_LUMA_PRED_FLAG]);
+        }
+        for (index, &previous) in previous_mode[..count].iter().enumerate() {
+            let x = x + index % 2 * step;
+            let y = y + index / 2 * step;
+            let start = y / 4 * stride + x / 4;
+            let left = if x != 0 { self.modes[start - 1] } else { 1 };
+            let above = if !y.is_multiple_of(1 << self.ctu_log2) {
+                self.modes[start - stride]
+            } else {
+                1
+            };
+            let mpm = build_mpm_list(left, above);
+            let mode = luma_mode_from_flag(&mut self.cabac, previous, &mpm);
+            for row in self.modes[start..].chunks_mut(stride).take(step / 4) {
+                row[..step / 4].fill(mode);
+            }
+        }
+        let luma_mode = self.modes[block];
+        let chroma_mode = match parse_intra_chroma_pred_mode(&mut self.cabac) {
+            4 => luma_mode,
+            explicit => {
+                let mode = [0, 26, 10, 1][usize::from(explicit)];
+                if mode == luma_mode { 34 } else { mode }
+            }
+        };
+        if self.new_qp_group && !self.block_qps.is_empty() {
+            let ctu_mask = (1 << self.ctu_log2) - 1;
+            let left = if x & ctu_mask != 0 {
+                i32::from(self.block_qps[block - 1])
+            } else {
+                self.luma_qp
+            };
+            let above = if y & ctu_mask != 0 {
+                i32::from(self.block_qps[block - stride])
+            } else {
+                self.luma_qp
+            };
+            self.luma_qp = (left + above + 1) >> 1;
+        }
+        self.new_qp_group = false;
+        self.transform_tree((x, y), log2_size, 0, 0, [true; 2], chroma_mode, nxn)?;
+        if !self.block_qps.is_empty() {
+            for row in self.block_qps[block..].chunks_mut(stride).take(size / 4) {
+                row[..size / 4].fill(self.luma_qp as i8);
+            }
+        }
+        Some(())
+    }
+
+    fn transform_tree(
+        &mut self,
+        (x, y): (usize, usize),
+        log2_size: u8,
+        depth: u8,
+        index: usize,
+        mut chroma_coded: [bool; 2],
+        chroma_mode: u8,
+        nxn: bool,
+    ) -> Option<()> {
+        let max_log2 = self.sps.log2_min_transform_size + self.sps.log2_diff_max_min_transform_size;
+        let max_depth = self.sps.max_transform_hierarchy_depth_intra + u8::from(nxn);
+        let split = log2_size > max_log2
+            || (depth == 0 && nxn)
+            || (log2_size > self.sps.log2_min_transform_size
+                && depth < max_depth
+                && self.cabac.cabac.decode_decision(
+                    &mut self.cabac.contexts
+                        [CTX_INTRA_SPLIT_TRANSFORM_FLAG + usize::from(5 - log2_size)],
+                ));
+        if log2_size > 2 {
+            for coded in &mut chroma_coded {
+                *coded = *coded && parse_cbf_chroma(&mut self.cabac, u32::from(depth));
+            }
+        }
+        if split {
+            if !self.allow_transform_split {
+                return None;
+            }
+            let half = 1 << (log2_size - 1);
+            for (index, position) in [(x, y), (x + half, y), (x, y + half), (x + half, y + half)]
+                .into_iter()
+                .enumerate()
+            {
+                self.transform_tree(
+                    position,
+                    log2_size - 1,
+                    depth + 1,
+                    index,
+                    chroma_coded,
+                    chroma_mode,
+                    nxn,
+                )?;
+            }
+            return Some(());
+        }
+        let luma_coded = parse_cbf_luma(&mut self.cabac, u32::from(depth));
+        let qp_offset = 6 * (i32::from(self.sps.bit_depth_luma) - 8);
+        if self.qp_delta_pending && (luma_coded || chroma_coded.into_iter().any(|coded| coded)) {
+            let delta = read_cu_qp_delta(&mut self.cabac, qp_offset)?;
+            self.luma_qp =
+                (self.luma_qp + delta + qp_offset).rem_euclid(52 + qp_offset) - qp_offset;
+            self.qp_delta_pending = false;
+        }
+        let stride = self.sps.pic_width as usize / 4;
+        let mode = self.modes[y / 4 * stride + x / 4];
+        self.reconstruct(
+            0,
+            (x, y),
+            log2_size,
+            mode,
+            luma_coded,
+            self.luma_qp + qp_offset,
+        )?;
+
+        // Four 4×4 luma transforms share one 4×4 chroma transform.
+        if log2_size > 2 || index == 3 {
+            let position = ((x / 2) & !3, (y / 2) & !3);
+            let chroma_log2 = (log2_size - 1).max(2);
+            for (component, coded) in chroma_coded.into_iter().enumerate() {
+                let index = (self.luma_qp + self.chroma_qp_offset[component]).clamp(-qp_offset, 57);
+                let qp = if index < 0 {
+                    index
+                } else {
+                    i32::from(super::hevc_filter::derive_chroma_qp(index as u8))
+                };
+                self.reconstruct(
+                    component + 1,
+                    position,
+                    chroma_log2,
+                    chroma_mode,
+                    coded,
+                    qp + qp_offset,
+                )?;
+            }
+        }
+        Some(())
+    }
+
+    fn reconstruct(
+        &mut self,
+        component: usize,
+        (x, y): (usize, usize),
+        log2_size: u8,
+        mode: u8,
+        coded: bool,
+        qp: i32,
+    ) -> Option<()> {
+        let luma = component == 0;
+        let depth = self.sps.bit_depth_luma;
+        let size = 1 << log2_size;
+        let count = size * size;
+        let residual = &mut self.residual[..count];
+        if coded {
+            let scan = if log2_size == 2 || (log2_size == 3 && luma) {
+                if (6..=14).contains(&mode) {
+                    2
+                } else if (22..=30).contains(&mode) {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if !read_coefficient_levels(
+                &mut self.cabac,
+                u32::from(log2_size),
+                luma,
+                self.pps.sign_data_hiding_enabled,
+                scan,
+                &mut self.levels,
+            ) {
+                return None;
+            }
+            let scaled = &mut self.scaled[..count];
+            for (dst, &level) in scaled.iter_mut().zip(&self.levels) {
+                *dst = i32::from(level);
+            }
+            super::hevc_transform::hevc_dequant(scaled, qp, depth, log2_size);
+            super::hevc_transform::inverse_intra_block(scaled, residual, luma, depth);
+        } else {
+            residual.fill(0);
+        }
+        let shift = usize::from(!luma);
+        let stride = self.sps.pic_width as usize >> shift;
+        let plane = &mut self.planes[component];
+        let prediction = intra_reference_samples(
+            plane,
+            stride,
+            (x, y),
+            size,
+            mode,
+            luma,
+            depth,
+            self.ctu_log2 - shift as u8,
+            self.sps.strong_intra_smoothing_enabled,
+        );
+        for (row, (line, dst)) in residual
+            .chunks_exact(size)
+            .zip(plane[y * stride + x..].chunks_mut(stride))
+            .enumerate()
+        {
+            for (col, (&residual, sample)) in line.iter().zip(dst).enumerate() {
+                let prediction = prediction.at(mode, col, row, luma, depth);
+                *sample = (prediction + residual).clamp(0, (1 << depth) - 1) as u16;
+            }
+        }
+        Some(())
+    }
 }
 
 fn read_cu_qp_delta(state: &mut HevcSliceCabacState<'_>, qp_offset: i32) -> Option<i32> {
@@ -743,8 +946,8 @@ fn read_cu_qp_delta(state: &mut HevcSliceCabacState<'_>, qp_offset: i32) -> Opti
 }
 
 struct IntraReferences {
-    top: [i32; 33],
-    left: [i32; 33],
+    top: [i32; 65],
+    left: [i32; 65],
     size: usize,
     dc: i32,
 }
@@ -757,43 +960,81 @@ fn intra_reference_samples(
     mode: u8,
     luma: bool,
     depth: u8,
+    ctu_log2: u8,
+    strong_smoothing: bool,
 ) -> IntraReferences {
-    let mid = 1 << (depth - 1);
-    let mut top = [mid; 33];
-    let mut left = [mid; 33];
+    let count = size * 2;
+    let height = plane.len() / stride;
     let corner = match (x != 0, y != 0) {
         (true, true) => i32::from(plane[(y - 1) * stride + x - 1]),
         (true, false) => i32::from(plane[y * stride + x - 1]),
         (false, true) => i32::from(plane[(y - 1) * stride + x]),
-        (false, false) => mid,
+        (false, false) => 1 << (depth - 1),
     };
-    let side = size * 2;
-    top[0] = corner;
-    left[0] = corner;
-    for (index, sample) in top[1..=side].iter_mut().enumerate() {
-        *sample = if y > 0 {
-            i32::from(plane[(y - 1) * stride + (x + index).min(stride - 1)])
-        } else {
-            corner
-        };
+    let mut left = [corner; 65];
+    let mut top = [corner; 65];
+    if x > 0 {
+        // Within a CTU, the most significant changed coordinate determines
+        // transform order. A tie favors the vertical coordinate. Across CTUs,
+        // left references stop at the current CTU row.
+        let span = 1 << x.trailing_zeros().min(u32::from(ctu_log2));
+        let end = (y + count).min(height).min((y | (span - 1)) + 1);
+        for (sample, row) in left[1..].iter_mut().zip(y..end) {
+            *sample = i32::from(plane[row * stride + x - 1]);
+        }
+        let last = left[end - y];
+        left[end - y + 1..=count].fill(last);
     }
-    for (index, sample) in left[1..=side].iter_mut().enumerate() {
-        *sample = if x > 0 {
-            i32::from(plane[(y + index.min(size - 1)) * stride + x - 1])
+    if y > 0 {
+        let span = y.trailing_zeros() + 1;
+        let end = if span <= u32::from(ctu_log2) {
+            stride.min((x | ((1 << span) - 1)) + 1)
         } else {
-            corner
+            // The previous CTU row is already reconstructed.
+            stride
         };
+        let row = (y - 1) * stride;
+        let available = (end - x).min(count);
+        for (sample, &value) in top[1..]
+            .iter_mut()
+            .zip(&plane[row + x..row + x + available])
+        {
+            *sample = i32::from(value);
+        }
+        let last = top[available];
+        top[available + 1..=count].fill(last);
     }
+
     let dc = (top[1..=size].iter().chain(&left[1..=size]).sum::<i32>() + size as i32)
         / (size as i32 * 2);
     let delta = mode.abs_diff(10).min(mode.abs_diff(26));
-    if luma && mode != 1 && delta > 1 {
+    let threshold = match size {
+        8 => 7,
+        16 => 1,
+        32 => 0,
+        _ => 255,
+    };
+    if luma && mode != 1 && delta > threshold {
+        let corner = top[0];
+        let smooth = strong_smoothing
+            && size == 32
+            && [&top, &left]
+                .into_iter()
+                .all(|line| (corner + line[count] - 2 * line[size]).abs() < 1 << (depth - 5));
         let filtered_corner = (left[1] + 2 * corner + top[1] + 2) >> 2;
         for line in [&mut top, &mut left] {
-            let original = *line;
-            line[0] = filtered_corner;
-            for i in 1..side {
-                line[i] = (original[i - 1] + 2 * original[i] + original[i + 1] + 2) >> 2;
+            if smooth {
+                let far = line[count];
+                for (i, sample) in line[..count].iter_mut().enumerate() {
+                    let i = i as i32;
+                    *sample = ((64 - i) * corner + i * far + 32) >> 6;
+                }
+            } else {
+                let original = *line;
+                line[0] = filtered_corner;
+                for i in 1..count {
+                    line[i] = (original[i - 1] + 2 * original[i] + original[i + 1] + 2) >> 2;
+                }
             }
         }
     }
@@ -818,7 +1059,7 @@ impl IntraReferences {
             return (horizontal + vertical + n) / (n * 2);
         }
         if mode == 1 {
-            return if !luma {
+            return if !luma || self.size == 32 {
                 self.dc
             } else {
                 match (x, y) {
@@ -840,7 +1081,7 @@ impl IntraReferences {
             (&self.left, &self.top, y, x)
         };
         let angle = ANGLES[usize::from(mode - 2)];
-        if angle == 0 && luma && across == 0 {
+        if angle == 0 && luma && self.size < 32 && across == 0 {
             return (main[1] + ((side[away + 1] - side[0]) >> 1)).clamp(0, (1 << depth) - 1);
         }
         let delta = (away as i32 + 1) * angle;
@@ -881,6 +1122,7 @@ pub fn parse_transform_unit(
         log2_tu_size,
         is_luma,
         sign_data_hiding_enabled,
+        0,
         out_buf,
     );
 }
@@ -890,6 +1132,7 @@ fn read_coefficient_levels(
     log2_size: u32,
     luma: bool,
     sign_hiding: bool,
+    scan: usize,
     out: &mut [i16],
 ) -> bool {
     if !(2..=5).contains(&log2_size) || state.contexts.len() < NUM_CABAC_CONTEXTS {
@@ -922,7 +1165,7 @@ fn read_coefficient_levels(
             *prefix += 1;
         }
     }
-    let [x, y] = prefixes.map(|prefix| {
+    let [mut x, mut y] = prefixes.map(|prefix| {
         if prefix < 4 {
             prefix
         } else {
@@ -930,11 +1173,14 @@ fn read_coefficient_levels(
             ((2 + (prefix & 1)) << bits) + state.cabac.decode_fl(bits)
         }
     });
+    if scan == 2 {
+        std::mem::swap(&mut x, &mut y);
+    }
     let x = x as usize;
     let y = y as usize;
     let groups = size / 4;
-    let grid = scan_order(groups);
-    let local = &SCAN_ORDER_4X4_DIAG;
+    let grid = scan_order(groups, scan);
+    let local = scan_order(4, scan);
     let last_group = grid
         .iter()
         .position(|&i| usize::from(i) == (y / 4) * groups + x / 4);
@@ -975,7 +1221,13 @@ fn read_coefficient_levels(
             let px = usize::from(position) % 4;
             let py = usize::from(position) / 4;
             let context = CTX_SIG_COEFF_FLAG
-                + significance_context(log2_size, luma, (gx * 4 + px, gy * 4 + py), (right, below));
+                + significance_context(
+                    log2_size,
+                    luma,
+                    scan,
+                    (gx * 4 + px, gy * 4 + py),
+                    (right, below),
+                );
             if (cursor == 0 && intermediate && count == 0)
                 || state.cabac.decode_decision(&mut state.contexts[context])
             {
@@ -1050,6 +1302,7 @@ fn read_coefficient_levels(
 fn significance_context(
     log2_size: u32,
     luma: bool,
+    scan: usize,
     (x, y): (usize, usize),
     (right, below): (bool, bool),
 ) -> usize {
@@ -1073,7 +1326,12 @@ fn significance_context(
     };
     let offset = if luma {
         let group = 3 * usize::from(x >= 4 || y >= 4);
-        group + if log2_size == 3 { 9 } else { 21 }
+        group
+            + if log2_size == 3 {
+                if scan == 0 { 9 } else { 15 }
+            } else {
+                21
+            }
     } else if log2_size == 3 {
         9
     } else {
@@ -1099,12 +1357,17 @@ fn read_remaining_level(state: &mut HevcSliceCabacState<'_>, rice: u32) -> Optio
     i32::try_from(base + state.cabac.decode_fl(bits)).ok()
 }
 
-fn scan_order(size: usize) -> &'static [u8] {
+fn scan_order(size: usize, scan: usize) -> &'static [u8] {
+    const HORIZONTAL4: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const VERTICAL4: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
     const DIAGONAL8: [u8; 64] = diagonal_scan(8);
-    match size {
-        1 => &[0],
-        2 => &[0, 2, 1, 3],
-        4 => &SCAN_ORDER_4X4_DIAG,
+    match (size, scan) {
+        (1, _) => &[0],
+        (2, 1) => &[0, 1, 2, 3],
+        (2, _) => &[0, 2, 1, 3],
+        (4, 1) => &HORIZONTAL4,
+        (4, 2) => &VERTICAL4,
+        (4, _) => &SCAN_ORDER_4X4_DIAG,
         _ => &DIAGONAL8,
     }
 }
@@ -1972,7 +2235,7 @@ mod tests {
     fn coefficient_scans_cover_every_position() {
         for size in [1, 2, 4, 8] {
             let mut seen = [false; 64];
-            for &entry in scan_order(size) {
+            for &entry in scan_order(size, 0) {
                 let entry = entry as usize;
                 assert!(entry < size * size && !seen[entry]);
                 seen[entry] = true;

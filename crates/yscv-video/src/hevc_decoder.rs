@@ -599,10 +599,13 @@ pub(crate) fn parse_hevc_sps_with_window(
 
     let num_short_term_ref_pic_sets =
         read_ue_u8(&mut reader, "HEVC num_short_term_ref_pic_sets", 64)?;
-    // Skip actual short-term ref pic set parsing (complex; fill defaults below)
-
-    // For remaining flags that require parsing the ref pic sets first,
-    // use conservative defaults.
+    // The short-term and long-term reference tables precede these flags.
+    // Leave them unknown for streams that use those tables.
+    let tail = if num_short_term_ref_pic_sets == 0 && reader.read_bit().ok() == Some(0) {
+        reader.read_bits(2).ok()
+    } else {
+        None
+    };
     let sps = HevcSps {
         sps_id,
         vps_id,
@@ -625,32 +628,16 @@ pub(crate) fn parse_hevc_sps_with_window(
         num_short_term_ref_pic_sets,
         long_term_ref_pics_present: false,
         sps_temporal_mvp_enabled: false,
-        strong_intra_smoothing_enabled: false,
+        strong_intra_smoothing_enabled: tail.is_some_and(|flags| flags & 1 != 0),
         lt_ref_pic_poc_lsb_sps: Vec::new(),
     };
-    #[cfg(all(target_os = "linux", feature = "vaapi"))]
-    let (_uses_long_term_refs, _temporal_mvp, _strong_intra_smoothing) =
-        if num_short_term_ref_pic_sets == 0 {
-            let long_term = reader.read_bit().unwrap_or(1) != 0;
-            // Hardware decoding currently accepts explicit slice-local RPS only.
-            if long_term {
-                (true, false, false)
-            } else {
-                (
-                    false,
-                    reader.read_bit().unwrap_or(0) != 0,
-                    reader.read_bit().unwrap_or(0) != 0,
-                )
-            }
-        } else {
-            (true, false, false)
-        };
     Ok((
         sps,
         HevcSpsMetadata {
             window,
             // Mask the tier bit but retain the profile space and IDC.
-            main_profile: (1..=3).contains(&(profile & !0x20)),
+            main_profile: (1..=3).contains(&(profile & !0x20))
+                && (tail.is_some() || log2_min_cb_size + log2_diff_max_min_cb_size <= 4),
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
             max_dpb_minus1: _max_dpb_minus1,
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
@@ -659,11 +646,11 @@ pub(crate) fn parse_hevc_sps_with_window(
             amp_enabled: _amp_enabled != 0,
             scaling_list_enabled,
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
-            uses_long_term_refs: _uses_long_term_refs,
+            uses_long_term_refs: tail.is_none(),
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
-            temporal_mvp: _temporal_mvp,
+            temporal_mvp: tail.is_some_and(|flags| flags & 2 != 0),
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
-            strong_intra_smoothing: _strong_intra_smoothing,
+            strong_intra_smoothing: tail.is_some_and(|flags| flags & 1 != 0),
         },
     ))
 }
@@ -2006,12 +1993,13 @@ impl HevcDecoder {
             return Ok(None);
         };
         let log2_size = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
-        if log2_size != 4
-            || log2_size != sps.log2_min_cb_size
+        if !(4..=6).contains(&log2_size)
+            || sps.log2_min_transform_size > 5
+            || sps.log2_min_transform_size + sps.log2_diff_max_min_transform_size > 5
             || !(8..=8192).contains(&sps.pic_width)
             || !(8..=8192).contains(&sps.pic_height)
-            || !sps.pic_width.is_multiple_of(1 << log2_size)
-            || !sps.pic_height.is_multiple_of(1 << log2_size)
+            || !sps.pic_width.is_multiple_of(1 << sps.log2_min_cb_size)
+            || !sps.pic_height.is_multiple_of(1 << sps.log2_min_cb_size)
             || sps.chroma_format_idc != 1
             || !matches!(sps.bit_depth_luma, 8 | 10)
             || sps.bit_depth_chroma != sps.bit_depth_luma
@@ -2019,11 +2007,10 @@ impl HevcDecoder {
             || sps.pcm_enabled
             || !self.intra_sps_supported
             || meta.transquant_bypass_enabled
-            || meta.qp_delta_depth != 0
+            || meta.qp_delta_depth > u32::from(sps.log2_diff_max_min_cb_size)
             || pps.tiles_enabled
             || pps.entropy_coding_sync_enabled
             || pps.transform_skip_enabled
-            || log2_size > sps.log2_min_transform_size + sps.log2_diff_max_min_transform_size
         {
             return Ok(None);
         }
@@ -2072,7 +2059,10 @@ impl HevcDecoder {
             reader.read_bit()?;
         }
         if !deblocking_disabled
-            && (sps.pic_width != 1 << log2_size || sps.pic_height != 1 << log2_size)
+            && (log2_size != 4
+                || sps.log2_min_cb_size != log2_size
+                || sps.pic_width != 1 << log2_size
+                || sps.pic_height != 1 << log2_size)
         {
             return Ok(None);
         }
@@ -2091,9 +2081,15 @@ impl HevcDecoder {
         let Some(data) = rbsp.get(offset..).filter(|data| data.len() >= 2) else {
             return Ok(None);
         };
-        let Some([luma, cb, cr]) =
-            super::hevc_syntax::decode_intra_ctus(data, sps, pps, qp as i32, chroma_qp_offset)
-        else {
+        let Some([luma, cb, cr]) = super::hevc_syntax::decode_intra_ctus(
+            data,
+            sps,
+            pps,
+            qp as i32,
+            chroma_qp_offset,
+            meta.qp_delta_depth as u8,
+            deblocking_disabled,
+        ) else {
             return Ok(None);
         };
         let (width, height) = (sps.pic_width as usize, sps.pic_height as usize);

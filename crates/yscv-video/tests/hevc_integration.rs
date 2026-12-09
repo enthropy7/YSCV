@@ -20,11 +20,13 @@ fn rgb_digest(rgb: &[u8]) -> u64 {
 }
 
 #[test]
-fn software_hevc_fixed_ctu_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
     // testsrc2 at 5 fps, libx265 CTU and minimum CU of 16, SAO, deblocking
     // and WPP disabled. Main uses QP 16 and crops 64×48 to 62×46. Main 10
     // uses CRF 20 with AQ mode 2, and truncates 10-bit YUV to 8 bits for RGB.
-    let cases: [(_, _, _, _, &[u64]); 2] = [
+    // The variable-block clips use 8×8 minimum CUs and transform hierarchy
+    // depth 2. The Main 10 clip also uses 32×32 quantization groups.
+    let cases: [(_, _, _, _, &[u64]); 4] = [
         ("main_idr_ctu16_62x46.mp4", 62, 46, 8, &[0x511cd7baaddaada3]),
         (
             "main10_idr_ctu16_aq_64x48.mp4",
@@ -32,6 +34,20 @@ fn software_hevc_fixed_ctu_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error:
             48,
             10,
             &[0x9f8df2fcdc0027bf, 0xf51f111472748661, 0x6807a102c7a8a9af],
+        ),
+        (
+            "main_idr_ctu32_96x64.mp4",
+            96,
+            64,
+            8,
+            &[0x9b9513521d1e98e9, 0xe7607102af973b37, 0xb159f0d5dab92374],
+        ),
+        (
+            "main10_idr_ctu64_aq_638x358.mp4",
+            638,
+            358,
+            10,
+            &[0x1c3b465b4b215a13, 0xe3f52a86f2351ae8, 0xaed48413652c3488],
         ),
     ];
     for (name, width, height, bit_depth, digests) in cases {
