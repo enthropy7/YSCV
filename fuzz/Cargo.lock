@@ -30,6 +30,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -58,6 +67,15 @@ name = "bytes"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+
+[[package]]
+name = "cblas-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6feecd82cce51b0204cf063f0041d69f24ce83f680d87514b004248e7b0fa65"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "cc"
@@ -98,9 +116,9 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-epoch"
-version = "0.9.18"
+version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -549,6 +567,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+
+[[package]]
 name = "rustix"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -560,6 +584,12 @@ dependencies = [
  "linux-raw-sys",
  "windows-sys",
 ]
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "semver"
@@ -598,9 +628,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -833,6 +863,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "yscv-cpu"
+version = "0.2.0"
+
+[[package]]
 name = "yscv-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -844,49 +878,74 @@ dependencies = [
 
 [[package]]
 name = "yscv-imgproc"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "image",
  "rayon",
+ "rustc-hash",
  "thiserror",
+ "yscv-cpu",
  "yscv-tensor",
 ]
 
 [[package]]
 name = "yscv-kernels"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
+ "cblas-sys",
+ "cc",
  "rayon",
+ "rustc-hash",
  "thiserror",
+ "yscv-cpu",
  "yscv-tensor",
+ "yscv-threadpool",
 ]
 
 [[package]]
 name = "yscv-onnx"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "prost",
  "prost-build",
+ "rayon",
+ "rustc-hash",
  "thiserror",
+ "yscv-cpu",
  "yscv-kernels",
  "yscv-tensor",
+ "yscv-threadpool",
 ]
 
 [[package]]
 name = "yscv-tensor"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
+ "rayon",
+ "thiserror",
+ "yscv-cpu",
+]
+
+[[package]]
+name = "yscv-threadpool"
+version = "0.2.0"
+dependencies = [
+ "crossbeam-deque",
+ "libc",
  "rayon",
  "thiserror",
 ]
 
 [[package]]
 name = "yscv-video"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
+ "arc-swap",
  "bytes",
  "rayon",
+ "rustc-hash",
  "thiserror",
+ "yscv-cpu",
  "yscv-tensor",
 ]
 
