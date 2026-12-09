@@ -17,6 +17,43 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
+#[test]
+#[ignore = "requires a VA-API render node with H.264 High support"]
+fn vaapi_h264_high_b_frames_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    use yscv_video::hw_decode::HwBackend;
+
+    // testsrc2, 128x96 at 8 fps, libx264 High with bframes=2:b-adapt=0.
+    // FNV-1a digests of the FFmpeg-decoded YUV after the VA-API BT.601 conversion.
+    let expected = [
+        0xcadf910f99e9b627,
+        0x9b767fb8fc9d8077,
+        0x6e585a75288ceea4,
+        0xdd7674a3f26e8c72,
+        0x167a3ad89b2c4aeb,
+        0xbcfbd66c3b6bd5ba,
+        0x921719d11cbb4309,
+        0xbaded7250ca75f44,
+        0x09f1fd53221f5d18,
+    ];
+    let mut reader = Mp4VideoReader::open_hw(&fixture("high_b_128x96.mp4"))?;
+    for (index, digest) in expected.into_iter().enumerate() {
+        let frame = reader.next_frame()?.ok_or("missing H.264 High frame")?;
+        assert_eq!(reader.hw_backend(), HwBackend::Vaapi);
+        assert_eq!((frame.width, frame.height, frame.bit_depth), (128, 96, 8));
+        assert_eq!(frame.timestamp_us, index as u64 * 125_000);
+        let hash = frame
+            .rgb8_data
+            .iter()
+            .fold(0xcbf29ce484222325u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(hash, digest, "frame {index}");
+    }
+    assert!(reader.next_frame()?.is_none());
+    Ok(())
+}
+
 /// Decodes every frame of `clip` and asserts each matches the corresponding
 /// frame of the raw yuv420p reference bit-exactly (through the decoder's own
 /// YUV→RGB conversion, so the comparison isolates entropy + reconstruction).

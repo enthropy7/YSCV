@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **H.264 VA-API.** Main and High 8-bit decoding supports CABAC, multiple
+  short-term references, weighted prediction and B-picture presentation order.
+- **HEVC frame dimensions.** The software decoder crops output to the SPS
+  conformance window and retains coded dimensions for reference pictures.
 - **ONNX conformance.** GPU Winograd convolution reads both OIHW and prepacked
   KHWC weights. `Round` uses ties-to-even and signed INT8 `QuantizeLinear`
   rounds before adding the zero point in both standalone and fused paths.

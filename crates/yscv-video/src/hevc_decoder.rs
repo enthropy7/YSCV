@@ -370,6 +370,10 @@ fn skip_profile_tier_level(
 
 /// Parse HEVC SPS from NAL unit payload (after the 2-byte NAL header).
 pub fn parse_hevc_sps(data: &[u8]) -> Result<HevcSps, VideoError> {
+    parse_hevc_sps_with_window(data).map(|(sps, _)| sps)
+}
+
+fn parse_hevc_sps_with_window(data: &[u8]) -> Result<(HevcSps, [u32; 4]), VideoError> {
     let rbsp = super::h264_params::remove_emulation_prevention(data);
     let mut reader = BitstreamReader::new(&rbsp);
     let vps_id = reader.read_bits(4)? as u8;
@@ -389,13 +393,16 @@ pub fn parse_hevc_sps(data: &[u8]) -> Result<HevcSps, VideoError> {
     let pic_width = reader.read_ue()?;
     let pic_height = reader.read_ue()?;
 
-    let conformance_window = reader.read_bit()? != 0;
-    if conformance_window {
-        reader.read_ue()?; // conf_win_left_offset
-        reader.read_ue()?; // conf_win_right_offset
-        reader.read_ue()?; // conf_win_top_offset
-        reader.read_ue()?; // conf_win_bottom_offset
-    }
+    let window = if reader.read_bit()? != 0 {
+        [
+            reader.read_ue()?,
+            reader.read_ue()?,
+            reader.read_ue()?,
+            reader.read_ue()?,
+        ]
+    } else {
+        [0; 4]
+    };
 
     let bit_depth_luma_minus8 = reader.read_ue()?;
     let bit_depth_chroma_minus8 = reader.read_ue()?;
@@ -471,7 +478,7 @@ pub fn parse_hevc_sps(data: &[u8]) -> Result<HevcSps, VideoError> {
 
     // For remaining flags that require parsing the ref pic sets first,
     // use conservative defaults.
-    Ok(HevcSps {
+    let sps = HevcSps {
         sps_id,
         vps_id,
         max_sub_layers,
@@ -495,7 +502,8 @@ pub fn parse_hevc_sps(data: &[u8]) -> Result<HevcSps, VideoError> {
         sps_temporal_mvp_enabled: false,
         strong_intra_smoothing_enabled: false,
         lt_ref_pic_poc_lsb_sps: Vec::new(),
-    })
+    };
+    Ok((sps, window))
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,6 +1693,7 @@ pub fn decode_coding_tree(
 pub struct HevcDecoder {
     vps: Option<HevcVps>,
     sps: Option<HevcSps>,
+    conformance_window: [u32; 4],
     pps: Option<HevcPps>,
     /// Decoded Picture Buffer for inter prediction reference frames.
     dpb: super::hevc_inter::HevcDpb,
@@ -1712,6 +1721,7 @@ impl HevcDecoder {
         Self {
             vps: None,
             sps: None,
+            conformance_window: [0; 4],
             pps: None,
             dpb: super::hevc_inter::HevcDpb::new(16),
             mv_field_buf: Vec::new(),
@@ -1817,7 +1827,9 @@ impl HevcDecoder {
                 Ok(None)
             }
             HevcNalUnitType::SpsNut => {
-                self.sps = Some(parse_hevc_sps(payload)?);
+                let (sps, window) = parse_hevc_sps_with_window(payload)?;
+                self.sps = Some(sps);
+                self.conformance_window = window;
                 Ok(None)
             }
             HevcNalUnitType::PpsNut => {
@@ -1897,6 +1909,18 @@ impl HevcDecoder {
                 height: h,
             });
         }
+        let [left, right, top, bottom] = self.conformance_window.map(u64::from);
+        let sub_w = sps.sub_width_c() as u64;
+        let sub_h = sps.sub_height_c() as u64;
+        let crop_w = (left + right) * sub_w;
+        let crop_h = (top + bottom) * sub_h;
+        if crop_w >= w as u64 || crop_h >= h as u64 {
+            return Err(VideoError::Malformed {
+                what: "HEVC conformance window",
+            });
+        }
+        let width = w - crop_w as usize;
+        let height = h - crop_h as usize;
         let ctu_size_log2 = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
         if !(3..=7).contains(&ctu_size_log2) {
             return Err(VideoError::FieldOutOfRange {
@@ -2156,7 +2180,7 @@ impl HevcDecoder {
                 .iter()
                 .map(|&v| v.clamp(0, 255) as u8)
                 .collect();
-            super::hevc_filter::finalize_hevc_frame_with_chroma(
+            let mut rgb = super::hevc_filter::finalize_hevc_frame_with_chroma(
                 &mut y_plane,
                 &cb_plane,
                 &cr_plane,
@@ -2167,7 +2191,19 @@ impl HevcDecoder {
                 sao_ref,
                 sps.sub_width_c(),
                 sps.sub_height_c(),
-            )
+            );
+            if width != w || height != h {
+                let left = (left * sub_w) as usize;
+                let top = (top * sub_h) as usize;
+                if width != w || left != 0 || top != 0 {
+                    for row in 0..height {
+                        let source = ((top + row) * w + left) * 3;
+                        rgb.copy_within(source..source + width * 3, row * width * 3);
+                    }
+                }
+                rgb.truncate(width * height * 3);
+            }
+            rgb
         };
 
         // Store reconstructed luma in DPB as u16
@@ -2203,8 +2239,8 @@ impl HevcDecoder {
         self.recon_cr = recon_cr;
 
         Ok(Some(crate::DecodedFrame {
-            width: w,
-            height: h,
+            width,
+            height,
             rgb8_data: rgb,
             timestamp_us: 0,
             keyframe: is_keyframe,

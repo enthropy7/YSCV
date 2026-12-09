@@ -353,10 +353,12 @@ pub struct Pps {
 
 /// Parses a PPS NAL unit (without the NAL header byte).
 pub fn parse_pps(nal_data: &[u8]) -> Result<Pps, VideoError> {
-    parse_pps_with_constraints(nal_data).map(|(pps, _)| pps)
+    parse_pps_with_constraints(nal_data).map(|(pps, ..)| pps)
 }
 
-pub(crate) fn parse_pps_with_constraints(nal_data: &[u8]) -> Result<(Pps, bool), VideoError> {
+pub(crate) fn parse_pps_with_constraints(
+    nal_data: &[u8],
+) -> Result<(Pps, bool, Option<i32>), VideoError> {
     if nal_data.is_empty() {
         return Err(VideoError::Truncated { what: "H.264 PPS" });
     }
@@ -433,13 +435,18 @@ pub(crate) fn parse_pps_with_constraints(nal_data: &[u8]) -> Result<(Pps, bool),
     // second_chroma_qp_index_offset) is present only when payload remains before
     // the rbsp_stop_one_bit — `bits_remaining() >= 1` would misread the stop bit
     // of a Baseline/Main PPS as a set transform_8x8_mode_flag.
-    let transform_8x8_mode_flag = if r.more_rbsp_data() {
-        r.read_bit().unwrap_or(0) == 1
+    let (transform_8x8_mode_flag, second_chroma_qp_index_offset) = if r.more_rbsp_data() {
+        let transform_8x8 = r.read_bit().unwrap_or(0) == 1;
+        // The VA-API path accepts the flat quantization matrices. A custom PPS
+        // matrix would have to be parsed using the active SPS chroma format.
+        let offset = match r.read_bit() {
+            Ok(0) => r.read_se().ok(),
+            _ => None,
+        };
+        (transform_8x8, offset)
     } else {
-        false
+        (false, Some(chroma_qp_index_offset))
     };
-    // Remaining high-profile fields (pic_scaling_matrix, second_chroma_qp_index_offset)
-    // are not needed for the current decode path.
 
     let pps = Pps {
         pps_id,
@@ -464,7 +471,11 @@ pub(crate) fn parse_pps_with_constraints(nal_data: &[u8]) -> Result<(Pps, bool),
         bottom_field_pic_order_present,
         redundant_pic_cnt_present_flag,
     };
-    Ok((pps, constrained_intra_pred_flag))
+    Ok((
+        pps,
+        constrained_intra_pred_flag,
+        second_chroma_qp_index_offset,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -696,13 +707,20 @@ pub(crate) fn parse_slice_header(
     parse_slice_header_with_marking(r, sps, pps, is_idr, is_reference).map(|(header, _)| header)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum H264RefMarking {
+    SlidingWindow,
+    Adaptive,
+    Unsupported,
+}
+
 pub(crate) fn parse_slice_header_with_marking(
     r: &mut BitstreamReader<'_>,
     sps: &Sps,
     pps: &Pps,
     is_idr: bool,
     is_reference: bool,
-) -> Result<(SliceHeader, bool), VideoError> {
+) -> Result<(SliceHeader, H264RefMarking), VideoError> {
     let first_mb_in_slice = r.read_ue()?;
     let slice_type = r.read_ue()?;
     let pps_id = r.read_ue()?;
@@ -825,14 +843,16 @@ pub(crate) fn parse_slice_header_with_marking(
     // streams use op 1 to explicitly retire a B reference after its mini-GOP,
     // so the sliding-window FIFO alone would keep the wrong DPB entries.
     let mut mmco: Vec<(u32, u32)> = Vec::new();
-    let mut explicit_marking = false;
+    let mut marking = H264RefMarking::SlidingWindow;
     if is_idr {
         let _no_output_of_prior_pics = r.read_bit()?;
-        explicit_marking = r.read_bit()? != 0;
+        if r.read_bit()? != 0 {
+            marking = H264RefMarking::Unsupported;
+        }
     } else if is_reference {
         let adaptive = r.read_bit()? == 1;
         if adaptive {
-            explicit_marking = true;
+            marking = H264RefMarking::Adaptive;
             loop {
                 let op = r.read_ue()?;
                 if op == 0 {
@@ -844,23 +864,31 @@ pub(crate) fn parse_slice_header_with_marking(
                         mmco.push((1, r.read_ue()?));
                     }
                     2 => {
+                        marking = H264RefMarking::Unsupported;
                         let _ = r.read_ue()?;
                     }
                     3 => {
+                        marking = H264RefMarking::Unsupported;
                         let _ = r.read_ue()?;
                         let _ = r.read_ue()?;
                     }
                     4 => {
+                        marking = H264RefMarking::Unsupported;
                         let _ = r.read_ue()?;
                     }
                     // 5: mark all reference pictures unused.
                     5 => {
+                        marking = H264RefMarking::Unsupported;
                         mmco.push((5, 0));
                     }
                     6 => {
+                        marking = H264RefMarking::Unsupported;
                         let _ = r.read_ue()?;
                     }
-                    _ => break,
+                    _ => {
+                        marking = H264RefMarking::Unsupported;
+                        break;
+                    }
                 }
                 if r.bits_remaining() < 4 {
                     break;
@@ -927,5 +955,5 @@ pub(crate) fn parse_slice_header_with_marking(
         ref_list_mods_l1,
         mmco,
     };
-    Ok((header, explicit_marking))
+    Ok((header, marking))
 }

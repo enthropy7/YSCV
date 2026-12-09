@@ -270,10 +270,10 @@ pub struct Mp4VideoReader {
     sample_table: Vec<(u64, u32)>,
     /// MP4 presentation timestamps, stored in sample (decode) order.
     sample_timestamps: Vec<u64>,
-    /// Earliest timestamp at or after each sample, present for reordered HEVC.
-    hevc_pending_timestamps: Vec<u64>,
-    /// Reconstructed HEVC frames waiting for earlier presentation timestamps.
-    hevc_frames: BTreeMap<(u64, usize), super::codec::DecodedFrame>,
+    /// Earliest timestamp at or after each sample, for decoders that output in decode order.
+    pending_timestamps: Vec<u64>,
+    /// Reconstructed frames waiting for earlier presentation timestamps.
+    pending_frames: BTreeMap<(u64, usize), super::codec::DecodedFrame>,
     /// NAL length size from avcC/hvcC (typically 4).
     nal_length_size: usize,
     /// Current sample index.
@@ -368,15 +368,11 @@ impl Mp4VideoReader {
         }
         let (detected_codec, config) = video_sample_config(track, description_index)?;
         let sample_timestamps = sample_timestamps(&moov_data, track, sample_table.len());
-        let mut hevc_pending_timestamps = Vec::new();
-        if detected_codec == Mp4Codec::Hevc && !sample_timestamps.is_sorted() {
-            hevc_pending_timestamps.clone_from(&sample_timestamps);
-            let mut earliest = u64::MAX;
-            for timestamp in hevc_pending_timestamps.iter_mut().rev() {
-                earliest = earliest.min(*timestamp);
-                *timestamp = earliest;
-            }
-        }
+        let pending_timestamps = if detected_codec == Mp4Codec::Hevc {
+            earliest_timestamps(&sample_timestamps)
+        } else {
+            Vec::new()
+        };
 
         let mut param_nals_h264 = Vec::new();
         let mut param_nals_hevc = Vec::new();
@@ -421,8 +417,8 @@ impl Mp4VideoReader {
             av1_config_obus: av1_config,
             sample_table,
             sample_timestamps,
-            hevc_pending_timestamps,
-            hevc_frames: BTreeMap::new(),
+            pending_timestamps,
+            pending_frames: BTreeMap::new(),
             nal_length_size,
             current_sample: 0,
             params_fed: false,
@@ -467,6 +463,10 @@ impl Mp4VideoReader {
 
             // Store init AU for streaming — samples are read one-at-a-time in next_frame
             reader.hw_init_au = Some(init_au);
+            if hw.backend() == super::hw_decode::HwBackend::Vaapi && reader.codec == Mp4Codec::H264
+            {
+                reader.pending_timestamps = earliest_timestamps(&reader.sample_timestamps);
+            }
             reader.decoder = Mp4Decoder::Hw(hw);
         }
         Ok(reader)
@@ -505,9 +505,18 @@ impl Mp4VideoReader {
     /// Decode the next frame. Reads one sample at a time from disk — O(1) memory.
     pub fn next_frame(&mut self) -> Result<Option<super::codec::DecodedFrame>, VideoError> {
         // HW decode path — streaming: read one sample from disk per call
-        if matches!(self.decoder, Mp4Decoder::Hw(_)) {
-            while self.hw_sample_idx < self.sample_table.len() {
+        if let Mp4Decoder::Hw(ref hw) = self.decoder {
+            let reorder = hw.backend() == super::hw_decode::HwBackend::Vaapi
+                && !self.pending_timestamps.is_empty();
+            loop {
+                if reorder && let Some(frame) = self.take_ready_frame(self.hw_sample_idx) {
+                    self.hw_has_output = true;
+                    return Ok(Some(frame));
+                }
                 let idx = self.hw_sample_idx;
+                if idx == self.sample_table.len() {
+                    break;
+                }
                 self.hw_sample_idx += 1;
                 let timestamp_us = self.sample_timestamps[idx];
 
@@ -531,6 +540,7 @@ impl Mp4VideoReader {
                     && let Mp4Decoder::Hw(ref mut hw) = self.decoder
                 {
                     match hw.decode(&au, timestamp_us) {
+                        Ok(Some(frame)) if reorder => self.queue_frame(frame, idx)?,
                         Ok(Some(frame)) => {
                             self.hw_has_output = true;
                             return Ok(Some(frame));
@@ -652,13 +662,8 @@ impl Mp4VideoReader {
 
     fn next_hevc_frame(&mut self) -> Result<Option<super::codec::DecodedFrame>, VideoError> {
         loop {
-            if let Some((&(timestamp, _), _)) = self.hevc_frames.first_key_value()
-                && self
-                    .hevc_pending_timestamps
-                    .get(self.current_sample)
-                    .is_none_or(|&earliest| timestamp <= earliest)
-            {
-                return Ok(self.hevc_frames.pop_first().map(|(_, frame)| frame));
+            if let Some(frame) = self.take_ready_frame(self.current_sample) {
+                return Ok(Some(frame));
             }
             let index = self.current_sample;
             if index == self.sample_table.len() {
@@ -672,20 +677,42 @@ impl Mp4VideoReader {
             for nal in parse_length_prefixed_nals(&sample, self.nal_length_size) {
                 if let Some(mut frame) = decoder.decode_nal(&nal)? {
                     frame.timestamp_us = self.sample_timestamps[index];
-                    if self.hevc_pending_timestamps.is_empty() {
+                    if self.pending_timestamps.is_empty() {
                         return Ok(Some(frame));
                     }
-                    // HEVC bounds the decoded picture buffer at 16 pictures.
-                    if self.hevc_frames.len() >= 16 {
-                        return Err(VideoError::Malformed {
-                            what: "MP4 HEVC presentation order",
-                        });
-                    }
-                    self.hevc_frames.insert((frame.timestamp_us, index), frame);
+                    self.queue_frame(frame, index)?;
                     break;
                 }
             }
         }
+    }
+
+    fn take_ready_frame(&mut self, next_sample: usize) -> Option<super::codec::DecodedFrame> {
+        let (&(timestamp, _), _) = self.pending_frames.first_key_value()?;
+        if self
+            .pending_timestamps
+            .get(next_sample)
+            .is_some_and(|&earliest| timestamp > earliest)
+        {
+            return None;
+        }
+        self.pending_frames.pop_first().map(|(_, frame)| frame)
+    }
+
+    fn queue_frame(
+        &mut self,
+        frame: super::codec::DecodedFrame,
+        index: usize,
+    ) -> Result<(), VideoError> {
+        // H.264 and HEVC bound the decoded picture buffer at 16 frames.
+        if self.pending_frames.len() >= 16 {
+            return Err(VideoError::Malformed {
+                what: "MP4 video presentation order",
+            });
+        }
+        self.pending_frames
+            .insert((frame.timestamp_us, index), frame);
+        Ok(())
     }
 
     /// Decode the next frame in luma-only mode (skip RGB conversion entirely).
@@ -711,7 +738,7 @@ impl Mp4VideoReader {
         self.params_fed = false;
         self.flushed = false;
         self.flush_queue.clear();
-        self.hevc_frames.clear();
+        self.pending_frames.clear();
         match self.codec {
             Mp4Codec::H264 => {
                 self.decoder = Mp4Decoder::H264(super::h264_decoder::H264Decoder::new());
@@ -819,6 +846,19 @@ fn timing_runs(data: &[u8]) -> impl Iterator<Item = (usize, [u8; 4])> + '_ {
             let count = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
             (count, [b[4], b[5], b[6], b[7]])
         })
+}
+
+fn earliest_timestamps(timestamps: &[u64]) -> Vec<u64> {
+    if timestamps.is_sorted() {
+        return Vec::new();
+    }
+    let mut pending = timestamps.to_vec();
+    let mut earliest = u64::MAX;
+    for timestamp in pending.iter_mut().rev() {
+        earliest = earliest.min(*timestamp);
+        *timestamp = earliest;
+    }
+    pending
 }
 
 fn sample_timestamps(moov: &[u8], track: &[u8], count: usize) -> Vec<u64> {

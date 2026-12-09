@@ -17,6 +17,25 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[test]
+fn hevc_applies_the_sps_conformance_window() -> Result<(), Box<dyn std::error::Error>> {
+    // testsrc2, 128x94 at 8 fps, two libx265 IDRs coded as 128x96.
+    let mut reader = Mp4VideoReader::open(&fixture("main_crop_128x94.mp4"))?;
+    for timestamp in [0, 125_000] {
+        let frame = reader.next_frame()?.ok_or("missing cropped HEVC frame")?;
+        assert_eq!((frame.width, frame.height), (128, 94));
+        assert_eq!(frame.timestamp_us, timestamp);
+        assert_eq!(frame.rgb8_data.len(), 128 * 94 * 3);
+    }
+    assert!(reader.next_frame()?.is_none());
+    reader.seek_start();
+    let frame = reader
+        .next_frame_luma_only()?
+        .ok_or("missing HEVC frame after seek")?;
+    assert_eq!((frame.width, frame.height), (128, 94));
+    Ok(())
+}
+
 fn assert_frame_dimensions(rgb_len: usize, width: usize, height: usize) {
     let expected = width * height * 3;
     assert_eq!(

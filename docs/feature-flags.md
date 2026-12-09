@@ -407,7 +407,7 @@ decode is always the fallback.
 | Flag | Platform | Codecs |
 |---|---|---|
 | `videotoolbox` | macOS / iOS | H.264, HEVC, ProRes |
-| `vaapi` | Linux | H.264 Constrained Baseline, progressive 8-bit 4:2:0 I/P with one short-term reference |
+| `vaapi` | Linux | H.264 Constrained Baseline, Main and High, progressive 8-bit 4:2:0 I/P/B with short-term references and flat scaling matrices |
 | `nvdec` | Linux / Windows + NVIDIA | H.264, HEVC, AV1 (Ampere+) |
 | `mediafoundation` | Windows | H.264, HEVC, AV1 (hardware-dependent) |
 

@@ -962,8 +962,8 @@ pub mod videotoolbox {
 pub mod vaapi {
     use super::super::h264_bitstream::BitstreamReader;
     use super::super::h264_params::{
-        Pps, Sps, parse_pps_with_constraints, parse_slice_header_with_marking, parse_sps,
-        remove_emulation_prevention,
+        H264RefMarking, Pps, SliceHeader, Sps, WeightEntry, parse_pps_with_constraints,
+        parse_slice_header_with_marking, parse_sps, remove_emulation_prevention,
     };
     use super::*;
     use std::ffi::c_void;
@@ -981,6 +981,8 @@ pub mod vaapi {
     type VAProfile = i32;
     type VAEntrypoint = i32;
 
+    const VA_PROFILE_H264_MAIN: VAProfile = 6;
+    const VA_PROFILE_H264_HIGH: VAProfile = 7;
     const VA_PROFILE_H264_CONSTRAINED_BASELINE: VAProfile = 13;
     const VA_ENTRYPOINT_VLD: VAEntrypoint = 1;
     const VA_STATUS_SUCCESS: VAStatus = 0;
@@ -1130,6 +1132,10 @@ pub mod vaapi {
             bottom_field_order_cnt: 0,
             reserved: [0; 4],
         };
+
+        fn poc(self) -> i32 {
+            self.top_field_order_cnt.min(self.bottom_field_order_cnt)
+        }
     }
 
     #[repr(C)]
@@ -1213,19 +1219,110 @@ pub mod vaapi {
     }
 
     const UNSUPPORTED_H264: VideoError = VideoError::Unavailable {
-        what: "VA-API H.264 requires progressive 8-bit 4:2:0 I/P with one short-term reference",
+        what: "VA-API H.264 requires progressive 8-bit 4:2:0 with short-term references and flat scaling matrices",
     };
 
-    /// VA-API decoder for progressive, single-reference H.264 Constrained Baseline.
+    fn h264_poc(
+        sps: &Sps,
+        header: &SliceHeader,
+        previous: Option<VAPictureH264>,
+        is_reference: bool,
+    ) -> Result<(i32, i32), VideoError> {
+        if sps.pic_order_cnt_type == 0 {
+            let max_lsb = 1i32 << sps.log2_max_pic_order_cnt_lsb;
+            let prev_poc = previous.map_or(0, |pic| pic.top_field_order_cnt);
+            let prev_lsb = prev_poc.rem_euclid(max_lsb);
+            let lsb = header.poc_lsb as i32;
+            let delta = if prev_lsb - lsb >= max_lsb / 2 {
+                lsb - prev_lsb + max_lsb
+            } else if lsb - prev_lsb > max_lsb / 2 {
+                lsb - prev_lsb - max_lsb
+            } else {
+                lsb - prev_lsb
+            };
+            let top = prev_poc.checked_add(delta).ok_or(UNSUPPORTED_H264)?;
+            let bottom = top
+                .checked_add(header.delta_poc_bottom)
+                .ok_or(UNSUPPORTED_H264)?;
+            Ok((top, bottom))
+        } else {
+            let max_frame_num = 1i64 << sps.log2_max_frame_num;
+            let frame_num_offset = previous.map_or(0, |pic| {
+                i64::from(pic.top_field_order_cnt).div_euclid(2 * max_frame_num) * max_frame_num
+                    + i64::from(pic.frame_idx > header.frame_num) * max_frame_num
+            });
+            let poc =
+                2 * (frame_num_offset + i64::from(header.frame_num)) - i64::from(!is_reference);
+            let poc = i32::try_from(poc).map_err(|_| UNSUPPORTED_H264)?;
+            Ok((poc, poc))
+        }
+    }
+
+    fn fill_reference_list(
+        target: &mut [VAPictureH264; 32],
+        mut list: Vec<VAPictureH264>,
+        dpb: &[VAPictureH264],
+        modifications: &[(u32, u32)],
+        len: usize,
+        frame_num: u32,
+        max_frame_num: u32,
+    ) -> Result<(), VideoError> {
+        let target = target.get_mut(..len).ok_or(UNSUPPORTED_H264)?;
+        let mut predicted = i64::from(frame_num);
+        let max_frame_num = i64::from(max_frame_num);
+        for (index, &(op, delta)) in modifications.iter().enumerate() {
+            let difference = i64::from(delta) + 1;
+            if op > 1 || index >= len || index > list.len() || difference > max_frame_num {
+                return Err(UNSUPPORTED_H264);
+            }
+            predicted = (predicted + if op == 0 { -difference } else { difference })
+                .rem_euclid(max_frame_num);
+            let picture = dpb
+                .iter()
+                .copied()
+                .find(|pic| i64::from(pic.frame_idx) == predicted)
+                .ok_or(UNSUPPORTED_H264)?;
+            list.insert(index, picture);
+            if let Some(duplicate) = list[index + 1..]
+                .iter()
+                .position(|pic| pic.picture_id == picture.picture_id)
+            {
+                list.remove(index + 1 + duplicate);
+            }
+        }
+        target.copy_from_slice(list.get(..len).ok_or(UNSUPPORTED_H264)?);
+        Ok(())
+    }
+
+    fn weights_to_va<const N: usize>(
+        entries: &[[WeightEntry; N]],
+        weights: &mut [[i16; N]],
+        offsets: &mut [[i16; N]],
+        denom: u32,
+    ) -> Result<u8, VideoError> {
+        let mut has_weight = false;
+        for ((entry, weight), offset) in entries.iter().zip(weights).zip(offsets) {
+            for ((entry, weight), offset) in entry.iter().zip(weight).zip(offset) {
+                *weight = i16::try_from(entry.weight).map_err(|_| UNSUPPORTED_H264)?;
+                *offset = i16::try_from(entry.offset).map_err(|_| UNSUPPORTED_H264)?;
+                has_weight |= entry.weight != 1 << denom || entry.offset != 0;
+            }
+        }
+        Ok(u8::from(has_weight))
+    }
+
+    /// VA-API decoder for progressive 8-bit H.264 I/P/B pictures.
+    /// Each decode call takes one Annex B access unit and returns its picture in decode order.
     pub struct VaapiDecoder {
         display: VADisplay,
         config: VAConfigID,
+        profile: VAProfile,
         context: VAContextID,
-        surfaces: [VASurfaceID; 2],
+        surfaces: Vec<VASurfaceID>,
         coded_size: (usize, usize),
         sps: Option<Sps>,
-        pps: Option<(Pps, bool)>,
-        reference: Option<VAPictureH264>,
+        pps: Option<(Pps, bool, i8)>,
+        references: Vec<VAPictureH264>,
         _render_node: File,
     }
 
@@ -1278,22 +1375,46 @@ pub mod vaapi {
             Ok(Self {
                 display,
                 config,
+                profile: VA_PROFILE_H264_CONSTRAINED_BASELINE,
                 context: VA_INVALID_ID,
-                surfaces: [VA_INVALID_ID; 2],
+                surfaces: Vec::new(),
                 coded_size: (0, 0),
                 sps: None,
                 pps: None,
-                reference: None,
+                references: Vec::new(),
                 _render_node: render_node,
             })
         }
 
-        fn create_surfaces(&mut self, width: usize, height: usize) -> Result<(), VideoError> {
-            let mut surfaces = [VA_INVALID_ID; 2];
+        fn create_surfaces(
+            &mut self,
+            profile: VAProfile,
+            width: usize,
+            height: usize,
+            surface_count: usize,
+        ) -> Result<(), VideoError> {
+            let mut surfaces = vec![VA_INVALID_ID; surface_count];
             let mut context = VA_INVALID_ID;
-            // SAFETY: display/config are owned by self, surfaces has two
-            // entries, and any surfaces created on failure are destroyed.
+            // SAFETY: display/config are owned by self, surfaces has
+            // surface_count entries, and surfaces are destroyed on failure.
             unsafe {
+                if self.profile != profile {
+                    let mut config = VA_INVALID_ID;
+                    va_status(
+                        vaCreateConfig(
+                            self.display,
+                            profile,
+                            VA_ENTRYPOINT_VLD,
+                            ptr::null(),
+                            0,
+                            &mut config,
+                        ),
+                        "vaCreateConfig",
+                    )?;
+                    vaDestroyConfig(self.display, self.config);
+                    self.config = config;
+                    self.profile = profile;
+                }
                 va_status(
                     vaCreateSurfaces(
                         self.display,
@@ -1481,30 +1602,38 @@ pub mod vaapi {
                 match nal.nal_type {
                     crate::NalUnitType::Sps => {
                         let sps = parse_sps(&nal.data[1..])?;
-                        if sps.profile_idc != 66
-                            || nal.data.get(2).is_none_or(|flags| flags & 0x40 == 0)
+                        let supported_profile = matches!(sps.profile_idc, 77 | 100)
+                            || (sps.profile_idc == 66
+                                && nal.data.get(2).is_some_and(|flags| flags & 0x40 != 0));
+                        if !supported_profile
                             || !sps.frame_mbs_only_flag
                             || sps.chroma_format_idc != 1
-                            || sps.pic_order_cnt_type != 2
-                            || sps.max_num_ref_frames > 1
+                            || sps.bit_depth_luma != 8
+                            || sps.bit_depth_chroma != 8
+                            || !matches!(sps.pic_order_cnt_type, 0 | 2)
+                            || sps.max_num_ref_frames > 16
                             || sps.frame_crop_left != 0
                             || sps.frame_crop_top != 0
+                            || sps.scaling_list_4x4.iter().flatten().any(|&v| v != 16)
+                            || sps.scaling_list_8x8.iter().flatten().any(|&v| v != 16)
                         {
                             return Err(UNSUPPORTED_H264);
                         }
                         self.sps = Some(sps);
                     }
                     crate::NalUnitType::Pps => {
-                        let (pps, constrained) = parse_pps_with_constraints(&nal.data[1..])?;
-                        if pps.entropy_coding_mode_flag
-                            || pps.num_slice_groups != 1
-                            || pps.weighted_pred_flag
-                            || pps.weighted_bipred_idc != 0
-                            || pps.transform_8x8_mode_flag
+                        let (pps, constrained, second_chroma_qp_offset) =
+                            parse_pps_with_constraints(&nal.data[1..])?;
+                        let second_chroma_qp_offset = second_chroma_qp_offset
+                            .filter(|offset| (-12..=12).contains(offset))
+                            .ok_or(UNSUPPORTED_H264)?;
+                        if pps.num_slice_groups != 1
+                            || pps.weighted_bipred_idc > 2
+                            || !(-12..=12).contains(&pps.chroma_qp_index_offset)
                         {
                             return Err(UNSUPPORTED_H264);
                         }
-                        self.pps = Some((pps, constrained));
+                        self.pps = Some((pps, constrained, second_chroma_qp_offset as i8));
                     }
                     crate::NalUnitType::Idr | crate::NalUnitType::Slice => slices.push(nal),
                     crate::NalUnitType::SliceA
@@ -1522,9 +1651,10 @@ pub mod vaapi {
             let sps = self.sps.as_ref().ok_or(VideoError::Missing {
                 what: "H.264 SPS before slice",
             })?;
-            let (pps, constrained) = self.pps.as_ref().ok_or(VideoError::Missing {
-                what: "H.264 PPS before slice",
-            })?;
+            let (pps, constrained, second_chroma_qp_offset) =
+                self.pps.as_ref().ok_or(VideoError::Missing {
+                    what: "H.264 PPS before slice",
+                })?;
             let (coded_width, coded_height) = (sps.width(), sps.height());
             let (width, height) = (sps.cropped_width(), sps.cropped_height());
             if coded_width > 8192
@@ -1537,38 +1667,50 @@ pub mod vaapi {
             }
             let is_idr = first.nal_type == crate::NalUnitType::Idr;
             let is_reference = first.nal_ref_idc != 0;
-            let reference = if is_idr { None } else { self.reference };
+            let dpb = if is_idr {
+                &[][..]
+            } else {
+                self.references.as_slice()
+            };
+            let max_frame_num = 1u32 << sps.log2_max_frame_num;
+            let max_refs = (sps.max_num_ref_frames as usize).max(1);
             let mut parameters = Vec::with_capacity(slices.len());
-            let mut frame_num = 0;
-            for (index, nal) in slices.iter().enumerate() {
+            let mut picture_header: Option<(SliceHeader, H264RefMarking)> = None;
+            let mut field_order = (0, 0);
+            for nal in &slices {
                 let rbsp = remove_emulation_prevention(&nal.data[1..]);
                 let mut reader = BitstreamReader::new(&rbsp);
-                let (header, explicit_marking) =
+                let (header, marking) =
                     parse_slice_header_with_marking(&mut reader, sps, pps, is_idr, is_reference)?;
-                if index == 0 {
-                    frame_num = header.frame_num;
-                }
                 let slice_type = header.slice_type % 5;
-                let predict = slice_type == 0;
-                let num_refs = header
-                    .num_ref_idx_l0_active
-                    .unwrap_or(pps.num_ref_idx_l0_default_active);
-                if header.frame_num != frame_num
-                    || nal.nal_type != first.nal_type
+                if nal.nal_type != first.nal_type
                     || (nal.nal_ref_idc != 0) != is_reference
                     || header.pps_id != pps.pps_id
                     || header.slice_type > 9
-                    || (!predict && slice_type != 2)
-                    || explicit_marking
-                    || !header.ref_list_mods_l0.is_empty()
-                    || (predict && (reference.is_none() || num_refs != 1))
-                    || (index == 0 && header.first_mb_in_slice != 0)
+                    || slice_type > 2
+                    || (is_idr && (slice_type != 2 || !is_reference))
+                    || marking == H264RefMarking::Unsupported
                     || header.first_mb_in_slice
                         >= sps.pic_width_in_mbs * sps.pic_height_in_map_units
                     || !(0..=51).contains(&header.qp)
                     || header.disable_deblocking_filter_idc > 2
                 {
                     return Err(UNSUPPORTED_H264);
+                }
+                if let Some((first, first_marking)) = &picture_header {
+                    if header.frame_num != first.frame_num
+                        || header.poc_lsb != first.poc_lsb
+                        || header.delta_poc_bottom != first.delta_poc_bottom
+                        || header.mmco != first.mmco
+                        || marking != *first_marking
+                    {
+                        return Err(UNSUPPORTED_H264);
+                    }
+                } else {
+                    if header.first_mb_in_slice != 0 {
+                        return Err(UNSUPPORTED_H264);
+                    }
+                    field_order = h264_poc(sps, &header, dpb.first().copied(), is_reference)?;
                 }
                 // SAFETY: the C slice parameter contains only integers and arrays.
                 let mut parameter: VASliceParameterBufferH264 = unsafe { std::mem::zeroed() };
@@ -1579,6 +1721,8 @@ pub mod vaapi {
                 parameter.first_mb_in_slice =
                     u16::try_from(header.first_mb_in_slice).map_err(|_| UNSUPPORTED_H264)?;
                 parameter.slice_type = slice_type as u8;
+                parameter.direct_spatial_mv_pred_flag = u8::from(header.direct_spatial_mv_pred);
+                parameter.cabac_init_idc = header.cabac_init_idc;
                 parameter.slice_qp_delta =
                     i8::try_from(header.qp - pps.pic_init_qp).map_err(|_| UNSUPPORTED_H264)?;
                 parameter.disable_deblocking_filter_idc =
@@ -1587,50 +1731,154 @@ pub mod vaapi {
                 parameter.slice_beta_offset_div2 = (header.beta_offset / 2) as i8;
                 parameter.ref_pic_list0 = [VAPictureH264::INVALID; 32];
                 parameter.ref_pic_list1 = [VAPictureH264::INVALID; 32];
-                if predict && let Some(reference) = reference {
-                    parameter.ref_pic_list0[0] = reference;
+                if slice_type < 2 {
+                    let mut list0 = dpb.to_vec();
+                    if slice_type == 1 {
+                        let poc = field_order.0.min(field_order.1);
+                        list0.sort_unstable_by_key(|pic| {
+                            let reference_poc = pic.poc();
+                            (
+                                reference_poc >= poc,
+                                i64::from(reference_poc).abs_diff(i64::from(poc)),
+                            )
+                        });
+                        let mut list1 = list0.clone();
+                        let split = list1.partition_point(|pic| pic.poc() < poc);
+                        list1.rotate_left(split);
+                        if list1.len() > 1 && (split == 0 || split == list1.len()) {
+                            list1.swap(0, 1);
+                        }
+                        let count = header
+                            .num_ref_idx_l1_active
+                            .unwrap_or(pps.num_ref_idx_l1_default_active);
+                        if !(1..=32).contains(&count) {
+                            return Err(UNSUPPORTED_H264);
+                        }
+                        parameter.num_ref_idx_l1_active_minus1 = (count - 1) as u8;
+                        fill_reference_list(
+                            &mut parameter.ref_pic_list1,
+                            list1,
+                            dpb,
+                            &header.ref_list_mods_l1,
+                            count as usize,
+                            header.frame_num,
+                            max_frame_num,
+                        )?;
+                    }
+                    let count = header
+                        .num_ref_idx_l0_active
+                        .unwrap_or(pps.num_ref_idx_l0_default_active);
+                    if !(1..=32).contains(&count) {
+                        return Err(UNSUPPORTED_H264);
+                    }
+                    parameter.num_ref_idx_l0_active_minus1 = (count - 1) as u8;
+                    fill_reference_list(
+                        &mut parameter.ref_pic_list0,
+                        list0,
+                        dpb,
+                        &header.ref_list_mods_l0,
+                        count as usize,
+                        header.frame_num,
+                        max_frame_num,
+                    )?;
+                }
+                if let Some(weights) = &header.weight_table {
+                    parameter.luma_log2_weight_denom = weights.luma_log2_denom as u8;
+                    parameter.chroma_log2_weight_denom = weights.chroma_log2_denom as u8;
+                    parameter.luma_weight_l0_flag = weights_to_va(
+                        weights.luma_l0.as_chunks::<1>().0,
+                        parameter.luma_weight_l0.as_chunks_mut::<1>().0,
+                        parameter.luma_offset_l0.as_chunks_mut::<1>().0,
+                        weights.luma_log2_denom,
+                    )?;
+                    parameter.luma_weight_l1_flag = weights_to_va(
+                        weights.luma_l1.as_chunks::<1>().0,
+                        parameter.luma_weight_l1.as_chunks_mut::<1>().0,
+                        parameter.luma_offset_l1.as_chunks_mut::<1>().0,
+                        weights.luma_log2_denom,
+                    )?;
+                    parameter.chroma_weight_l0_flag = weights_to_va(
+                        &weights.chroma_l0,
+                        &mut parameter.chroma_weight_l0,
+                        &mut parameter.chroma_offset_l0,
+                        weights.chroma_log2_denom,
+                    )?;
+                    parameter.chroma_weight_l1_flag = weights_to_va(
+                        &weights.chroma_l1,
+                        &mut parameter.chroma_weight_l1,
+                        &mut parameter.chroma_offset_l1,
+                        weights.chroma_log2_denom,
+                    )?;
                 }
                 parameters.push(parameter);
+                if picture_header.is_none() {
+                    picture_header = Some((header, marking));
+                }
             }
 
+            let (header, marking) = picture_header.ok_or(UNSUPPORTED_H264)?;
+            let frame_num = header.frame_num;
+            let mut references = [VAPictureH264::INVALID; 16];
+            references[..dpb.len()].copy_from_slice(dpb);
+            let mut next_dpb = dpb.to_vec();
+            if is_reference && marking == H264RefMarking::Adaptive {
+                for (_, difference) in header.mmco {
+                    if difference >= max_frame_num {
+                        return Err(UNSUPPORTED_H264);
+                    }
+                    let target = (frame_num + max_frame_num - difference - 1) % max_frame_num;
+                    let index = next_dpb
+                        .iter()
+                        .position(|pic| pic.frame_idx == target)
+                        .ok_or(UNSUPPORTED_H264)?;
+                    next_dpb.remove(index);
+                }
+                if next_dpb.len() >= max_refs {
+                    return Err(UNSUPPORTED_H264);
+                }
+            }
+            let profile = match sps.profile_idc {
+                77 => VA_PROFILE_H264_MAIN,
+                100 => VA_PROFILE_H264_HIGH,
+                _ => VA_PROFILE_H264_CONSTRAINED_BASELINE,
+            };
             let seq_fields = 1
                 | (1 << 4)
                 | (u32::from(sps.direct_8x8_inference) << 6)
-                | (1 << 7)
+                | (u32::from(sps.level_idc >= 31) << 7)
                 | ((sps.log2_max_frame_num - 4) << 8)
-                | (2 << 12);
-            let pic_fields = (u32::from(*constrained) << 6)
+                | (sps.pic_order_cnt_type << 12)
+                | (sps.log2_max_pic_order_cnt_lsb.saturating_sub(4) << 14);
+            let pic_fields = u32::from(pps.entropy_coding_mode_flag)
+                | (u32::from(pps.weighted_pred_flag) << 1)
+                | (pps.weighted_bipred_idc << 2)
+                | (u32::from(pps.transform_8x8_mode_flag) << 4)
+                | (u32::from(*constrained) << 6)
                 | (u32::from(pps.bottom_field_pic_order_present) << 7)
                 | (u32::from(pps.deblocking_filter_control_present_flag) << 8)
                 | (u32::from(pps.redundant_pic_cnt_present_flag) << 9)
                 | (u32::from(is_reference) << 10);
             let num_ref_frames = sps.max_num_ref_frames as u8;
-            let max_frame_num = 1i32 << sps.log2_max_frame_num;
             let pic_init_qp_minus26 =
                 i8::try_from(pps.pic_init_qp - 26).map_err(|_| UNSUPPORTED_H264)?;
             let chroma_qp_index_offset =
                 i8::try_from(pps.chroma_qp_index_offset).map_err(|_| UNSUPPORTED_H264)?;
+            let second_chroma_qp_index_offset = *second_chroma_qp_offset;
             if self.context == VA_INVALID_ID {
-                self.create_surfaces(coded_width, coded_height)?;
-            } else if self.coded_size != (coded_width, coded_height) {
+                self.create_surfaces(profile, coded_width, coded_height, max_refs + 1)?;
+            } else if self.coded_size != (coded_width, coded_height)
+                || self.profile != profile
+                || self.surfaces.len() <= max_refs
+            {
                 return Err(UNSUPPORTED_H264);
             }
 
-            let surface = self.surfaces
-                [usize::from(reference.is_some_and(|r| r.picture_id == self.surfaces[0]))];
-            let frame_num_offset = reference.map_or(0, |r| {
-                r.top_field_order_cnt / (2 * max_frame_num) * max_frame_num
-                    + if r.frame_idx > frame_num {
-                        max_frame_num
-                    } else {
-                        0
-                    }
-            });
-            let poc = frame_num_offset
-                .checked_add(frame_num as i32)
-                .and_then(|frame| frame.checked_mul(2))
-                .ok_or(UNSUPPORTED_H264)?
-                - i32::from(!is_reference);
+            let surface = self
+                .surfaces
+                .iter()
+                .copied()
+                .find(|&surface| references.iter().all(|pic| pic.picture_id != surface))
+                .ok_or(UNSUPPORTED_H264)?;
             let current = VAPictureH264 {
                 picture_id: surface,
                 frame_idx: frame_num,
@@ -1639,14 +1887,10 @@ pub mod vaapi {
                 } else {
                     0
                 },
-                top_field_order_cnt: poc,
-                bottom_field_order_cnt: poc,
+                top_field_order_cnt: field_order.0,
+                bottom_field_order_cnt: field_order.1,
                 reserved: [0; 4],
             };
-            let mut references = [VAPictureH264::INVALID; 16];
-            if let Some(reference) = reference {
-                references[0] = reference;
-            }
             let picture = VAPictureParameterBufferH264 {
                 current,
                 references,
@@ -1662,7 +1906,7 @@ pub mod vaapi {
                 pic_init_qp_minus26,
                 pic_init_qs_minus26: 0,
                 chroma_qp_index_offset,
-                second_chroma_qp_index_offset: chroma_qp_index_offset,
+                second_chroma_qp_index_offset,
                 pic_fields,
                 frame_num: frame_num as u16,
                 reserved: [0; 8],
@@ -1709,7 +1953,9 @@ pub mod vaapi {
 
             let rgb = self.read_pixels(surface, width, height)?;
             if is_reference {
-                self.reference = Some(current);
+                next_dpb.insert(0, current);
+                next_dpb.truncate(max_refs);
+                self.references = next_dpb;
             }
             Ok(Some(DecodedFrame {
                 width,
