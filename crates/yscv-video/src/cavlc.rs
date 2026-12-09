@@ -188,7 +188,7 @@ pub struct CavlcResult {
 
 // coeff_token, categories: 0 => 0<=nC<2, 1 => 2<=nC<4, 2 => 4<=nC<8, 3 => nC>=8.
 #[rustfmt::skip]
-const COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
+pub(crate) const COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
     [
          1, 0, 0, 0,
          6, 2, 0, 0,     8, 6, 3, 0,     9, 8, 7, 5,    10, 9, 8, 6,
@@ -220,7 +220,7 @@ const COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
 ];
 
 #[rustfmt::skip]
-const COEFF_TOKEN_BITS: [[u8; 68]; 4] = [
+pub(crate) const COEFF_TOKEN_BITS: [[u8; 68]; 4] = [
     [
          1, 0, 0, 0,
          5, 1, 0, 0,     7, 4, 1, 0,     7, 6, 5, 3,     7, 6, 5, 3,
@@ -253,17 +253,17 @@ const COEFF_TOKEN_BITS: [[u8; 68]; 4] = [
 
 // chroma DC coeff_token (ChromaArrayType == 1): indexed [TotalCoeff*4 + T1], TC 0..4.
 #[rustfmt::skip]
-const CHROMA_DC_COEFF_TOKEN_LEN: [u8; 20] = [
+pub(crate) const CHROMA_DC_COEFF_TOKEN_LEN: [u8; 20] = [
     2, 0, 0, 0,  6, 1, 0, 0,  6, 6, 3, 0,  6, 7, 7, 6,  6, 8, 8, 7,
 ];
 #[rustfmt::skip]
-const CHROMA_DC_COEFF_TOKEN_BITS: [u8; 20] = [
+pub(crate) const CHROMA_DC_COEFF_TOKEN_BITS: [u8; 20] = [
     1, 0, 0, 0,  7, 1, 0, 0,  4, 6, 1, 0,  3, 3, 2, 5,  2, 3, 2, 0,
 ];
 
 // total_zeros for 4x4 blocks (Table 9-7), indexed [TotalCoeff-1][total_zeros].
 #[rustfmt::skip]
-const TOTAL_ZEROS_LEN: [[u8; 16]; 15] = [
+pub(crate) const TOTAL_ZEROS_LEN: [[u8; 16]; 15] = [
     [1,3,3,4,4,5,5,6,6,7,7,8,8,9,9,9],
     [3,3,3,3,3,4,4,4,4,5,5,6,6,6,6,0],
     [4,3,3,3,4,4,3,3,4,5,5,6,5,6,0,0],
@@ -281,7 +281,7 @@ const TOTAL_ZEROS_LEN: [[u8; 16]; 15] = [
     [1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
 ];
 #[rustfmt::skip]
-const TOTAL_ZEROS_BITS: [[u8; 16]; 15] = [
+pub(crate) const TOTAL_ZEROS_BITS: [[u8; 16]; 15] = [
     [1,3,2,3,2,3,2,3,2,3,2,3,2,3,2,1],
     [7,6,5,4,3,5,4,3,2,3,2,3,2,1,0,0],
     [5,7,6,5,4,3,4,3,2,3,2,1,1,0,0,0],
@@ -301,13 +301,13 @@ const TOTAL_ZEROS_BITS: [[u8; 16]; 15] = [
 
 // total_zeros for chroma DC 2x2 (Table 9-9(a)), indexed [TotalCoeff-1][total_zeros].
 #[rustfmt::skip]
-const CHROMA_DC_TOTAL_ZEROS_LEN: [[u8; 4]; 3] = [
+pub(crate) const CHROMA_DC_TOTAL_ZEROS_LEN: [[u8; 4]; 3] = [
     [1,2,3,3],
     [1,2,2,0],
     [1,1,0,0],
 ];
 #[rustfmt::skip]
-const CHROMA_DC_TOTAL_ZEROS_BITS: [[u8; 4]; 3] = [
+pub(crate) const CHROMA_DC_TOTAL_ZEROS_BITS: [[u8; 4]; 3] = [
     [1,1,1,0],
     [1,1,0,0],
     [1,0,0,0],
@@ -315,7 +315,7 @@ const CHROMA_DC_TOTAL_ZEROS_BITS: [[u8; 4]; 3] = [
 
 // run_before (Table 9-10), indexed [min(zerosLeft,7)-1][run_before].
 #[rustfmt::skip]
-const RUN_LEN: [[u8; 16]; 7] = [
+pub(crate) const RUN_LEN: [[u8; 16]; 7] = [
     [1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
     [1,2,2,0,0,0,0,0,0,0,0,0,0,0,0,0],
     [2,2,2,2,0,0,0,0,0,0,0,0,0,0,0,0],
@@ -325,7 +325,7 @@ const RUN_LEN: [[u8; 16]; 7] = [
     [3,3,3,3,3,3,3,4,5,6,7,8,9,10,11,0],
 ];
 #[rustfmt::skip]
-const RUN_BITS: [[u8; 16]; 7] = [
+pub(crate) const RUN_BITS: [[u8; 16]; 7] = [
     [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
     [1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
     [3,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0],

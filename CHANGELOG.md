@@ -72,6 +72,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Video compatibility.** MP4 readers preserve sample presentation timestamps
+  through H.264 frame reordering and end-of-stream flush. MKV demuxing indexes
+  only the selected video track, including in files with AAC audio.
+- **H.264 High 10.** The software decoder reports an error for streams above
+  8 bits per component.
+- **MJPEG and H.264 encoding.** MJPEG uses the JPEG inverse transform and packed
+  component strides. The H.264 encoder shares the complete CAVLC tables with the
+  decoder and writes compliant DC prediction modes and residual scan order.
+- **NVDEC initialization and output.** CUDA decoder and mapping structures use
+  the native SDK layout. NVDEC accepts NV12 and P016, carries display timestamps
+  through the output queue, and flushes delayed MP4 frames. The MP4 reader can
+  restart on software if a hardware backend fails before its first frame.
+
 - **Softmax Collapse in `log_softmax` and in the autograd softmax gradients.**
   The denominator included the argmax's `exp(0) == 1`, which rounds the non-max
   mass away once the logit margin passes ~16.6 in f32: `log_softmax(z_max)`

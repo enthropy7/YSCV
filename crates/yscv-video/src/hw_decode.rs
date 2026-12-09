@@ -1100,6 +1100,16 @@ pub mod vaapi {
 
     impl VaapiDecoder {
         pub fn new(codec: VideoCodec) -> Result<Self, VideoError> {
+            let profile = match codec {
+                VideoCodec::H264 => VA_PROFILE_H264_HIGH,
+                VideoCodec::H265 => VA_PROFILE_HEVC_MAIN,
+                _ => {
+                    return Err(VideoError::UnsupportedCodec {
+                        backend: HwBackend::Vaapi,
+                        codec,
+                    });
+                }
+            };
             // Try to open DRM render node
             // SAFETY: (category 1) path is a null-terminated static byte string.
             let fd = unsafe { libc_open(c"/dev/dri/renderD128".as_ptr(), 2) };
@@ -1156,17 +1166,6 @@ pub mod vaapi {
                         sw_fallback: Some(sw),
                     });
                 }
-
-                let profile = match codec {
-                    VideoCodec::H264 => VA_PROFILE_H264_HIGH,
-                    VideoCodec::H265 => VA_PROFILE_HEVC_MAIN,
-                    _ => {
-                        return Err(VideoError::UnsupportedCodec {
-                            backend: HwBackend::Vaapi,
-                            codec,
-                        });
-                    }
-                };
 
                 let mut config_id: VAConfigID = 0;
                 let status = vaCreateConfig(
@@ -1562,7 +1561,8 @@ pub mod vaapi {
 )]
 pub mod nvdec {
     use super::*;
-    use std::ffi::c_void;
+    use std::collections::VecDeque;
+    use std::ffi::{c_ulong, c_void};
     use std::ptr;
 
     type CUresult = i32;
@@ -1574,7 +1574,9 @@ pub mod nvdec {
     const CUDA_SUCCESS: CUresult = 0;
     const cudaVideoCodec_H264: i32 = 4;
     const cudaVideoCodec_HEVC: i32 = 8;
+    const cudaVideoCodec_AV1: i32 = 11;
     const cudaVideoSurfaceFormat_NV12: i32 = 0;
+    const cudaVideoSurfaceFormat_P016: i32 = 1;
     const cudaVideoChromaFormat_420: i32 = 1;
 
     // NVDEC parser callback types
@@ -1609,8 +1611,12 @@ pub mod nvdec {
         min_num_decode_surfaces: u8,
         coded_width: u32,
         coded_height: u32,
-        // ... more fields, we only need width/height
-        _pad: [u8; 256], // padding for remaining fields
+        display_area: [i32; 4],
+        chroma_format: i32,
+        bitrate: u32,
+        display_aspect_ratio: [i32; 2],
+        video_signal_description: [u8; 4],
+        seqhdr_data_length: u32,
     }
 
     #[repr(C)]
@@ -1624,35 +1630,37 @@ pub mod nvdec {
 
     #[repr(C)]
     struct CUVIDSOURCEDATAPACKET {
-        flags: u64,
-        payload_size: u64,
+        flags: c_ulong,
+        payload_size: c_ulong,
         payload: *const u8,
         timestamp: i64,
     }
 
+    // Field order and native C unsigned long widths follow the NVDEC SDK.
     #[repr(C)]
     struct CUVIDDECODECREATEINFO {
-        code_type: i32,
+        width: c_ulong,
+        height: c_ulong,
+        num_decode_surfaces: c_ulong,
+        codec: i32,
         chroma_format: i32,
+        creation_flags: c_ulong,
+        bit_depth_minus8: c_ulong,
+        intra_decode_only: c_ulong,
+        max_width: c_ulong,
+        max_height: c_ulong,
+        reserved1: c_ulong,
+        display_area: [i16; 4],
         output_format: i32,
-        bit_depth_minus8: u32,
-        ull_intra_decode_only: u32,
-        reserved1: [u32; 3],
-        display_area_left: i16,
-        display_area_top: i16,
-        display_area_right: i16,
-        display_area_bottom: i16,
-        ul_width: u32,
-        ul_height: u32,
-        ul_max_width: u32,
-        ul_max_height: u32,
-        ul_target_width: u32,
-        ul_target_height: u32,
-        ul_num_decode_surfaces: u32,
-        ul_num_output_surfaces: u32,
-        de_interlace_mode: i32,
+        deinterlace_mode: i32,
+        target_width: c_ulong,
+        target_height: c_ulong,
+        num_output_surfaces: c_ulong,
         video_lock: *mut c_void,
-        _pad: [u8; 128],
+        target_rect: [i16; 4],
+        histogram: c_ulong,
+        decode_features: c_ulong,
+        reserved2: [c_ulong; 3],
     }
 
     #[repr(C)]
@@ -1670,7 +1678,9 @@ pub mod nvdec {
         raw_output_pitch: u32,
         reserved1: u32,
         output_stream: *mut c_void,
-        reserved: [u32; 16],
+        reserved: [u32; 46],
+        histogram_dptr: *mut u64,
+        proc_ext: *mut c_void,
     }
 
     #[link(name = "cuda")]
@@ -1710,7 +1720,8 @@ pub mod nvdec {
         decoder: CUvideodecoder,
         width: u32,
         height: u32,
-        frames: Vec<DecodedFrame>,
+        bit_depth: u8,
+        frames: VecDeque<DecodedFrame>,
         decoder_created: bool,
         /// Callback error propagation: set inside parser callbacks, checked after parse.
         last_error: Option<VideoError>,
@@ -1721,35 +1732,70 @@ pub mod nvdec {
     // lifetime; fmt is provided by the NVDEC parser and valid for the call duration.
     unsafe extern "C" fn sequence_callback(user_data: *mut c_void, fmt: *mut CUVIDEOFORMAT) -> i32 {
         let state = &mut *(user_data as *mut NvdecState);
-        state.width = (*fmt).coded_width;
-        state.height = (*fmt).coded_height;
-
-        if !state.decoder_created {
-            let mut create_info: CUVIDDECODECREATEINFO = std::mem::zeroed();
-            create_info.code_type = (*fmt).codec;
-            create_info.chroma_format = cudaVideoChromaFormat_420;
-            create_info.output_format = cudaVideoSurfaceFormat_NV12;
-            create_info.ul_width = state.width;
-            create_info.ul_height = state.height;
-            create_info.ul_max_width = state.width;
-            create_info.ul_max_height = state.height;
-            create_info.ul_target_width = state.width;
-            create_info.ul_target_height = state.height;
-            create_info.ul_num_decode_surfaces = 20;
-            create_info.ul_num_output_surfaces = 2;
-
-            let status = cuvidCreateDecoder(&mut state.decoder, &mut create_info);
-            if status == CUDA_SUCCESS {
-                state.decoder_created = true;
-            } else {
-                state.last_error = Some(VideoError::HwDecode {
-                    backend: HwBackend::Nvdec,
-                    op: "cuvidCreateDecoder",
-                    status,
-                });
-            }
+        let fmt = &*fmt;
+        let [left, top, right, bottom] = fmt.display_area;
+        let width = right.saturating_sub(left) as u32;
+        let height = bottom.saturating_sub(top) as u32;
+        let bit_depth = 8u8.saturating_add(fmt.bit_depth_luma_minus8);
+        if fmt.chroma_format != cudaVideoChromaFormat_420
+            || !matches!(bit_depth, 8 | 10 | 12)
+            || !(0..right).contains(&left)
+            || !(0..bottom).contains(&top)
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+            || right > fmt.coded_width as i32
+            || bottom > fmt.coded_height as i32
+            || right > i16::MAX as i32
+            || bottom > i16::MAX as i32
+        {
+            state.last_error = Some(VideoError::Malformed {
+                what: "unsupported NVDEC display or surface format",
+            });
+            return 0;
         }
-        (*fmt).min_num_decode_surfaces as i32
+        if state.decoder_created {
+            if (state.width, state.height, state.bit_depth) != (width, height, bit_depth) {
+                state.last_error = Some(VideoError::Malformed {
+                    what: "NVDEC midstream format change",
+                });
+                return 0;
+            }
+            return i32::from(fmt.min_num_decode_surfaces);
+        }
+
+        let mut info: CUVIDDECODECREATEINFO = std::mem::zeroed();
+        info.codec = fmt.codec;
+        info.chroma_format = fmt.chroma_format;
+        info.bit_depth_minus8 = fmt.bit_depth_luma_minus8.into();
+        info.output_format = if bit_depth == 8 {
+            cudaVideoSurfaceFormat_NV12
+        } else {
+            cudaVideoSurfaceFormat_P016
+        };
+        info.display_area = fmt.display_area.map(|coordinate| coordinate as i16);
+        info.width = fmt.coded_width.into();
+        info.height = fmt.coded_height.into();
+        info.max_width = info.width;
+        info.max_height = info.height;
+        info.target_width = width.into();
+        info.target_height = height.into();
+        info.num_decode_surfaces = fmt.min_num_decode_surfaces.into();
+        info.num_output_surfaces = 2;
+
+        let status = cuvidCreateDecoder(&mut state.decoder, &mut info);
+        if status != CUDA_SUCCESS {
+            state.last_error = Some(VideoError::HwDecode {
+                backend: HwBackend::Nvdec,
+                op: "cuvidCreateDecoder",
+                status,
+            });
+            return 0;
+        }
+        state.decoder_created = true;
+        state.width = width;
+        state.height = height;
+        state.bit_depth = bit_depth;
+        i32::from(fmt.min_num_decode_surfaces)
     }
 
     // SAFETY: (category 2) user_data is a valid NvdecState pointer; pic_params
@@ -1815,40 +1861,55 @@ pub mod nvdec {
         let w = state.width as usize;
         let h = state.height as usize;
         let p = pitch as usize;
+        let bytes_per_sample = if state.bit_depth == 8 { 1 } else { 2 };
+        if p < w * bytes_per_sample || !p.is_multiple_of(bytes_per_sample) {
+            cuvidUnmapVideoFrame64(state.decoder, dev_ptr);
+            state.last_error = Some(VideoError::Malformed {
+                what: "NVDEC surface pitch",
+            });
+            return 0;
+        }
 
-        // Copy NV12 from GPU: Y plane + UV plane
+        // Copy the semiplanar output from the device and reduce P016 to RGB8.
         let y_size = p * h;
         let uv_size = p * (h / 2);
-        let mut nv12 = vec![0u8; y_size + uv_size];
-        cuMemcpyDtoH_v2(nv12.as_mut_ptr() as *mut c_void, dev_ptr, y_size + uv_size);
+        let mut surface = vec![0u8; y_size + uv_size];
+        let status = cuMemcpyDtoH_v2(surface.as_mut_ptr().cast(), dev_ptr, surface.len());
         cuvidUnmapVideoFrame64(state.decoder, dev_ptr);
-
-        // NV12 → YUV420 planar → RGB
-        let mut y = vec![0u8; w * h];
-        let mut cb = vec![0u8; (w / 2) * (h / 2)];
-        let mut cr = vec![0u8; (w / 2) * (h / 2)];
-
-        for row in 0..h {
-            y[row * w..(row + 1) * w].copy_from_slice(&nv12[row * p..row * p + w]);
+        if status != CUDA_SUCCESS {
+            state.last_error = Some(VideoError::HwDecode {
+                backend: HwBackend::Nvdec,
+                op: "cuMemcpyDtoH_v2",
+                status,
+            });
+            return 0;
         }
-        let uv_base = y_size;
-        for row in 0..(h / 2) {
-            for col in 0..(w / 2) {
-                cb[row * (w / 2) + col] = nv12[uv_base + row * p + col * 2];
-                cr[row * (w / 2) + col] = nv12[uv_base + row * p + col * 2 + 1];
+        let (p, y_size) = if state.bit_depth == 8 {
+            (p, y_size)
+        } else {
+            for i in 0..surface.len() / 2 {
+                surface[i] = surface[2 * i + 1];
             }
-        }
+            (p / 2, y_size / 2)
+        };
+        let mut rgb = vec![0; w * h * 3];
+        super::nv12_to_rgb8(
+            surface.as_ptr(),
+            p,
+            surface[y_size..].as_ptr(),
+            p,
+            w,
+            h,
+            &mut rgb,
+        );
 
-        let rgb =
-            crate::yuv420_to_rgb8(&y, &cb, &cr, w, h).unwrap_or_else(|_| vec![128u8; w * h * 3]);
-
-        state.frames.push(DecodedFrame {
+        state.frames.push_back(DecodedFrame {
             width: w,
             height: h,
             rgb8_data: rgb,
-            timestamp_us: info.timestamp as u64,
+            timestamp_us: u64::try_from(info.timestamp).unwrap_or_default(),
             keyframe: false,
-            bit_depth: 8,
+            bit_depth: state.bit_depth,
             rgb16_data: None,
         });
         1
@@ -1865,7 +1926,23 @@ pub mod nvdec {
     }
 
     impl NvdecDecoder {
+        #[cfg(all(target_os = "linux", feature = "vaapi"))]
+        pub(super) const fn uses_hardware(&self) -> bool {
+            self.initialized
+        }
+
         pub fn new(codec: VideoCodec) -> Result<Self, VideoError> {
+            let nvcodec = match codec {
+                VideoCodec::H264 => cudaVideoCodec_H264,
+                VideoCodec::H265 => cudaVideoCodec_HEVC,
+                VideoCodec::Av1 => cudaVideoCodec_AV1,
+                _ => {
+                    return Err(VideoError::UnsupportedCodec {
+                        backend: HwBackend::Nvdec,
+                        codec,
+                    });
+                }
+            };
             // SAFETY: (category 1) CUDA/NVDEC init sequence; each FFI status is checked
             // and resources are freed on failure path.
             unsafe {
@@ -1884,26 +1961,16 @@ pub mod nvdec {
                     decoder: ptr::null_mut(),
                     width: 0,
                     height: 0,
-                    frames: Vec::new(),
+                    bit_depth: 8,
+                    frames: VecDeque::new(),
                     decoder_created: false,
                     last_error: None,
                 });
 
-                let nvcodec = match codec {
-                    VideoCodec::H264 => cudaVideoCodec_H264,
-                    VideoCodec::H265 => cudaVideoCodec_HEVC,
-                    _ => {
-                        return Err(VideoError::UnsupportedCodec {
-                            backend: HwBackend::Nvdec,
-                            codec,
-                        });
-                    }
-                };
-
                 let mut params = CUVIDPARSERPARAMS {
                     codec_type: nvcodec,
                     max_num_decode_surfaces: 20,
-                    clock_rate: 0,
+                    clock_rate: 1_000_000,
                     error_threshold: 100,
                     max_display_delay: 4,
                     reserved1: [0; 5],
@@ -1936,6 +2003,7 @@ pub mod nvdec {
         fn with_sw_fallback(codec: VideoCodec) -> Self {
             let sw: Box<dyn VideoDecoder> = match codec {
                 VideoCodec::H264 => Box::new(super::super::h264_decoder::H264Decoder::new()),
+                VideoCodec::Av1 => Box::new(super::super::av1_decoder::Av1Decoder::new()),
                 _ => Box::new(super::super::hevc_decoder::HevcDecoder::new()),
             };
             NvdecDecoder {
@@ -1946,7 +2014,8 @@ pub mod nvdec {
                     decoder: ptr::null_mut(),
                     width: 0,
                     height: 0,
-                    frames: Vec::new(),
+                    bit_depth: 8,
+                    frames: VecDeque::new(),
                     decoder_created: false,
                     last_error: None,
                 }),
@@ -1975,12 +2044,17 @@ pub mod nvdec {
             // valid for data.len() bytes.
             unsafe {
                 let mut packet: CUVIDSOURCEDATAPACKET = std::mem::zeroed();
-                packet.payload_size = data.len() as u64;
+                packet.payload_size = data.len().try_into().map_err(|_| VideoError::Malformed {
+                    what: "NVDEC packet length",
+                })?;
                 packet.payload = data.as_ptr();
-                packet.timestamp = timestamp_us as i64;
-                packet.flags = 0;
+                packet.timestamp = i64::try_from(timestamp_us).unwrap_or(i64::MAX);
+                packet.flags = 2; // CUVID_PKT_TIMESTAMP
 
                 let status = cuvidParseVideoData(self.parser, &mut packet);
+                if let Some(err) = self.state.last_error.take() {
+                    return Err(err);
+                }
                 if status != CUDA_SUCCESS {
                     return Err(VideoError::HwDecode {
                         backend: HwBackend::Nvdec,
@@ -1990,17 +2064,7 @@ pub mod nvdec {
                 }
             }
 
-            // Check for errors propagated from callbacks
-            if let Some(err) = self.state.last_error.take() {
-                return Err(err);
-            }
-
-            // Return last decoded frame from callback
-            let mut frame = self.state.frames.pop();
-            if let Some(ref mut f) = frame {
-                f.timestamp_us = timestamp_us;
-            }
-            Ok(frame)
+            Ok(self.state.frames.pop_front())
         }
 
         fn flush(&mut self) -> Result<Vec<DecodedFrame>, VideoError> {
@@ -2012,9 +2076,19 @@ pub mod nvdec {
             unsafe {
                 let mut packet: CUVIDSOURCEDATAPACKET = std::mem::zeroed();
                 packet.flags = 1; // CUVID_PKT_ENDOFSTREAM
-                let _ = cuvidParseVideoData(self.parser, &mut packet);
+                let status = cuvidParseVideoData(self.parser, &mut packet);
+                if let Some(err) = self.state.last_error.take() {
+                    return Err(err);
+                }
+                if status != CUDA_SUCCESS {
+                    return Err(VideoError::HwDecode {
+                        backend: HwBackend::Nvdec,
+                        op: "cuvidParseVideoData(EOS)",
+                        status,
+                    });
+                }
             }
-            Ok(std::mem::take(&mut self.state.frames))
+            Ok(self.state.frames.drain(..).collect())
         }
     }
 
@@ -2544,6 +2618,15 @@ pub struct HwVideoDecoder {
 impl HwVideoDecoder {
     /// Create a decoder with automatic backend selection.
     pub fn new(codec: VideoCodec) -> Result<Self, VideoError> {
+        #[cfg(all(target_os = "linux", feature = "vaapi", feature = "nvdec"))]
+        if let Ok(decoder) = nvdec::NvdecDecoder::new(codec)
+            && decoder.uses_hardware()
+        {
+            return Ok(Self {
+                backend: HwBackend::Nvdec,
+                inner: Box::new(decoder),
+            });
+        }
         let backend = detect_hw_backend();
 
         let hw_result: Result<Box<dyn VideoDecoder>, VideoError> = match backend {
@@ -2579,6 +2662,7 @@ impl HwVideoDecoder {
                 let sw: Box<dyn VideoDecoder> = match codec {
                     VideoCodec::H264 => Box::new(super::h264_decoder::H264Decoder::new()),
                     VideoCodec::H265 => Box::new(super::hevc_decoder::HevcDecoder::new()),
+                    VideoCodec::Av1 => Box::new(super::av1_decoder::Av1Decoder::new()),
                     _ => {
                         return Err(VideoError::UnsupportedCodec {
                             backend: HwBackend::Software,

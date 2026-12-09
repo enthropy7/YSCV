@@ -5037,6 +5037,14 @@ impl H264Decoder {
     }
 
     pub fn process_nal(&mut self, nal: &NalUnit) -> Result<Option<DecodedFrame>, VideoError> {
+        self.process_nal_at(nal, 0)
+    }
+
+    pub(crate) fn process_nal_at(
+        &mut self,
+        nal: &NalUnit,
+        timestamp_us: u64,
+    ) -> Result<Option<DecodedFrame>, VideoError> {
         match nal.nal_type {
             NalUnitType::Sps => {
                 // Skip NAL header byte (first byte is the header we already parsed)
@@ -5069,7 +5077,7 @@ impl H264Decoder {
                 }
                 // Reuse the IDR decode path — slice header parsing handles
                 // both IDR and non-IDR slice types.
-                self.decode_slice(nal, false)
+                self.decode_slice(nal, false, timestamp_us)
             }
             NalUnitType::Idr => {
                 if nal.data.len() < 2 {
@@ -5077,7 +5085,7 @@ impl H264Decoder {
                         what: "H.264 IDR NAL unit",
                     });
                 }
-                self.decode_slice(nal, true)
+                self.decode_slice(nal, true, timestamp_us)
             }
             _ => Ok(None),
         }
@@ -5147,6 +5155,7 @@ impl H264Decoder {
         &mut self,
         nal: &NalUnit,
         is_idr: bool,
+        timestamp_us: u64,
     ) -> Result<Option<DecodedFrame>, VideoError> {
         let sps = self
             .sps
@@ -5155,6 +5164,11 @@ impl H264Decoder {
                 what: "H.264 SPS before slice",
             })?
             .clone();
+        if sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
+            return Err(VideoError::Unavailable {
+                what: "software H.264 decoding above 8 bits per component",
+            });
+        }
         let pps = self
             .pps
             .as_ref()
@@ -6256,7 +6270,7 @@ impl H264Decoder {
                     rgb_data: rgb8_data,
                     width: w,
                     height: h,
-                    timestamp_us: 0,
+                    timestamp_us,
                 });
                 return Ok(None);
             }
@@ -6286,7 +6300,7 @@ impl H264Decoder {
             width: w,
             height: h,
             rgb8_data,
-            timestamp_us: 0,
+            timestamp_us,
             keyframe: is_idr,
             bit_depth: 8,
             rgb16_data: None,
@@ -6317,8 +6331,7 @@ impl VideoDecoder for H264Decoder {
         let mut last_frame = None;
 
         for nal in &nals {
-            if let Some(mut frame) = self.process_nal(nal)? {
-                frame.timestamp_us = timestamp_us;
+            if let Some(frame) = self.process_nal_at(nal, timestamp_us)? {
                 last_frame = Some(frame);
             }
         }
@@ -6456,6 +6469,31 @@ mod tests {
             "H.264 SPS bit_depth_luma_minus8",
             7,
         );
+    }
+
+    #[test]
+    fn software_rejects_h264_high10_slices() -> Result<(), VideoError> {
+        let mut decoder = H264Decoder::new();
+        decoder.process_nal(&NalUnit {
+            nal_type: NalUnitType::Sps,
+            nal_ref_idc: 3,
+            data: vec![
+                0x67, 0x6e, 0x00, 0x0a, 0xa6, 0xcb, 0x41, 0x06, 0xd8, 0x0b, 0x50, 0x20, 0x20, 0x64,
+                0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x40, 0x3c, 0x48, 0x9a, 0x80,
+            ],
+        })?;
+        let result = decoder.process_nal(&NalUnit {
+            nal_type: NalUnitType::Idr,
+            nal_ref_idc: 3,
+            data: vec![0x65, 0x80],
+        });
+        assert!(matches!(
+            result,
+            Err(VideoError::Unavailable {
+                what: "software H.264 decoding above 8 bits per component"
+            })
+        ));
+        Ok(())
     }
 
     #[test]

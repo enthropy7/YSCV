@@ -15,9 +15,9 @@ while let Some(frame) = reader.next_frame()? {
 
 | Feature | Details |
 |---------|---------|
-| **H.264 decode** | CAVLC, CABAC, I/P/B slices, 4x4/8x8 DCT, weighted prediction |
-| **HEVC decode** | CTU quad-tree, branchless CABAC, 8-tap MC, SAO, deblock, weighted prediction, parallel tile/WPP decode, Main 10/12, 4:2:2/4:4:4 |
-| **AV1 decode** | OBU parser, intra + inter prediction, 8-tap Lanczos MC, CDEF, deblock |
+| **H.264 decode** | 8-bit software decoding with CAVLC, CABAC, I/P/B slices, 4x4/8x8 DCT and weighted prediction |
+| **HEVC decode** | Experimental software decoding with CABAC, tile/WPP support and partial profile coverage |
+| **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
 | **HW decode** | VideoToolbox (macOS), VA-API (Linux), NVDEC, MediaFoundation |
@@ -26,6 +26,13 @@ while let Some(frame) = reader.next_frame()? {
 | **Color** | YUV420→RGB8 with NEON/SSE2 SIMD |
 | **Composition** | Checked byte surfaces: RGB8, BGRA8, little-endian RGB565; clipped rectangles; cached nearest-neighbor scaling fused with conversion |
 | **Frame broadcast** | One retained frame, independent readers, shared pixel buffers, capture timestamps, bounded waits and close notification |
+
+MP4 frames carry presentation timestamps in microseconds. The reader accounts
+for composition offsets and the start of the first media edit. MKV video packets
+come from the first numbered video track, with AAC metadata available separately.
+`Mp4VideoReader::open_hw` uses software if the selected backend fails before
+returning a frame. When both Linux backends are enabled, it prefers an initialized
+NVDEC decoder.
 
 ## Direct composition and frame delivery
 
@@ -111,6 +118,6 @@ native-camera = []     # Live camera input
 
 ## Tests
 
-349 default-feature library tests covering decode correctness, container parsing,
+353 default-feature library tests covering decode correctness, container parsing,
 surface/reference pixel parity, SIMD tails, clipping, overflow, independent frame
 readers, close/wakeup races and timeout deadlines.

@@ -266,6 +266,8 @@ pub struct Mp4VideoReader {
     param_nals_hevc: Vec<Vec<u8>>,
     /// Sample table: (file_offset, size) per video sample. ~12 bytes per frame.
     sample_table: Vec<(u64, u32)>,
+    /// MP4 presentation timestamps, stored in sample (decode) order.
+    sample_timestamps: Vec<u64>,
     /// NAL length size from avcC/hvcC (typically 4).
     nal_length_size: usize,
     /// Current sample index.
@@ -277,6 +279,8 @@ pub struct Mp4VideoReader {
     hw_init_au: Option<Vec<u8>>,
     /// Current HW sample index for streaming decode.
     hw_sample_idx: usize,
+    /// Software can restart the stream if the backend fails before any output.
+    hw_has_output: bool,
     /// Frames drained from the decoder's display-reorder buffer at end of
     /// stream (B-frame latency), returned one per `next_frame` call.
     flush_queue: std::collections::VecDeque<super::codec::DecodedFrame>,
@@ -367,6 +371,7 @@ impl Mp4VideoReader {
                 what: "MP4 video samples",
             });
         }
+        let sample_timestamps = sample_timestamps(&moov_data, sample_table.len());
 
         // Step 3: Extract parameter sets (tiny — SPS/PPS/VPS < 1KB)
         let mut param_nals_h264 = Vec::new();
@@ -401,20 +406,20 @@ impl Mp4VideoReader {
             param_nals_h264,
             param_nals_hevc,
             sample_table,
+            sample_timestamps,
             nal_length_size,
             current_sample: 0,
             params_fed: false,
             hw_init_au: None,
             hw_sample_idx: 0,
+            hw_has_output: false,
             flush_queue: std::collections::VecDeque::new(),
             flushed: false,
         })
     }
 
-    /// Open with hardware decode (auto-detect best HW backend, SW fallback).
-    ///
-    /// For HW decode, reads all samples into memory (needed for VT/NVDEC).
-    /// For large files, use `open()` with software decode instead.
+    /// Open with hardware decode where available. If it fails before emitting
+    /// a frame, decode from the beginning with the software implementation.
     pub fn open_hw(path: &std::path::Path) -> Result<Self, VideoError> {
         let mut reader = Self::open(path)?;
         let vc = match reader.codec {
@@ -488,29 +493,56 @@ impl Mp4VideoReader {
             while self.hw_sample_idx < self.sample_table.len() {
                 let idx = self.hw_sample_idx;
                 self.hw_sample_idx += 1;
+                let timestamp_us = self.sample_timestamps[idx];
 
                 // Read sample from disk (borrows self.file only)
                 let sample_data = self.read_sample(idx)?;
-                let nals = parse_length_prefixed_nals(&sample_data, self.nal_length_size);
-
                 let mut au = if idx == 0 {
                     self.hw_init_au.take().unwrap_or_default()
                 } else {
                     Vec::new()
                 };
 
-                for nal_data in nals {
-                    au.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-                    au.extend_from_slice(&nal_data);
+                if self.codec == Mp4Codec::Av1 {
+                    au.extend_from_slice(&sample_data);
+                } else {
+                    for nal_data in parse_length_prefixed_nals(&sample_data, self.nal_length_size) {
+                        au.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                        au.extend_from_slice(&nal_data);
+                    }
                 }
                 if !au.is_empty()
                     && let Mp4Decoder::Hw(ref mut hw) = self.decoder
-                    && let Some(frame) = hw.decode(&au, 0)?
                 {
-                    return Ok(Some(frame));
+                    match hw.decode(&au, timestamp_us) {
+                        Ok(Some(frame)) => {
+                            self.hw_has_output = true;
+                            return Ok(Some(frame));
+                        }
+                        Ok(None) => {}
+                        Err(_) if !self.hw_has_output => {
+                            self.seek_start();
+                            return self.next_frame();
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
-            return Ok(None);
+            if !self.flushed
+                && let Mp4Decoder::Hw(ref mut hw) = self.decoder
+            {
+                self.flushed = true;
+                match hw.flush() {
+                    Ok(frames) if !frames.is_empty() => self.flush_queue.extend(frames),
+                    Ok(_) | Err(_) if !self.hw_has_output => {
+                        self.seek_start();
+                        return self.next_frame();
+                    }
+                    Ok(_) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(self.flush_queue.pop_front());
         }
 
         // Feed parameter sets first (once)
@@ -542,13 +574,14 @@ impl Mp4VideoReader {
         // AV1 SW decode path — OBU-based, not NAL-based
         if self.codec == Mp4Codec::Av1 {
             while self.current_sample < self.sample_table.len() {
-                let sample_data = self.read_sample(self.current_sample)?;
+                let idx = self.current_sample;
+                let sample_data = self.read_sample(idx)?;
                 self.current_sample += 1;
 
                 let Mp4Decoder::Av1(ref mut dec) = self.decoder else {
                     return Ok(None);
                 };
-                if let Some(frame) = dec.decode_obu(&sample_data, 0)? {
+                if let Some(frame) = dec.decode_obu(&sample_data, self.sample_timestamps[idx])? {
                     return Ok(Some(frame));
                 }
             }
@@ -557,8 +590,10 @@ impl Mp4VideoReader {
 
         // Streaming: read one sample at a time from file
         while self.current_sample < self.sample_table.len() {
-            let sample_data = self.read_sample(self.current_sample)?;
+            let idx = self.current_sample;
+            let sample_data = self.read_sample(idx)?;
             self.current_sample += 1;
+            let timestamp_us = self.sample_timestamps[idx];
 
             // Parse NALs from this sample and feed to decoder
             let nals = parse_length_prefixed_nals(&sample_data, self.nal_length_size);
@@ -577,7 +612,7 @@ impl Mp4VideoReader {
                             nal_ref_idc: (header >> 5) & 3,
                             data: nal_data,
                         };
-                        if let Some(frame) = dec.process_nal(&nal)? {
+                        if let Some(frame) = dec.process_nal_at(&nal, timestamp_us)? {
                             return Ok(Some(frame));
                         }
                     }
@@ -585,7 +620,8 @@ impl Mp4VideoReader {
                         let Mp4Decoder::Hevc(ref mut dec) = self.decoder else {
                             continue;
                         };
-                        if let Some(frame) = dec.decode_nal(&nal_data)? {
+                        if let Some(mut frame) = dec.decode_nal(&nal_data)? {
+                            frame.timestamp_us = timestamp_us;
                             return Ok(Some(frame));
                         }
                     }
@@ -625,7 +661,10 @@ impl Mp4VideoReader {
     pub fn seek_start(&mut self) {
         self.current_sample = 0;
         self.hw_sample_idx = 0;
+        self.hw_has_output = false;
         self.params_fed = false;
+        self.flushed = false;
+        self.flush_queue.clear();
         match self.codec {
             Mp4Codec::H264 => {
                 self.decoder = Mp4Decoder::H264(super::h264_decoder::H264Decoder::new());
@@ -676,7 +715,7 @@ fn find_box_data<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
         }
         // Recurse into container boxes
         let box_tag = &data[i + 4..i + 8];
-        if (box_tag == b"trak" || box_tag == b"mdia" || box_tag == b"minf" || box_tag == b"stbl")
+        if matches!(box_tag, b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts")
             && let Some(found) = find_box_data(&data[i + 8..i + sz], tag)
         {
             return Some(found);
@@ -709,6 +748,105 @@ fn find_video_trak(moov_data: &[u8]) -> Option<&[u8]> {
         i += sz;
     }
     None
+}
+
+fn timescale(header: &[u8]) -> Option<u32> {
+    let offset = match header.first()? {
+        0 => 12,
+        1 => 20,
+        _ => return None,
+    };
+    let scale = u32::from_be_bytes(header.get(offset..offset + 4)?.try_into().ok()?);
+    (scale != 0).then_some(scale)
+}
+
+fn timing_runs(data: &[u8]) -> impl Iterator<Item = (usize, [u8; 4])> + '_ {
+    let entries = data.get(4..8).and_then(|b| b.try_into().ok());
+    data.get(8..)
+        .unwrap_or_default()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .take(entries.map_or(0, u32::from_be_bytes) as usize)
+        .map(|b| {
+            let count = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            (count, [b[4], b[5], b[6], b[7]])
+        })
+}
+
+fn sample_timestamps(moov: &[u8], count: usize) -> Vec<u64> {
+    let Some(track) = find_video_trak(moov) else {
+        return vec![0; count];
+    };
+    let Some(scale) = find_box_data(track, b"mdhd").and_then(timescale) else {
+        return vec![0; count];
+    };
+    let mut pts = vec![0i128; count];
+    let mut dts = 0i128;
+    let mut sample = 0;
+    for (run, delta) in timing_runs(find_box_data(track, b"stts").unwrap_or_default()) {
+        let take = run.min(count - sample);
+        for pts in &mut pts[sample..sample + take] {
+            *pts = dts;
+            dts += i128::from(u32::from_be_bytes(delta));
+        }
+        sample += take;
+    }
+    if let Some(ctts) = find_box_data(track, b"ctts") {
+        let mut sample = 0;
+        for (run, offset) in timing_runs(ctts) {
+            let offset = if ctts.first() == Some(&1) {
+                i128::from(i32::from_be_bytes(offset))
+            } else {
+                i128::from(u32::from_be_bytes(offset))
+            };
+            let take = run.min(count - sample);
+            for pts in &mut pts[sample..sample + take] {
+                *pts += offset;
+            }
+            sample += take;
+        }
+    }
+
+    // The usual edit list skips composition delay and may precede the media
+    // edit with an empty edit (used to delay the track on the movie timeline).
+    let mut media_origin = 0i128;
+    let mut lead_us = 0i128;
+    if let Some(edits) = find_box_data(track, b"elst") {
+        let movie_scale = find_box_data(moov, b"mvhd").and_then(timescale);
+        let entries = edits.get(4..8).and_then(|b| b.try_into().ok());
+        let size = if edits.first() == Some(&1) { 20 } else { 12 };
+        for edit in edits
+            .get(8..)
+            .unwrap_or_default()
+            .chunks_exact(size)
+            .take(entries.map_or(0, u32::from_be_bytes) as usize)
+        {
+            let (duration, media_time) = if size == 20 {
+                let duration = u64::from_be_bytes(edit[..8].try_into().unwrap_or_default());
+                let media_time = i64::from_be_bytes(edit[8..16].try_into().unwrap_or_default());
+                (duration, media_time)
+            } else {
+                let duration = u32::from_be_bytes(edit[..4].try_into().unwrap_or_default());
+                let media_time = i32::from_be_bytes(edit[4..8].try_into().unwrap_or_default());
+                (u64::from(duration), i64::from(media_time))
+            };
+            if media_time >= 0 {
+                media_origin = i128::from(media_time);
+                break;
+            }
+            if let Some(movie_scale) = movie_scale {
+                lead_us += i128::from(duration) * 1_000_000 / i128::from(movie_scale);
+            }
+        }
+    }
+
+    pts.into_iter()
+        .map(|pts| {
+            let us = (pts - media_origin) * 1_000_000 / i128::from(scale) + lead_us;
+            u64::try_from(us.max(0)).unwrap_or(u64::MAX)
+        })
+        .collect()
 }
 
 /// Find the first audio trak in a moov box (looks for smhd = Sound Media Header).

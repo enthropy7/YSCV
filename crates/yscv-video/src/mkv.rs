@@ -15,6 +15,7 @@ const SEGMENT: u32 = 0x1853_8067;
 const SEGMENT_INFO: u32 = 0x1549_A966;
 const TRACKS: u32 = 0x1654_AE6B;
 const TRACK_ENTRY: u32 = 0xAE;
+const TRACK_NUMBER: u32 = 0xD7;
 const TRACK_TYPE: u32 = 0x83;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
@@ -50,6 +51,7 @@ pub struct MkvDemuxer {
     data: Vec<u8>,
     codec: MkvCodec,
     codec_private: Vec<u8>,
+    video_track: Option<u64>,
     /// Frame index: (data_offset, data_size, timestamp_ms, keyframe).
     frame_index: Vec<(usize, usize, u64, bool)>,
     current_frame: usize,
@@ -93,6 +95,7 @@ impl MkvDemuxer {
             audio_info: None,
             codec: MkvCodec::Unknown,
             codec_private: Vec::new(),
+            video_track: None,
             frame_index: Vec::new(),
             current_frame: 0,
         };
@@ -152,6 +155,7 @@ impl MkvDemuxer {
     fn parse(&mut self) -> Result<(), VideoError> {
         let mut pos = 0;
         let len = self.data.len();
+        let mut clusters = Vec::new();
 
         // Parse EBML header
         if pos + 4 > len {
@@ -180,7 +184,8 @@ impl MkvDemuxer {
                     pos += size as usize;
                 }
                 CLUSTER => {
-                    self.parse_cluster(pos, size as usize)?;
+                    // Track metadata can appear after a cluster.
+                    clusters.push((pos, size as usize));
                     pos += size as usize;
                 }
                 SEGMENT_INFO => {
@@ -199,6 +204,9 @@ impl MkvDemuxer {
             }
         }
 
+        for (start, size) in clusters {
+            self.parse_cluster(start, size)?;
+        }
         Ok(())
     }
 
@@ -228,6 +236,7 @@ impl MkvDemuxer {
     fn parse_track_entry(&mut self, start: usize, size: usize) -> Result<(), VideoError> {
         let end = (start + size).min(self.data.len());
         let mut pos = start;
+        let mut track_number = 0;
         let mut track_type = 0u64;
         let mut codec_id = String::new();
         let mut codec_private = Vec::new();
@@ -245,6 +254,9 @@ impl MkvDemuxer {
             let el_end = el_end.min(end);
 
             match id {
+                TRACK_NUMBER => {
+                    track_number = read_ebml_uint(&self.data[pos..el_end]);
+                }
                 TRACK_TYPE => {
                     track_type = read_ebml_uint(&self.data[pos..el_end]);
                 }
@@ -261,8 +273,9 @@ impl MkvDemuxer {
             pos = el_end;
         }
 
-        // Track type 1 = video
-        if track_type == 1 {
+        // Select the first numbered video track and keep its metadata together.
+        if track_type == 1 && track_number != 0 && self.video_track.is_none() {
+            self.video_track = Some(track_number);
             self.codec = match codec_id.as_str() {
                 "V_MPEG4/ISO/AVC" => MkvCodec::H264,
                 "V_MPEGH/ISO/HEVC" => MkvCodec::Hevc,
@@ -329,10 +342,13 @@ impl MkvDemuxer {
             return;
         }
         // SimpleBlock: track_number (vint) + timecode (i16) + flags (u8) + data
-        let (_, track_len) = match read_ebml_size(&self.data[start..]) {
+        let (track, track_len) = match read_ebml_vint(&self.data[start..start + size]) {
             Ok(v) => v,
             Err(_) => return,
         };
+        if self.video_track != Some(track) {
+            return;
+        }
         let header_start = start + track_len;
         if header_start + 3 > start + size {
             return;
@@ -420,6 +436,12 @@ fn read_ebml_id(data: &[u8]) -> Result<(u32, usize), VideoError> {
 
 /// Read a variable-length EBML size. Returns (size, bytes_consumed).
 fn read_ebml_size(data: &[u8]) -> Result<(u64, usize), VideoError> {
+    let (value, len) = read_ebml_vint(data)?;
+    let all_ones = (1u64 << (7 * len)) - 1;
+    Ok((if value == all_ones { 0 } else { value }, len))
+}
+
+fn read_ebml_vint(data: &[u8]) -> Result<(u64, usize), VideoError> {
     if data.is_empty() {
         return Err(VideoError::Truncated {
             what: "MKV EBML size",
@@ -456,12 +478,6 @@ fn read_ebml_size(data: &[u8]) -> Result<(u64, usize), VideoError> {
     let mut size = (first & mask) as u64;
     for i in 1..len {
         size = (size << 8) | data[i] as u64;
-    }
-    // Check for "unknown size" marker (all data bits set to 1)
-    let all_ones: u64 = (1u64 << (7 * len)) - 1;
-    if size == all_ones {
-        // Unknown/indeterminate size — treat as "read until parent ends"
-        size = 0;
     }
     Ok((size, len))
 }
@@ -504,5 +520,30 @@ mod tests {
     fn ebml_uint_parsing() {
         assert_eq!(read_ebml_uint(&[0x01]), 1);
         assert_eq!(read_ebml_uint(&[0x01, 0x00]), 256);
+    }
+
+    #[test]
+    fn indexes_only_the_selected_video_track() -> Result<(), VideoError> {
+        let data = [
+            // Cluster before Tracks, with audio on track 1 and video on track 129.
+            0x1f, 0x43, 0xb6, 0x75, 0x8f, 0xa3, 0x85, 0x81, 0, 0, 0x80, 0xaa, 0xa3, 0x86, 0x40,
+            0x81, 0, 2, 0x80, 0xbb, 0x16, 0x54, 0xae, 0x6b, 0x89, 0xae, 0x87, 0xd7, 0x82, 0, 129,
+            0x83, 0x81, 1,
+        ];
+        let mut reader = MkvDemuxer {
+            data: data.to_vec(),
+            codec: MkvCodec::Unknown,
+            codec_private: Vec::new(),
+            video_track: None,
+            frame_index: Vec::new(),
+            current_frame: 0,
+            audio_info: None,
+        };
+        reader.parse()?;
+        assert_eq!(reader.frame_count(), 1);
+        let frame = reader.next_frame().expect("video block on track 129");
+        assert_eq!(frame.data, [0xbb]);
+        assert_eq!(frame.timestamp_ms, 2);
+        Ok(())
     }
 }

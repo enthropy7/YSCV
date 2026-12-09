@@ -226,88 +226,51 @@ struct FrameHeader {
 }
 
 // ---------------------------------------------------------------------------
-// Loeffler 8x8 IDCT
+// Baseline JPEG inverse discrete cosine transform
 // ---------------------------------------------------------------------------
 
-/// Loeffler/Ligtenberg/Moschytz 8-point IDCT, fixed-point Q12.
-/// Operates in-place on a row/column of 8 i32 values.
+/// Symmetric 8-point inverse DCT. Each non-DC basis is sqrt(2) times its
+/// cosine in Q12. The two passes leave an overall factor of eight.
 #[inline]
-const fn idct_1d(data: &mut [i32; 8]) {
-    // Constants scaled to Q12 (multiply by 4096):
-    // cos(pi/16)*sqrt(2) ≈ 1.3870 → 5681
-    // cos(3pi/16)*sqrt(2) ≈ 1.1759 → 4816
-    // cos(pi/4)*sqrt(2) = 2.0 → 8192 ... no, we need different:
-    //
-    // Standard AAN / Loeffler constants (Q12 = <<12):
-    // W1 = cos(7pi/16)*sqrt(2)*4096 = 1.3870*4096 = 5681 — NO
-    //
-    // Use the classic Chen DCT matrix constants (Q12):
-    // C1 = cos(pi/16) = 0.9808 → 4017
-    // S1 = sin(pi/16) = 0.1951 → 799
-    // C3 = cos(3pi/16) = 0.8315 → 3406
-    // S3 = sin(3pi/16) = 0.5556 → 2276
-    // C6 = cos(6pi/16) = 0.3827 → 1567
-    // S6 = sin(6pi/16) = 0.9239 → 3784
-    // C4 = cos(pi/4) = 0.7071 → 2896
+fn idct_1d(data: &mut [i32; 8]) {
+    const C1: i64 = 5681;
+    const C2: i64 = 5352;
+    const C3: i64 = 4816;
+    const C5: i64 = 3218;
+    const C6: i64 = 2217;
+    const C7: i64 = 1130;
 
-    const C1: i32 = 4017;
-    const S1: i32 = 799;
-    const C3: i32 = 3406;
-    const S3: i32 = 2276;
-    const C6: i32 = 1567;
-    const S6: i32 = 3784;
-    const C4: i32 = 2896;
-
-    let x0 = data[0];
-    let x1 = data[1];
-    let x2 = data[2];
-    let x3 = data[3];
-    let x4 = data[4];
-    let x5 = data[5];
-    let x6 = data[6];
-    let x7 = data[7];
-
-    // Stage 1: butterfly on even indices
-    let s0 = x0 + x4;
-    let s1 = x0 - x4;
-    let s2 = (x2 * S6 - x6 * C6 + 2048) >> 12;
-    let s3 = (x2 * C6 + x6 * S6 + 2048) >> 12;
-
-    // Stage 2: even part
-    let e0 = s0 + s3;
-    let e1 = s1 + s2;
-    let e2 = s1 - s2;
-    let e3 = s0 - s3;
-
-    // Stage 1: odd part rotations
-    let o0 = (x1 * C1 + x7 * S1 + 2048) >> 12;
-    let o1 = (x1 * S1 - x7 * C1 + 2048) >> 12;
-    let o2 = (x3 * C3 + x5 * S3 + 2048) >> 12;
-    let o3 = (x3 * S3 - x5 * C3 + 2048) >> 12;
-
-    // Stage 2: odd part butterfly
-    let t0 = o0 + o2;
-    let t1 = o1 + o3;
-    let t2 = o0 - o2;
-    let t3 = o1 - o3;
-
-    // Rotation by cos(pi/4)
-    let t2r = (t2 * C4 + 2048) >> 12;
-    let t3r = (t3 * C4 + 2048) >> 12;
-
-    // Final combination
-    data[0] = e0 + t0;
-    data[1] = e1 + t2r + t3r;
-    data[2] = e2 + t3r - t2r;
-    data[3] = e3 + t1;
-    data[4] = e3 - t1;
-    data[5] = e2 - t3r + t2r;
-    data[6] = e1 - t2r - t3r;
-    data[7] = e0 - t0;
+    let [x0, x1, x2, x3, x4, x5, x6, x7] = data.map(i64::from);
+    let even_sum = (x0 + x4) << 12;
+    let even_diff = (x0 - x4) << 12;
+    let rot_sum = C2 * x2 + C6 * x6;
+    let rot_diff = C6 * x2 - C2 * x6;
+    let even = [
+        even_sum + rot_sum,
+        even_diff + rot_diff,
+        even_diff - rot_diff,
+        even_sum - rot_sum,
+    ];
+    let odd = [
+        C1 * x1 + C3 * x3 + C5 * x5 + C7 * x7,
+        C3 * x1 - C7 * x3 - C1 * x5 - C5 * x7,
+        C5 * x1 - C1 * x3 + C7 * x5 + C3 * x7,
+        C7 * x1 - C5 * x3 + C3 * x5 - C1 * x7,
+    ];
+    for i in 0..4 {
+        data[i] = ((even[i] + odd[i] + 2048) >> 12) as i32;
+        data[7 - i] = ((even[i] - odd[i] + 2048) >> 12) as i32;
+    }
 }
 
 /// Full 2D 8x8 IDCT: row pass then column pass.
 fn idct_8x8(block: &mut [i32; 64]) {
+    if block[1..].iter().all(|&value| value == 0) {
+        let dc = block[0];
+        block.fill(dc);
+        return;
+    }
+
     // Row pass
     for r in 0..8 {
         let off = r * 8;
@@ -705,19 +668,9 @@ fn decode_block(
     // Perform 2D 8x8 IDCT
     idct_8x8(&mut coeffs);
 
-    // Level-shift: add 128, clamp to [0, 255]
-    // The IDCT output is scaled by ~(1/8)*(1/8) = 1/64 from the 2D transform,
-    // but our fixed-point IDCT has its own scaling. We need to descale.
-    // Our IDCT uses Q12 multiply and >>12 in each 1D pass. After two passes
-    // the values have been divided by the DCT normalization but we need to
-    // account for the Q12 scaling: each pass does multiply+>>12, so the net
-    // scale is approximately right. We just need the final >>0 + 128 shift.
-    // However, the actual IDCT precision means we must divide by some factor.
-    // Empirically, for the Chen-Wang variant with Q12 constants, the output
-    // after two passes is already in the right range (no additional shifting
-    // needed beyond the level-shift of +128).
-    for coeff in coeffs.iter_mut() {
-        *coeff = (*coeff + 128).clamp(0, 255);
+    // Normalize the transform and undo the JPEG level shift.
+    for coeff in &mut coeffs {
+        *coeff = (((*coeff + 4) >> 3) + 128).clamp(0, 255);
     }
 
     Ok(coeffs)
@@ -835,12 +788,15 @@ pub fn decode_mjpeg_to_rgb8(data: &[u8], output: &mut Vec<u8>) -> Result<(u32, u
     let mcu_cols = width.div_ceil(mcu_w);
     let mcu_rows = height.div_ceil(mcu_h);
 
-    // Allocate component planes
-    let plane_w = mcu_cols * mcu_w;
-    let plane_h = mcu_rows * mcu_h;
-
-    let mut planes: Vec<Vec<u8>> = (0..num_components)
-        .map(|_| vec![128u8; plane_w * plane_h])
+    // Store each component at its own padded width and height.
+    let mut planes: Vec<Vec<u8>> = fh
+        .components
+        .iter()
+        .map(|comp| {
+            let plane_w = mcu_cols * usize::from(comp.h_sampling) * 8;
+            let plane_h = mcu_rows * usize::from(comp.v_sampling) * 8;
+            vec![128; plane_w * plane_h]
+        })
         .collect();
 
     let mut prev_dc = vec![0i32; num_components];
@@ -865,6 +821,7 @@ pub fn decode_mjpeg_to_rgb8(data: &[u8], output: &mut Vec<u8>) -> Result<(u32, u
                 let comp = &fh.components[comp_idx];
                 let h_blocks = comp.h_sampling as usize;
                 let v_blocks = comp.v_sampling as usize;
+                let plane_w = mcu_cols * h_blocks * 8;
                 let qt_id = comp.quant_table_id as usize;
                 let dc_id = comp.dc_table_id as usize;
                 let ac_id = comp.ac_table_id as usize;
@@ -878,34 +835,15 @@ pub fn decode_mjpeg_to_rgb8(data: &[u8], output: &mut Vec<u8>) -> Result<(u32, u
                         let block =
                             decode_block(&mut reader, dc_ht, ac_ht, quant, &mut prev_dc[comp_idx])?;
 
-                        // Write block to component plane
-                        // Component plane coordinates: the MCU covers a region
-                        // scaled by sampling factors relative to the full plane.
-                        let comp_scale_x = max_h / h_blocks;
-                        let comp_scale_y = max_v / v_blocks;
-                        let _ = comp_scale_x; // not used here; plane is at component resolution
-                        let _ = comp_scale_y;
-
-                        // The component's plane is at full resolution (plane_w x plane_h).
-                        // For subsampled components, we need to account for the
-                        // scaling: the MCU position in the component plane is
-                        // mcu_col * h_blocks * 8 + h_block * 8.
                         let bx = (mcu_col * h_blocks + h_block) * 8;
                         let by = (mcu_row * v_blocks + v_block) * 8;
-
                         let plane = &mut planes[comp_idx];
-                        for row in 0..8 {
-                            let py = by + row;
-                            if py >= plane_h {
-                                continue;
-                            }
-                            let dst_off = py * plane_w + bx;
-                            for col in 0..8 {
-                                let px = bx + col;
-                                if px >= plane_w {
-                                    continue;
-                                }
-                                plane[dst_off + col] = block[row * 8 + col] as u8;
+                        for (row, block_row) in block.as_chunks::<8>().0.iter().enumerate() {
+                            let dst_off = (by + row) * plane_w + bx;
+                            for (dst, &value) in
+                                plane[dst_off..dst_off + 8].iter_mut().zip(block_row)
+                            {
+                                *dst = value as u8;
                             }
                         }
                     }
@@ -922,6 +860,7 @@ pub fn decode_mjpeg_to_rgb8(data: &[u8], output: &mut Vec<u8>) -> Result<(u32, u
     if num_components == 1 {
         // Grayscale
         let y_plane = &planes[0];
+        let plane_w = mcu_cols * mcu_w;
         for row in 0..height {
             for col in 0..width {
                 let y = y_plane[row * plane_w + col];
@@ -1100,6 +1039,36 @@ mod tests {
                 (v - val).abs() <= 1,
                 "IDCT DC-only should be uniform, got {v} vs {val}"
             );
+        }
+    }
+
+    #[test]
+    fn idct_matches_the_jpeg_basis() {
+        let mut coefficients = [0; 64];
+        coefficients[0] = 400;
+        coefficients[1] = -177;
+        coefficients[2] = 96;
+        coefficients[13] = -40;
+        coefficients[28] = 156;
+        let mut actual = coefficients;
+        idct_8x8(&mut actual);
+        let basis = |pixel: usize, frequency: usize| {
+            if frequency == 0 {
+                1.0
+            } else {
+                let angle = std::f64::consts::PI * ((2 * pixel + 1) * frequency) as f64 / 16.0;
+                std::f64::consts::SQRT_2 * angle.cos()
+            }
+        };
+        for (i, &got) in actual.iter().enumerate() {
+            let expected: f64 = coefficients
+                .iter()
+                .enumerate()
+                .map(|(j, &coefficient)| {
+                    f64::from(coefficient) * basis(i % 8, j % 8) * basis(i / 8, j / 8)
+                })
+                .sum();
+            assert!((f64::from(got) - expected).abs() <= 2.0);
         }
     }
 

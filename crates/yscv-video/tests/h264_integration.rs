@@ -89,6 +89,21 @@ fn h264_baseline_pframes_decode_bit_exact() {
 }
 
 #[test]
+fn mp4_presentation_timestamps_survive_flush_and_seek() -> Result<(), yscv_video::VideoError> {
+    let path = fixture("pframes_baseline_64x64_deblock.mp4");
+    let mut reader = Mp4VideoReader::open(&path)?;
+    for _ in 0..2 {
+        let mut timestamps = Vec::new();
+        while let Some(frame) = reader.next_frame()? {
+            timestamps.push(frame.timestamp_us);
+        }
+        assert_eq!(timestamps, [0, 100_000, 200_000, 300_000, 400_000, 500_000]);
+        reader.seek_start();
+    }
+    Ok(())
+}
+
+#[test]
 fn h264_baseline_pframes_subpartitions_decode_bit_exact() {
     // 8 frames whose P-slices use P_8x8 / P_8x8ref0 sub-macroblock partitions
     // next to intra macroblocks — exercises sub-partition motion-vector

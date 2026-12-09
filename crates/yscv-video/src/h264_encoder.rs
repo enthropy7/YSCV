@@ -328,37 +328,14 @@ fn dequantize_4x4(coeffs: &mut [i32; 16], qp: u8) {
 // CAVLC encoding (write direction — mirrors the decode tables in cavlc.rs)
 // ---------------------------------------------------------------------------
 
-/// Encode a 4x4 block of quantized coefficients using CAVLC, writing to a BitWriter.
-///
-/// `nc` is the predicted number of non-zero coefficients (context).
-/// Returns the actual number of non-zero coefficients for neighbor tracking.
-fn cavlc_encode_block(writer: &mut BitWriter, coeffs: &[i32; 16], nc: i32) -> usize {
-    // Scan coefficients in zigzag order and collect non-zero levels
+/// Encode residual coefficients in scan order, excluding DC for AC blocks.
+fn cavlc_encode_block(writer: &mut BitWriter, scan: &[i32], nc: usize) -> usize {
     let mut levels = [0i32; 16];
-    let mut total_coeffs: usize = 0;
-
-    // Build scan-order coefficient array
-    let mut scan_coeffs = [0i32; 16];
-    for i in 0..16 {
-        scan_coeffs[ZIGZAG_SCAN_4X4[i]] = coeffs[i];
-    }
-
-    // Find the last non-zero coefficient in scan order
-    let mut last_nonzero: Option<usize> = None;
-    for i in (0..16).rev() {
-        if scan_coeffs[i] != 0 {
-            last_nonzero = Some(i);
-            break;
-        }
-    }
-
-    let last_nonzero = match last_nonzero {
-        Some(v) => v,
-        None => {
-            // All zeros: write coeff_token for (0,0)
-            write_coeff_token(writer, 0, 0, nc);
-            return 0;
-        }
+    let mut total_coeffs = 0;
+    let chroma_dc = scan.len() == 4;
+    let Some(last_nonzero) = scan.iter().rposition(|&value| value != 0) else {
+        write_coeff_token(writer, 0, 0, nc, chroma_dc);
+        return 0;
     };
 
     // Collect non-zero coefficients and count zeros (reverse scan order for CAVLC)
@@ -367,13 +344,13 @@ fn cavlc_encode_block(writer: &mut BitWriter, coeffs: &[i32; 16], nc: i32) -> us
     let mut total_zeros = 0usize;
     let mut current_run = 0usize;
 
-    for i in (0..=last_nonzero).rev() {
-        if scan_coeffs[i] != 0 {
+    for &coefficient in scan[..=last_nonzero].iter().rev() {
+        if coefficient != 0 {
             if total_coeffs > 0 {
                 runs[run_count] = current_run;
                 run_count += 1;
             }
-            levels[total_coeffs] = scan_coeffs[i];
+            levels[total_coeffs] = coefficient;
             total_coeffs += 1;
             current_run = 0;
         } else {
@@ -399,7 +376,7 @@ fn cavlc_encode_block(writer: &mut BitWriter, coeffs: &[i32; 16], nc: i32) -> us
     }
 
     // Write coeff_token
-    write_coeff_token(writer, total_coeffs as u8, trailing_ones as u8, nc);
+    write_coeff_token(writer, total_coeffs, trailing_ones, nc, chroma_dc);
 
     // Write trailing ones signs (in order, 1 bit each)
     for i in 0..trailing_ones {
@@ -445,14 +422,27 @@ fn cavlc_encode_block(writer: &mut BitWriter, coeffs: &[i32; 16], nc: i32) -> us
         if suffix_length == 0 {
             suffix_length = 1;
         }
-        if level.unsigned_abs() > (3 << (suffix_length - 1)) {
+        if suffix_length < 6 && level.unsigned_abs() > (3 << (suffix_length - 1)) {
             suffix_length += 1;
         }
     }
 
     // Write total_zeros
-    if total_coeffs < 16 {
-        write_total_zeros(writer, total_zeros as u8, total_coeffs as u8);
+    if total_coeffs < scan.len() {
+        use super::cavlc::{
+            CHROMA_DC_TOTAL_ZEROS_BITS, CHROMA_DC_TOTAL_ZEROS_LEN, TOTAL_ZEROS_BITS,
+            TOTAL_ZEROS_LEN,
+        };
+        let row = total_coeffs - 1;
+        let (bits, lengths): (&[u8], &[u8]) = if chroma_dc {
+            (
+                &CHROMA_DC_TOTAL_ZEROS_BITS[row],
+                &CHROMA_DC_TOTAL_ZEROS_LEN[row],
+            )
+        } else {
+            (&TOTAL_ZEROS_BITS[row], &TOTAL_ZEROS_LEN[row])
+        };
+        writer.write_bits(u32::from(bits[total_zeros]), lengths[total_zeros]);
     }
 
     // Write run_before for each coefficient (except last)
@@ -462,7 +452,11 @@ fn cavlc_encode_block(writer: &mut BitWriter, coeffs: &[i32; 16], nc: i32) -> us
             break;
         }
         let run = runs[i];
-        write_run_before(writer, run as u8, zeros_left as u8);
+        let row = zeros_left.min(7) - 1;
+        writer.write_bits(
+            u32::from(super::cavlc::RUN_BITS[row][run]),
+            super::cavlc::RUN_LEN[row][run],
+        );
         zeros_left = zeros_left.saturating_sub(run);
     }
 
@@ -496,296 +490,59 @@ const fn encode_level_code(level_code: u32, suffix_length: u8) -> (u32, u32, u8)
     }
 }
 
-/// Write coeff_token VLC.
-fn write_coeff_token(writer: &mut BitWriter, total_coeffs: u8, trailing_ones: u8, nc: i32) {
-    if nc >= 8 {
-        // Fixed-length 6-bit code for nC >= 8
-        let code = if total_coeffs == 0 {
-            3u32
-        } else {
-            ((total_coeffs as u32 - 1) << 2) | trailing_ones as u32
-        };
-        writer.write_bits(code, 6);
-        return;
-    }
-
-    // Use VLC tables matching the decode tables in cavlc.rs
-    let table: &[(u32, u8, u8, u8)] = match nc {
-        0..=1 => COEFF_TOKEN_ENC_0_1,
-        2..=3 => COEFF_TOKEN_ENC_2_3,
-        4..=7 => COEFF_TOKEN_ENC_4_7,
-        _ => COEFF_TOKEN_ENC_0_1, // fallback
+/// Write coeff_token using the same tables as the decoder.
+fn write_coeff_token(
+    writer: &mut BitWriter,
+    total_coeffs: usize,
+    trailing_ones: usize,
+    nc: usize,
+    chroma_dc: bool,
+) {
+    use super::cavlc::{
+        CHROMA_DC_COEFF_TOKEN_BITS, CHROMA_DC_COEFF_TOKEN_LEN, COEFF_TOKEN_BITS, COEFF_TOKEN_LEN,
     };
-
-    for &(pattern, length, tc, t1) in table {
-        if tc == total_coeffs && t1 == trailing_ones {
-            writer.write_bits(pattern, length);
-            return;
-        }
-    }
-
-    // Fallback: write as fixed-length if not found in truncated table
-    // This shouldn't happen for total_coeffs <= 4 which covers most I-frame blocks
-    let code = if total_coeffs == 0 {
-        3u32
+    let index = 4 * total_coeffs + trailing_ones;
+    let (bits, lengths): (&[u8], &[u8]) = if chroma_dc {
+        (&CHROMA_DC_COEFF_TOKEN_BITS, &CHROMA_DC_COEFF_TOKEN_LEN)
     } else {
-        ((total_coeffs as u32 - 1) << 2) | trailing_ones as u32
+        let row = match nc {
+            0..=1 => 0,
+            2..=3 => 1,
+            4..=7 => 2,
+            _ => 3,
+        };
+        (&COEFF_TOKEN_BITS[row], &COEFF_TOKEN_LEN[row])
     };
-    writer.write_bits(code, 6);
+    writer.write_bits(u32::from(bits[index]), lengths[index]);
 }
 
-// Encoding tables: (pattern, bit_length, total_coeffs, trailing_ones)
-// Mirror of decode tables from cavlc.rs
+/// Neighbor coefficient counts for one component across macroblocks.
+struct NonzeroCounts {
+    above: Vec<i32>,
+    left: [i32; 4],
+}
 
-const COEFF_TOKEN_ENC_0_1: &[(u32, u8, u8, u8)] = &[
-    (0b1, 1, 0, 0),
-    (0b000101, 6, 1, 0),
-    (0b01, 2, 1, 1),
-    (0b00000111, 8, 2, 0),
-    (0b000100, 6, 2, 1),
-    (0b001, 3, 2, 2),
-    (0b000000111, 9, 3, 0),
-    (0b00000110, 8, 3, 1),
-    (0b0000101, 7, 3, 2),
-    (0b00011, 5, 3, 3),
-    (0b0000000111, 10, 4, 0),
-    (0b000000110, 9, 4, 1),
-    (0b00000101, 8, 4, 2),
-    (0b000011, 6, 4, 3),
-];
-
-const COEFF_TOKEN_ENC_2_3: &[(u32, u8, u8, u8)] = &[
-    (0b11, 2, 0, 0),
-    (0b001011, 6, 1, 0),
-    (0b10, 2, 1, 1),
-    (0b000111, 6, 2, 0),
-    (0b00111, 5, 2, 1),
-    (0b011, 3, 2, 2),
-    (0b0000111, 7, 3, 0),
-    (0b001010, 6, 3, 1),
-    (0b001001, 6, 3, 2),
-    (0b00101, 5, 3, 3),
-    (0b00000111, 8, 4, 0),
-    (0b0000110, 7, 4, 1),
-    (0b000110, 6, 4, 2),
-    (0b00100, 5, 4, 3),
-];
-
-const COEFF_TOKEN_ENC_4_7: &[(u32, u8, u8, u8)] = &[
-    (0b1111, 4, 0, 0),
-    (0b001111, 6, 1, 0),
-    (0b1110, 4, 1, 1),
-    (0b001011, 6, 2, 0),
-    (0b01111, 5, 2, 1),
-    (0b1101, 4, 2, 2),
-    (0b001000, 6, 3, 0),
-    (0b01110, 5, 3, 1),
-    (0b01101, 5, 3, 2),
-    (0b1100, 4, 3, 3),
-    (0b0000111, 7, 4, 0),
-    (0b001110, 6, 4, 1),
-    (0b001010, 6, 4, 2),
-    (0b1011, 4, 4, 3),
-];
-
-/// Write total_zeros VLC.
-fn write_total_zeros(writer: &mut BitWriter, total_zeros: u8, total_coeffs: u8) {
-    // Use the same tables as decode (cavlc.rs), encoding direction
-    let table: &[(u32, u8, u8)] = match total_coeffs {
-        1 => TOTAL_ZEROS_ENC_TC1,
-        2 => TOTAL_ZEROS_ENC_TC2,
-        3 => TOTAL_ZEROS_ENC_TC3,
-        4 => TOTAL_ZEROS_ENC_TC4,
-        _ => {
-            // For tc > 4, use simple unary-like codes
-            // Spec tables 9-7(e)..9-7(o) — simplified: just write value in ue(v)
-            write_ue_total_zeros(writer, total_zeros);
-            return;
-        }
-    };
-
-    for &(pattern, length, value) in table {
-        if value == total_zeros {
-            writer.write_bits(pattern, length);
-            return;
+impl NonzeroCounts {
+    fn new(width: usize) -> Self {
+        Self {
+            above: vec![-1; width],
+            left: [-1; 4],
         }
     }
 
-    // Fallback for values not in truncated table
-    write_ue_total_zeros(writer, total_zeros);
-}
-
-fn write_ue_total_zeros(writer: &mut BitWriter, total_zeros: u8) {
-    writer.write_ue(total_zeros as u32);
-}
-
-// Encoding total_zeros tables: (pattern, bit_length, value)
-// Mirror of decode tables from cavlc.rs
-
-const TOTAL_ZEROS_ENC_TC1: &[(u32, u8, u8)] = &[
-    (0b1, 1, 0),
-    (0b011, 3, 1),
-    (0b010, 3, 2),
-    (0b0011, 4, 3),
-    (0b0010, 4, 4),
-    (0b00011, 5, 5),
-    (0b00010, 5, 6),
-    (0b00001, 5, 7),
-    (0b000001, 6, 8),
-    (0b0000001, 7, 9),
-    (0b00000001, 8, 10),
-    (0b000000001, 9, 11),
-    (0b0000000001, 10, 12),
-    (0b00000000011, 11, 13),
-    (0b00000000010, 11, 14),
-    (0b00000000001, 11, 15),
-];
-
-const TOTAL_ZEROS_ENC_TC2: &[(u32, u8, u8)] = &[
-    (0b111, 3, 0),
-    (0b110, 3, 1),
-    (0b101, 3, 2),
-    (0b100, 3, 3),
-    (0b011, 3, 4),
-    (0b0101, 4, 5),
-    (0b0100, 4, 6),
-    (0b0011, 4, 7),
-    (0b0010, 4, 8),
-    (0b00011, 5, 9),
-    (0b00010, 5, 10),
-    (0b000011, 6, 11),
-    (0b000010, 6, 12),
-    (0b000001, 6, 13),
-    (0b000000, 6, 14),
-];
-
-const TOTAL_ZEROS_ENC_TC3: &[(u32, u8, u8)] = &[
-    (0b0101, 4, 0),
-    (0b111, 3, 1),
-    (0b110, 3, 2),
-    (0b101, 3, 3),
-    (0b0100, 4, 4),
-    (0b0011, 4, 5),
-    (0b100, 3, 6),
-    (0b011, 3, 7),
-    (0b0010, 4, 8),
-    (0b00011, 5, 9),
-    (0b00010, 5, 10),
-    (0b000001, 6, 11),
-    (0b00001, 5, 12),
-    (0b000000, 6, 13),
-];
-
-const TOTAL_ZEROS_ENC_TC4: &[(u32, u8, u8)] = &[
-    (0b00011, 5, 0),
-    (0b111, 3, 1),
-    (0b0101, 4, 2),
-    (0b0100, 4, 3),
-    (0b110, 3, 4),
-    (0b101, 3, 5),
-    (0b100, 3, 6),
-    (0b0011, 4, 7),
-    (0b011, 3, 8),
-    (0b00010, 5, 9),
-    (0b00001, 5, 10),
-    (0b00000, 5, 11),
-    (0b0010, 4, 12),
-];
-
-/// Write run_before VLC.
-fn write_run_before(writer: &mut BitWriter, run: u8, zeros_left: u8) {
-    match zeros_left {
-        0 => {}
-        1 => {
-            writer.write_bit(if run == 0 { 1 } else { 0 });
-        }
-        2 => match run {
-            0 => writer.write_bit(1),
-            1 => {
-                writer.write_bit(0);
-                writer.write_bit(1);
-            }
-            _ => {
-                writer.write_bit(0);
-                writer.write_bit(0);
-            }
-        },
-        3 => match run {
-            0 => writer.write_bits(0b11, 2),
-            1 => writer.write_bits(0b10, 2),
-            2 => writer.write_bits(0b01, 2),
-            _ => writer.write_bits(0b00, 2),
-        },
-        4 => match run {
-            0 => writer.write_bits(0b11, 2),
-            1 => writer.write_bits(0b10, 2),
-            2 => writer.write_bits(0b01, 2),
-            3 => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(1);
-            }
-            _ => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(0);
-            }
-        },
-        5 => match run {
-            0 => writer.write_bits(0b11, 2),
-            1 => writer.write_bits(0b10, 2),
-            2 => writer.write_bits(0b01, 2),
-            3 => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(1);
-            }
-            4 => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(0);
-                writer.write_bit(1);
-            }
-            _ => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(0);
-                writer.write_bit(0);
-            }
-        },
-        6 => match run {
-            0 => writer.write_bits(0b11, 2),
-            1 => writer.write_bits(0b10, 2),
-            2 => writer.write_bits(0b01, 2),
-            3 => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(1);
-            }
-            4 => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(0);
-                writer.write_bit(1);
-            }
-            5 => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(0);
-                writer.write_bit(0);
-                writer.write_bit(1);
-            }
-            _ => {
-                writer.write_bits(0b00, 2);
-                writer.write_bit(0);
-                writer.write_bit(0);
-                writer.write_bit(0);
-            }
-        },
-        _ => {
-            // zeros_left >= 7: prefix code — run zeros + 1
-            for _ in 0..run {
-                writer.write_bit(0);
-            }
-            writer.write_bit(1);
-        }
+    fn write(&mut self, writer: &mut BitWriter, scan: Option<&[i32]>, x: usize, row: usize) {
+        let (left, above) = (self.left[row], self.above[x]);
+        let nc = if left >= 0 && above >= 0 {
+            (left + above + 1) / 2
+        } else {
+            left.max(above).max(0)
+        } as usize;
+        let count = scan.map_or(0, |scan| cavlc_encode_block(writer, scan, nc)) as i32;
+        self.above[x] = count;
+        self.left[row] = count;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Emulation prevention byte insertion
 // ---------------------------------------------------------------------------
 
 /// Insert emulation prevention bytes (0x00 0x00 0x03 before 0x00, 0x01, 0x02, 0x03).
@@ -1135,12 +892,10 @@ impl H264Encoder {
         w.write_ue(2);
         // pic_parameter_set_id = 0
         w.write_ue(0);
-        // frame_num (log2_max_frame_num = 4 bits)
-        w.write_bits(self.frame_num & 0xF, 4);
-        // idr_pic_id
-        w.write_ue(self.frame_num);
-        // pic_order_cnt_lsb (log2_max_pic_order_cnt_lsb = 4 bits)
-        w.write_bits((self.frame_num * 2) & 0xF, 4);
+        // Every picture is an IDR, so both frame_num and picture order reset.
+        w.write_bits(0, 4);
+        w.write_ue(self.frame_num & 1); // idr_pic_id
+        w.write_bits(0, 4); // pic_order_cnt_lsb
         // dec_ref_pic_marking: no_output_of_prior_pics=0, long_term_reference=0
         w.write_bit(0); // no_output_of_prior_pics_flag
         w.write_bit(0); // long_term_reference_flag
@@ -1181,15 +936,14 @@ impl H264Encoder {
                 (&y_owned, &u_owned, &v_owned)
             };
 
-        // Track non-zero coefficient counts for CAVLC context
-        // nC is derived from neighbors; for simplicity use 0 for the first MB row
-        // and track per-block values
-        let mut nc_above = vec![0i32; mb_w * 4]; // 4 blocks per MB horizontally
-        let mut nc_left = [0i32; 4]; // 4 blocks vertically
-
+        let mut counts = [
+            NonzeroCounts::new(mb_w * 4),
+            NonzeroCounts::new(mb_w * 2),
+            NonzeroCounts::new(mb_w * 2),
+        ];
         for mb_y in 0..mb_h {
-            for i in 0..4 {
-                nc_left[i] = 0;
+            for plane in &mut counts {
+                plane.left.fill(-1);
             }
             for mb_x in 0..mb_w {
                 self.encode_macroblock(
@@ -1202,8 +956,7 @@ impl H264Encoder {
                     uv_w,
                     mb_x,
                     mb_y,
-                    &mut nc_above,
-                    &mut nc_left,
+                    &mut counts,
                 );
             }
         }
@@ -1229,8 +982,7 @@ impl H264Encoder {
         uv_w: usize,
         mb_x: usize,
         mb_y: usize,
-        nc_above: &mut [i32],
-        nc_left: &mut [i32],
+        counts: &mut [NonzeroCounts; 3],
     ) {
         // mb_type = 0 (I_NxN for Intra_4x4 in Baseline)
         // Actually for simplicity, use Intra_16x16 with DC prediction:
@@ -1239,21 +991,13 @@ impl H264Encoder {
         // This is complex. For simplicity, use I_4x4 with mb_type=0.
         w.write_ue(0); // mb_type = 0 (I_4x4)
 
-        // For I_4x4: encode prev_intra4x4_pred_mode_flag for each of 16 4x4 blocks
-        // Use DC prediction (mode 2) for all blocks.
-        // prev_intra4x4_pred_mode_flag: if predicted mode == actual mode, write 1
-        // Otherwise write 0 + rem_intra4x4_pred_mode (3 bits)
-        // For simplicity: predicted mode won't match DC in general, so write 0 + mode
-        for _ in 0..16 {
-            w.write_bit(0); // prev_intra4x4_pred_mode_flag = 0
-            w.write_bits(2, 3); // rem_intra4x4_pred_mode = 2 (DC)
-        }
+        // Every neighbor uses DC, and an unavailable neighbor also predicts DC.
+        w.write_bits(u16::MAX.into(), 16);
 
         // intra_chroma_pred_mode = 0 (DC)
         w.write_ue(0);
 
         // Encode luma 4x4 blocks (16 blocks in raster scan order within MB)
-        let mut any_luma_nonzero = false;
         let mut luma_nz = [0usize; 16];
 
         // Temporarily encode luma blocks to check coded_block_pattern
@@ -1293,7 +1037,6 @@ impl H264Encoder {
             quantize_4x4(&mut block, self.qp);
 
             if block.iter().any(|&c| c != 0) {
-                any_luma_nonzero = true;
                 luma_nz[blk_idx] = block.iter().filter(|&&c| c != 0).count();
             }
 
@@ -1373,69 +1116,47 @@ impl H264Encoder {
         // Encode coded_block_pattern using ME mapping (Table 9-4)
         w.write_ue(me_code_intra_4x4(cbp));
 
-        if any_luma_nonzero || any_chroma_nonzero {
-            // mb_qp_delta = 0
-            w.write_se(0);
+        if cbp != 0 {
+            w.write_se(0); // mb_qp_delta
+        }
 
-            // Encode luma residual blocks
-            for blk_idx in 0..16 {
-                let blk_y = blk_idx / 4;
-                let blk_x = blk_idx % 4;
-
-                // Check if this 8x8 group is coded
-                let group = (blk_y / 2) * 2 + blk_x / 2;
-                if cbp_luma & (1 << group) == 0 {
-                    // Update nc tracking with 0
-                    nc_above[mb_x * 4 + blk_x] = 0;
-                    if blk_x == 3 {
-                        nc_left[blk_y] = 0;
+        // H.264 codes the four 4x4 blocks of each 8x8 group consecutively.
+        for group in 0..4 {
+            let base_y = (group / 2) * 2;
+            let base_x = (group % 2) * 2;
+            for block in 0..4 {
+                let y = base_y + block / 2;
+                let x = base_x + block % 2;
+                let mut scan = [0; 16];
+                let scan = (cbp_luma & (1 << group) != 0).then(|| {
+                    for (i, &coeff) in luma_blocks[y * 4 + x].iter().enumerate() {
+                        scan[ZIGZAG_SCAN_4X4[i]] = coeff;
                     }
-                    continue;
-                }
-
-                // Compute nC from neighbors
-                let nc_a = if blk_x > 0 {
-                    nc_left[blk_y]
-                } else if mb_x > 0 {
-                    nc_above[(mb_x - 1) * 4 + 3]
-                } else {
-                    0
-                };
-                let nc_b = if blk_y > 0 {
-                    nc_above[mb_x * 4 + blk_x]
-                } else {
-                    0
-                };
-                let nc = (nc_a + nc_b + 1) / 2;
-
-                let nz = cavlc_encode_block(w, &luma_blocks[blk_idx], nc);
-
-                nc_above[mb_x * 4 + blk_x] = nz as i32;
-                nc_left[blk_y] = nz as i32;
+                    scan.as_slice()
+                });
+                counts[0].write(w, scan, mb_x * 4 + x, y);
             }
+        }
 
-            // Encode chroma DC coefficients (2x2 for each U and V)
-            if cbp_chroma > 0 {
-                // Chroma DC: extract DC coefficient from each 4x4 chroma block
-                for chroma_blocks in [&chroma_blocks_u, &chroma_blocks_v] {
-                    let mut dc_block = [0i32; 16];
-                    for i in 0..4 {
-                        dc_block[i] = chroma_blocks[i][0]; // DC coefficient is at position [0]
+        if cbp_chroma != 0 {
+            for blocks in [&chroma_blocks_u, &chroma_blocks_v] {
+                let dc = blocks.map(|block| block[0]);
+                cavlc_encode_block(w, &dc, 0);
+            }
+        }
+        for (plane, blocks) in counts[1..]
+            .iter_mut()
+            .zip([chroma_blocks_u, chroma_blocks_v])
+        {
+            for (block_index, coeffs) in blocks.iter().enumerate() {
+                let mut scan = [0; 15];
+                let scan = (cbp_chroma == 2).then(|| {
+                    for (i, &coeff) in coeffs.iter().enumerate().skip(1) {
+                        scan[ZIGZAG_SCAN_4X4[i] - 1] = coeff;
                     }
-                    // Encode as CAVLC block (with nC = -1 for chroma DC)
-                    cavlc_encode_block(w, &dc_block, -1);
-                }
-
-                // Chroma AC coefficients
-                if cbp_chroma >= 2 {
-                    for chroma_blocks in [&chroma_blocks_u, &chroma_blocks_v] {
-                        for blk_idx in 0..4 {
-                            let mut ac_block = chroma_blocks[blk_idx];
-                            ac_block[0] = 0; // DC already encoded
-                            cavlc_encode_block(w, &ac_block, 0);
-                        }
-                    }
-                }
+                    scan.as_slice()
+                });
+                plane.write(w, scan, mb_x * 2 + block_index % 2, block_index / 2);
             }
         }
     }
@@ -1502,6 +1223,32 @@ const fn me_code_intra_4x4(cbp: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cavlc_residuals_round_trip_for_luma_and_chroma() {
+        use super::super::cavlc::{
+            BitReader, decode_cavlc_block_max, expand_cavlc_to_coefficients,
+        };
+
+        let luma = [0, -6, 2, 0, 0, 9, 0, 5, 0, 0, -2, 3, 0, 1, -1, 0];
+        let chroma_dc = [0, 6, 0, -3];
+        for (coeffs, nc) in [
+            (luma.as_slice(), 0),
+            (luma.as_slice(), 3),
+            (luma.as_slice(), 6),
+            (luma.as_slice(), 8),
+            (&luma[1..], 5),
+            (chroma_dc.as_slice(), -1),
+        ] {
+            let mut writer = BitWriter::new();
+            cavlc_encode_block(&mut writer, coeffs, nc.max(0) as usize);
+            writer.rbsp_trailing_bits();
+            let bytes = writer.into_bytes();
+            let result = decode_cavlc_block_max(&mut BitReader::new(&bytes), nc, coeffs.len())
+                .expect("decode residual written by the encoder");
+            assert_eq!(expand_cavlc_to_coefficients(&result, coeffs.len()), coeffs);
+        }
+    }
 
     #[test]
     fn forward_inverse_dct_roundtrip() {
