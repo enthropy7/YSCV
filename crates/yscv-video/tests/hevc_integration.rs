@@ -309,40 +309,71 @@ fn software_hevc_inter_gops_match_references() -> Result<(), Box<dyn std::error:
 #[test]
 fn software_hevc_multiple_references_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
     // libx265 at CRF 20, testsrc2 with four references, five merge candidates,
-    // three B pictures, B-pyramid, asymmetric partitions, and WPP. Temporal
-    // MVP and explicit weights are disabled.
-    let expected = [
-        0xbf9afdcd1210cdb8,
-        0x4aa4272d47d3ff9b,
-        0x9940b79fd2e11c13,
-        0x8f19ec08c8acf7ae,
-        0x76f4178dac118c40,
-        0xe1e441702c77bc37,
-        0xbff7f242810d030c,
-        0x0136ba18ada7a374,
-        0x606df40c080da43f,
-        0x2cf2807fcf0f935a,
-        0xbcd838407dc4f6a4,
-        0x6a6914e8b0bd0af6,
-        0x862cdcc152f26d99,
-        0xc58b30a7d2581f54,
-        0x0d1def51a66c3014,
-        0x236371b6688ff578,
-        0xc998458d010431f8,
+    // three consecutive B pictures, B-pyramid, asymmetric partitions and
+    // WPP. The second fixture enables temporal MVP and weighted prediction.
+    let cases = [
+        (
+            "main10_pb_refs_wpp_320x240.mp4",
+            [
+                0xbf9afdcd1210cdb8,
+                0x4aa4272d47d3ff9b,
+                0x9940b79fd2e11c13,
+                0x8f19ec08c8acf7ae,
+                0x76f4178dac118c40,
+                0xe1e441702c77bc37,
+                0xbff7f242810d030c,
+                0x0136ba18ada7a374,
+                0x606df40c080da43f,
+                0x2cf2807fcf0f935a,
+                0xbcd838407dc4f6a4,
+                0x6a6914e8b0bd0af6,
+                0x862cdcc152f26d99,
+                0xc58b30a7d2581f54,
+                0x0d1def51a66c3014,
+                0x236371b6688ff578,
+                0xc998458d010431f8,
+            ],
+        ),
+        (
+            "main10_pb_tmvp_wpp_320x240.mp4",
+            [
+                0xbf9afdcd1210cdb8,
+                0x604fec2c3609192b,
+                0x3c19cf805e397f94,
+                0xa31c6d17dd1e821e,
+                0x76f4178dac118c40,
+                0xf1d43cef26859f53,
+                0x13ba35a4931344ab,
+                0xed75f534287e6ac8,
+                0x9270ffec8cfe0b49,
+                0x300635e50b920aa4,
+                0x0b0c1c1b646244ab,
+                0x7bb89ca64d00ec11,
+                0x666fdff7c1157e47,
+                0x9cab35738d158653,
+                0x11f4e9516a44398f,
+                0xdac7780dbf965f54,
+                0x013579f21ba8e90a,
+            ],
+        ),
     ];
-    let mut reader = Mp4VideoReader::open(&fixture("main10_pb_refs_wpp_320x240.mp4"))?;
-    for (index, digest) in expected.into_iter().enumerate() {
-        let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
-        assert_eq!((frame.width, frame.height, frame.bit_depth), (320, 240, 10));
-        assert_eq!(frame.timestamp_us, index as u64 * 200_000);
-        assert_eq!(rgb_digest(&frame.rgb8_data), digest, "frame {index}");
+    for (name, expected) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, digest) in expected.into_iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!((frame.width, frame.height, frame.bit_depth), (320, 240, 10));
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+        reader.seek_start();
+        for digest in expected {
+            let frame = reader
+                .next_frame()?
+                .ok_or("missing HEVC frame after seek")?;
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} after seek");
+        }
     }
-    assert!(reader.next_frame()?.is_none());
-    reader.seek_start();
-    let frame = reader
-        .next_frame()?
-        .ok_or("missing HEVC frame after seek")?;
-    assert_eq!(rgb_digest(&frame.rgb8_data), expected[0]);
     Ok(())
 }
 

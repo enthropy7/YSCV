@@ -8,8 +8,8 @@ use super::hevc_cabac::{CabacDecoder, ContextModel};
 use super::hevc_decoder::{HevcPps, HevcPredMode, HevcSliceType, HevcSps, HevcTileRect};
 use super::hevc_filter::{SaoCtu, apply_picture_sao, deblock_picture};
 use super::hevc_inter::{
-    HevcMv, HevcMvField, HevcReferencePicture, MvFieldView, interpolate_motion_block,
-    parse_inter_prediction_view,
+    HevcCollocatedMotion, HevcMv, HevcMvField, HevcReferencePicture, InterMotion, MvFieldView,
+    ReferenceMotion, interpolate_motion_block, parse_inter_prediction_view, scale_hevc_motion,
 };
 use std::ops::{Index, IndexMut};
 
@@ -674,17 +674,10 @@ pub(crate) struct HevcInterSlice<'a> {
     pub(crate) mvd_l1_zero: bool,
     pub(crate) amp_enabled: bool,
     pub(crate) merge_region_log2: u8,
+    pub(crate) temporal: Option<(&'a HevcCollocatedMotion, Option<usize>)>,
     pub(crate) poc: i32,
     pub(crate) weights: Option<(&'a [super::hevc_decoder::HevcPredictionWeights; 2], [u8; 2])>,
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ReferenceMotion {
-    vector: HevcMv,
-    index: u8,
-}
-
-type InterMotion = [Option<ReferenceMotion>; 2];
 
 #[derive(Clone, Copy)]
 struct PredictionBlock {
@@ -707,7 +700,8 @@ pub(crate) fn decode_base_ctus<'a>(
     deblock_offsets: Option<[i32; 2]>,
     sao_enabled: [bool; 2],
     inter: Option<HevcInterSlice<'a>>,
-) -> Option<[Vec<u16>; 3]> {
+    keep_motion: bool,
+) -> Option<([Vec<u16>; 3], Option<HevcCollocatedMotion>)> {
     let ctu_log2 = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
     let ctu = 1 << ctu_log2;
     let width = sps.pic_width as usize;
@@ -869,7 +863,23 @@ pub(crate) fn decode_base_ctus<'a>(
     if has_sao {
         apply_picture_sao(&mut picture.planes, width, ctu, sps.bit_depth_luma, &sao);
     }
-    Some(picture.planes)
+    let motion = inter.filter(|_| keep_motion).map(|slice| {
+        let field = picture
+            .motion_field
+            .chunks_exact(width / 4)
+            .step_by(4)
+            .flat_map(|row| row.iter().step_by(4).copied())
+            .collect();
+        HevcCollocatedMotion {
+            field,
+            stride: width.div_ceil(16),
+            poc: slice.poc,
+            references: slice
+                .lists
+                .map(|list| list.iter().map(|picture| picture.poc).collect()),
+        }
+    });
+    Some((picture.planes, motion))
 }
 
 struct BasePicture<'a> {
@@ -1374,6 +1384,20 @@ impl<'a> BasePicture<'a> {
                 }
             }
         }
+        if inter.temporal.is_some() {
+            let temporal = std::array::from_fn(|list| {
+                let picture = inter.lists[list].first()?;
+                self.temporal_motion(part, list, picture.poc, inter)
+                    .map(|vector| ReferenceMotion { vector, index: 0 })
+            });
+            if temporal != [None; 2] {
+                if count == wanted {
+                    return temporal;
+                }
+                candidates[count] = temporal;
+                count += 1;
+            }
+        }
         if !inter.lists[1].is_empty() && count >= 2 {
             // Ordered pairs from H.265 Table 8-7.
             let combined = [
@@ -1516,24 +1540,11 @@ impl<'a> BasePicture<'a> {
                     if other_poc == current_poc {
                         Some(vector)
                     } else if scale {
-                        let td =
-                            (i64::from(inter.poc) - i64::from(other_poc)).clamp(-128, 127) as i32;
-                        let tb =
-                            (i64::from(inter.poc) - i64::from(current_poc)).clamp(-128, 127) as i32;
-                        if td == 0 {
-                            return None;
-                        }
-                        let tx = (16384 + (td.abs() >> 1)) / td;
-                        let factor = ((tb * tx + 32) >> 6).clamp(-4096, 4095);
-                        let adjust = |sample: i16| {
-                            let value = factor * i32::from(sample);
-                            (value.signum() * ((value.abs() + 127) >> 8)).clamp(-32768, 32767)
-                                as i16
-                        };
-                        Some(HevcMv {
-                            x: adjust(vector.x),
-                            y: adjust(vector.y),
-                        })
+                        scale_hevc_motion(
+                            vector,
+                            i64::from(inter.poc) - i64::from(other_poc),
+                            i64::from(inter.poc) - i64::from(current_poc),
+                        )
                     } else {
                         None
                     }
@@ -1549,11 +1560,50 @@ impl<'a> BasePicture<'a> {
         } else {
             (above_match, from(&above, true))
         };
-        match (a, b) {
-            (Some(a), Some(b)) if a != b => [a, b],
-            (Some(a), _) | (_, Some(a)) => [a, HevcMv::default()],
-            _ => [HevcMv::default(); 2],
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+        {
+            return [a, b];
         }
+        let temporal = self.temporal_motion(part, list, current_poc, inter);
+        match a.or(b) {
+            Some(spatial) => [spatial, temporal.unwrap_or_default()],
+            None => [temporal.unwrap_or_default(), HevcMv::default()],
+        }
+    }
+
+    fn temporal_motion(
+        &self,
+        part: PredictionBlock,
+        list: usize,
+        reference_poc: i32,
+        inter: HevcInterSlice<'_>,
+    ) -> Option<HevcMv> {
+        let (collocated, preferred_list) = inter.temporal?;
+        let preferred_list = preferred_list.unwrap_or(list);
+        let motion_at = |x: usize, y: usize| {
+            let motion = collocated.field.get(y / 16 * collocated.stride + x / 16)?;
+            let (col_list, selected) = if let Some(selected) = motion[preferred_list] {
+                (preferred_list, selected)
+            } else {
+                (1 - preferred_list, motion[1 - preferred_list]?)
+            };
+            let reference = collocated.references[col_list][usize::from(selected.index)];
+            scale_hevc_motion(
+                selected.vector,
+                i64::from(collocated.poc) - i64::from(reference),
+                i64::from(inter.poc) - i64::from(reference_poc),
+            )
+        };
+        let (right, bottom) = (part.x + part.width, part.y + part.height);
+        if part.y >> self.ctu_log2 == bottom >> self.ctu_log2
+            && right < self.sps.pic_width as usize
+            && bottom < self.sps.pic_height as usize
+            && let Some(motion) = motion_at(right, bottom)
+        {
+            return Some(motion);
+        }
+        motion_at(part.x + part.width / 2, part.y + part.height / 2)
     }
 
     fn transform_tree(

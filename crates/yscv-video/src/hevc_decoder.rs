@@ -2173,8 +2173,8 @@ impl HevcDecoder {
         {
             return Ok(None);
         }
-        let (poc, references, negative_count) = if idr {
-            (0, Vec::new(), 0)
+        let (poc, references, negative_count, temporal_mvp) = if idr {
+            (0, Vec::new(), 0, false)
         } else {
             let Some(previous) = self
                 .base_previous_poc
@@ -2188,10 +2188,8 @@ impl HevcDecoder {
                 return Ok(None);
             }
             let (references, negative_count) = read_hevc_short_term_refs(&mut reader, poc)?;
-            if self.base_temporal_mvp && reader.read_bit()? != 0 {
-                return Ok(None);
-            }
-            (poc, references, negative_count)
+            let temporal_mvp = self.base_temporal_mvp && reader.read_bit()? != 0;
+            (poc, references, negative_count, temporal_mvp)
         };
         let sao = if sps.sample_adaptive_offset_enabled {
             reader.read_bits(2)?
@@ -2240,6 +2238,29 @@ impl HevcDecoder {
             };
             lists = [list0, list1];
             let cabac_init = pps.cabac_init_present && reader.read_bit()? != 0;
+            let temporal = if temporal_mvp {
+                let col_list = usize::from(b_slice && reader.read_bit()? == 0);
+                let col_index = if active[col_list] > 1 {
+                    read_ue_u8(
+                        &mut reader,
+                        "HEVC collocated reference index",
+                        active[col_list] - 1,
+                    )?
+                } else {
+                    0
+                };
+                let col_poc = lists[col_list][usize::from(col_index)].poc;
+                let preferred_list = if lists.iter().flatten().any(|picture| picture.poc > poc) {
+                    Some(1 - col_list)
+                } else {
+                    None
+                };
+                self.dpb
+                    .collocated_motion(col_poc)
+                    .map(|motion| (motion, preferred_list))
+            } else {
+                None
+            };
             let prediction_weights = if (slice_type == 1 && pps.weighted_pred_flag)
                 || (b_slice && pps.weighted_bipred_flag)
             {
@@ -2260,6 +2281,7 @@ impl HevcDecoder {
                 mvd_l1_zero,
                 amp_enabled: self.base_amp_enabled,
                 weights: prediction_weights,
+                temporal,
                 merge_region_log2,
                 poc,
             })
@@ -2353,7 +2375,7 @@ impl HevcDecoder {
         let Some(tiles) = checked_tile_rects(pps, cols, rows) else {
             return Ok(None);
         };
-        let Some([luma, cb, cr]) = super::hevc_syntax::decode_base_ctus(
+        let Some(([luma, cb, cr], motion)) = super::hevc_syntax::decode_base_ctus(
             data,
             &subsets,
             &tiles,
@@ -2365,6 +2387,7 @@ impl HevcDecoder {
             (!deblocking_disabled).then_some(deblock_offsets),
             [sao & 2 != 0, sao & 1 != 0],
             inter,
+            self.base_temporal_mvp && reference,
         ) else {
             return Ok(None);
         };
@@ -2386,15 +2409,18 @@ impl HevcDecoder {
         };
         self.dpb.retain_short_term(&references);
         if reference {
-            self.dpb.add(super::hevc_inter::HevcReferencePicture {
-                poc,
-                luma,
-                cb,
-                cr,
-                width,
-                height,
-                is_long_term: false,
-            });
+            self.dpb.add_with_motion(
+                super::hevc_inter::HevcReferencePicture {
+                    poc,
+                    luma,
+                    cb,
+                    cr,
+                    width,
+                    height,
+                    is_long_term: false,
+                },
+                motion,
+            );
             if temporal_id == 0 {
                 self.base_previous_poc = Some(poc);
             }

@@ -144,12 +144,18 @@ pub struct HevcReferencePicture {
 // Decoded Picture Buffer (DPB)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+struct HevcDpbEntry {
+    picture: HevcReferencePicture,
+    motion: Option<HevcCollocatedMotion>,
+}
+
 /// Decoded Picture Buffer — manages reference pictures for inter prediction.
 ///
 /// The maximum size is derived from `sps_max_dec_pic_buffering_minus1 + 1`.
 #[derive(Debug)]
 pub struct HevcDpb {
-    pictures: Vec<HevcReferencePicture>,
+    pictures: Vec<HevcDpbEntry>,
     max_size: usize,
 }
 
@@ -166,26 +172,48 @@ impl HevcDpb {
     ///
     /// If the buffer is at capacity the oldest picture is bumped first.
     pub fn add(&mut self, pic: HevcReferencePicture) {
+        self.add_with_motion(pic, None);
+    }
+
+    pub(crate) fn add_with_motion(
+        &mut self,
+        picture: HevcReferencePicture,
+        motion: Option<HevcCollocatedMotion>,
+    ) {
         if self.pictures.len() >= self.max_size {
             self.bump();
         }
-        self.pictures.push(pic);
+        self.pictures.push(HevcDpbEntry { picture, motion });
+    }
+
+    pub(crate) fn collocated_motion(&self, poc: i32) -> Option<&HevcCollocatedMotion> {
+        self.pictures
+            .iter()
+            .find(|p| p.picture.poc == poc)?
+            .motion
+            .as_ref()
     }
 
     /// Look up a reference picture by its POC.
     pub fn get_by_poc(&self, poc: i32) -> Option<&HevcReferencePicture> {
-        self.pictures.iter().find(|p| p.poc == poc)
+        self.pictures
+            .iter()
+            .map(|p| &p.picture)
+            .find(|p| p.poc == poc)
     }
 
     pub(crate) fn retain_short_term(&mut self, references: &[HevcShortTermReference]) {
-        self.pictures
-            .retain(|picture| references.iter().any(|entry| entry.poc == picture.poc));
+        self.pictures.retain(|picture| {
+            references
+                .iter()
+                .any(|entry| entry.poc == picture.picture.poc)
+        });
     }
 
     /// Mark a picture as unused by setting its long-term flag to false and
     /// removing it from the buffer.
     pub fn mark_unused(&mut self, poc: i32) {
-        self.pictures.retain(|p| p.poc != poc);
+        self.pictures.retain(|p| p.picture.poc != poc);
     }
 
     /// Remove the oldest picture (lowest POC) to make room.
@@ -198,7 +226,7 @@ impl HevcDpb {
             .pictures
             .iter()
             .enumerate()
-            .min_by_key(|(_, p)| p.poc)
+            .min_by_key(|(_, p)| p.picture.poc)
             .map(|(i, _)| i)
             .unwrap_or(0);
         self.pictures.remove(min_idx);
@@ -260,6 +288,47 @@ impl HevcMv {
             y: self.y.saturating_neg(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReferenceMotion {
+    pub(crate) vector: HevcMv,
+    pub(crate) index: u8,
+}
+
+pub(crate) type InterMotion = [Option<ReferenceMotion>; 2];
+
+#[derive(Debug)]
+pub(crate) struct HevcCollocatedMotion {
+    pub(crate) field: Vec<InterMotion>,
+    pub(crate) stride: usize,
+    pub(crate) poc: i32,
+    pub(crate) references: [Vec<i32>; 2],
+}
+
+pub(crate) fn scale_hevc_motion(
+    vector: HevcMv,
+    source_distance: i64,
+    target_distance: i64,
+) -> Option<HevcMv> {
+    if source_distance == target_distance {
+        return Some(vector);
+    }
+    let td = source_distance.clamp(-128, 127) as i32;
+    let tb = target_distance.clamp(-128, 127) as i32;
+    if td == 0 {
+        return None;
+    }
+    let tx = (16384 + (td.abs() >> 1)) / td;
+    let factor = ((tb * tx + 32) >> 6).clamp(-4096, 4095);
+    let adjust = |sample: i16| {
+        let value = factor * i32::from(sample);
+        (value.signum() * ((value.abs() + 127) >> 8)).clamp(-32768, 32767) as i16
+    };
+    Some(HevcMv {
+        x: adjust(vector.x),
+        y: adjust(vector.y),
+    })
 }
 
 /// Per-PU motion information for L0 and L1 reference lists.
