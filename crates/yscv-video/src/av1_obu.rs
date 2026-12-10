@@ -387,6 +387,18 @@ impl Av1SequenceHeader {
 /// `data` should point to the OBU payload *after* the OBU header and size
 /// fields have been consumed.
 pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoError> {
+    parse_sequence_header_with_config(data).map(|(header, _)| header)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Av1SequenceConfig {
+    pub(super) full_range: bool,
+    decoder_model_info_present: bool,
+}
+
+pub(super) fn parse_sequence_header_with_config(
+    data: &[u8],
+) -> Result<(Av1SequenceHeader, Av1SequenceConfig), VideoError> {
     let mut r = BitstreamReader::new(data);
 
     let profile = r.read_bits(3)? as u8;
@@ -402,6 +414,7 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
 
     let mut operating_points_cnt = 1usize;
     let mut operating_point_idc = vec![0u16];
+    let mut buffer_delay_bits = None;
 
     if reduced_still_picture_header {
         // reduced header implies: timing_info_present=0, initial_display_delay_present=0,
@@ -420,8 +433,7 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
 
             let decoder_model_info_present = r.read_bit()? != 0;
             if decoder_model_info_present {
-                // decoder_model_info() — skip the fields
-                let _buffer_delay_length_minus1 = r.read_bits(5)?;
+                buffer_delay_bits = Some(r.read_bits(5)? as u8 + 1);
                 let _num_units_in_decoding_tick = r.read_bits(32)?;
                 let _buffer_removal_time_length_minus1 = r.read_bits(5)?;
                 let _frame_presentation_time_length_minus1 = r.read_bits(5)?;
@@ -439,18 +451,12 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
             if _seq_level_idx > 7 {
                 let _seq_tier = r.read_bit()?;
             }
-            // Skip decoder_model/initial_display_delay if present
-            // (simplified: we only need the structural fields)
-            if timing_info_present {
-                let timing_info_present_flag = r.read_bit()? != 0;
-                if timing_info_present_flag {
-                    // operating_parameters_info — skip
-                    // These depend on buffer_delay_length which we parsed above;
-                    // for a skeleton parser we just skip the bits
-                    // decoder_buffer_delay + encoder_buffer_delay + low_delay_mode_flag
-                    // We don't have the length readily available here, so we skip
-                    // with a simplified approach
-                }
+            if let Some(bits) = buffer_delay_bits
+                && r.read_bit()? != 0
+            {
+                r.read_bits(bits)?; // decoder_buffer_delay
+                r.read_bits(bits)?; // encoder_buffer_delay
+                r.read_bit()?; // low_delay_mode_flag
             }
             if initial_display_delay_present {
                 let has_delay = r.read_bit()? != 0;
@@ -566,8 +572,9 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
     let mut chroma_sample_position = Av1ChromaSamplePosition::Unknown;
     let mut separate_uv_delta_q = false;
 
+    let full_range;
     if monochrome {
-        let _color_range = r.read_bit()?;
+        full_range = r.read_bit()? != 0;
         // For monochrome, subsampling is implicitly 1,1 (no chroma planes)
         subsampling_x = 1;
         subsampling_y = 1;
@@ -576,10 +583,11 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
         && _matrix_coefficients == 0
     {
         // sRGB/sYCC: 4:4:4
+        full_range = true;
         subsampling_x = 0;
         subsampling_y = 0;
     } else {
-        let _color_range = r.read_bit()?;
+        full_range = r.read_bit()? != 0;
         if profile == 0 {
             subsampling_x = 1;
             subsampling_y = 1;
@@ -609,7 +617,7 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
 
     let film_grain_params_present = r.read_bit()? != 0;
 
-    Ok(Av1SequenceHeader {
+    let header = Av1SequenceHeader {
         profile,
         still_picture,
         reduced_still_picture_header,
@@ -647,7 +655,14 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
         chroma_sample_position,
         separate_uv_delta_q,
         film_grain_params_present,
-    })
+    };
+    Ok((
+        header,
+        Av1SequenceConfig {
+            full_range,
+            decoder_model_info_present: buffer_delay_bits.is_some(),
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -851,6 +866,25 @@ pub fn parse_frame_header(
     data: &[u8],
     seq: &Av1SequenceHeader,
 ) -> Result<Av1FrameHeader, VideoError> {
+    parse_frame_header_with_end(data, seq, Av1SequenceConfig::default()).map(|(header, _)| header)
+}
+
+pub(super) struct Av1TileLayout {
+    pub(super) header_bits: usize,
+    pub(super) tile_bits: u8,
+}
+
+// For the complete intra syntax, also return the position before OBU alignment.
+pub(super) fn parse_frame_header_with_end(
+    data: &[u8],
+    seq: &Av1SequenceHeader,
+    config: Av1SequenceConfig,
+) -> Result<(Av1FrameHeader, Option<Av1TileLayout>), VideoError> {
+    if config.decoder_model_info_present {
+        return Err(VideoError::Unavailable {
+            what: "software AV1 frame timing with a decoder model",
+        });
+    }
     let mut r = BitstreamReader::new(data);
 
     #[allow(unused_assignments)]
@@ -864,34 +898,37 @@ pub fn parse_frame_header(
         if show_existing_frame {
             frame_to_show_map_idx = r.read_bits(3)? as u8;
             // When show_existing_frame, the rest of the header is minimal
-            return Ok(Av1FrameHeader {
-                frame_type: Av1FrameType::InterFrame,
-                show_frame: true,
-                showable_frame: false,
-                error_resilient: false,
-                disable_cdf_update: false,
-                allow_screen_content_tools: false,
-                force_integer_mv: false,
-                current_frame_id: 0,
-                frame_width: seq.max_frame_width,
-                frame_height: seq.max_frame_height,
-                use_superres: false,
-                superres_denom: 8,
-                primary_ref_frame: 7,
-                refresh_frame_flags: 0,
-                ref_frame_idx: [0; 7],
-                order_hint: 0,
-                tile_info: Av1TileInfo::default(),
-                quantization_params: Av1QuantizationParams::default(),
-                segmentation_params: Av1SegmentationParams::default(),
-                loop_filter_params: Av1LoopFilterParams::default(),
-                cdef_params: Av1CdefParams::default(),
-                reduced_tx_set: false,
-                tx_mode: 0,
-                allow_ref_frame_mvs: false,
-                show_existing_frame: true,
-                frame_to_show_map_idx,
-            });
+            return Ok((
+                Av1FrameHeader {
+                    frame_type: Av1FrameType::InterFrame,
+                    show_frame: true,
+                    showable_frame: false,
+                    error_resilient: false,
+                    disable_cdf_update: false,
+                    allow_screen_content_tools: false,
+                    force_integer_mv: false,
+                    current_frame_id: 0,
+                    frame_width: seq.max_frame_width,
+                    frame_height: seq.max_frame_height,
+                    use_superres: false,
+                    superres_denom: 8,
+                    primary_ref_frame: 7,
+                    refresh_frame_flags: 0,
+                    ref_frame_idx: [0; 7],
+                    order_hint: 0,
+                    tile_info: Av1TileInfo::default(),
+                    quantization_params: Av1QuantizationParams::default(),
+                    segmentation_params: Av1SegmentationParams::default(),
+                    loop_filter_params: Av1LoopFilterParams::default(),
+                    cdef_params: Av1CdefParams::default(),
+                    reduced_tx_set: false,
+                    tx_mode: 0,
+                    allow_ref_frame_mvs: false,
+                    show_existing_frame: true,
+                    frame_to_show_map_idx,
+                },
+                None,
+            ));
         }
     }
 
@@ -923,29 +960,17 @@ pub fn parse_frame_header(
         false
     };
 
-    let disable_cdf_update = if !seq.reduced_still_picture_header {
-        r.read_bit()? != 0
-    } else {
-        false
-    };
+    let disable_cdf_update = r.read_bit()? != 0;
 
     let allow_screen_content_tools = if seq.seq_force_screen_content_tools == 2 {
-        if seq.reduced_still_picture_header {
-            false
-        } else {
-            r.read_bit()? != 0
-        }
+        r.read_bit()? != 0
     } else {
         seq.seq_force_screen_content_tools != 0
     };
 
     let force_integer_mv = if allow_screen_content_tools {
         if seq.seq_force_integer_mv == 2 {
-            if seq.reduced_still_picture_header {
-                false
-            } else {
-                r.read_bit()? != 0
-            }
+            r.read_bit()? != 0
         } else {
             seq.seq_force_integer_mv != 0
         }
@@ -997,6 +1022,15 @@ pub fn parse_frame_header(
         0xFF
     };
 
+    let intra = frame_type.is_intra();
+    if intra && refresh_frame_flags != 0xff && error_resilient {
+        for _ in 0..8 {
+            if seq.order_hint_bits != 0 {
+                r.read_bits(seq.order_hint_bits)?;
+            }
+        }
+    }
+
     // frame_size
     let (frame_width, frame_height) = if frame_size_override {
         let w = r.read_bits(seq.frame_width_bits)? + 1;
@@ -1019,6 +1053,21 @@ pub fn parse_frame_header(
         (false, 8)
     };
 
+    let frame_width = (frame_width * 8 + u32::from(superres_denom) / 2) / u32::from(superres_denom);
+    let allow_intrabc = if intra {
+        if r.read_bit()? != 0 {
+            r.read_bits(16)?; // render_width_minus_1
+            r.read_bits(16)?; // render_height_minus_1
+        }
+        let allow_intrabc = allow_screen_content_tools && !use_superres && r.read_bit()? != 0;
+        if !seq.reduced_still_picture_header && !disable_cdf_update {
+            r.read_bit()?; // disable_frame_end_update_cdf
+        }
+        allow_intrabc
+    } else {
+        false
+    };
+
     // ref_frame_idx (for inter frames)
     let mut ref_frame_idx = [0u8; 7];
     if !frame_type.is_intra() {
@@ -1028,22 +1077,72 @@ pub fn parse_frame_header(
     }
 
     // ---- Tile info ----
-    let tile_info = parse_tile_info(&mut r, seq, frame_width, frame_height)?;
+    let (tile_info, tile_bits) = parse_tile_info(&mut r, seq, frame_width, frame_height)?;
 
     // ---- Quantization params ----
     let quantization_params = parse_quantization_params(&mut r, seq)?;
 
     // ---- Segmentation params (simplified) ----
-    let segmentation_params = parse_segmentation_params(&mut r)?;
+    let segmentation_params = parse_segmentation_params(&mut r, intra)?;
+
+    let coded_lossless = intra
+        && (0..8).all(|segment| {
+            let q = &quantization_params;
+            let alt_q = if segmentation_params.feature_enabled[segment][0] {
+                i32::from(segmentation_params.feature_data[segment][0])
+            } else {
+                0
+            };
+            i32::from(q.base_q_idx) + alt_q <= 0
+                && q.delta_q_y_dc == 0
+                && q.delta_q_u_dc == 0
+                && q.delta_q_u_ac == 0
+                && q.delta_q_v_dc == 0
+                && q.delta_q_v_ac == 0
+        });
+
+    if intra && quantization_params.base_q_idx != 0 && r.read_bit()? != 0 {
+        r.read_bits(2)?; // delta_q_res
+        if !allow_intrabc && r.read_bit()? != 0 {
+            r.read_bits(3)?; // delta_lf_res and delta_lf_multi
+        }
+    }
 
     // ---- Loop filter params ----
-    let loop_filter_params = parse_loop_filter_params(&mut r, seq, frame_type)?;
+    let loop_filter_params = if coded_lossless || allow_intrabc {
+        Av1LoopFilterParams::default()
+    } else {
+        parse_loop_filter_params(&mut r, seq)?
+    };
 
     // ---- CDEF params ----
-    let cdef_params = parse_cdef_params(&mut r, seq, frame_type)?;
+    let cdef_params = if coded_lossless || allow_intrabc {
+        Av1CdefParams::default()
+    } else {
+        parse_cdef_params(&mut r, seq)?
+    };
+
+    if intra && seq.enable_restoration && !allow_intrabc && !(coded_lossless && !use_superres) {
+        let uses_luma = r.read_bits(2)? != 0;
+        let mut uses_chroma = false;
+        for _ in 1..seq.num_planes() {
+            uses_chroma |= r.read_bits(2)? != 0;
+        }
+        if uses_luma || uses_chroma {
+            let unit_shift = r.read_bit()? != 0;
+            if !seq.use_128x128_superblock && unit_shift {
+                r.read_bit()?;
+            }
+            if uses_chroma && seq.subsampling_x != 0 && seq.subsampling_y != 0 {
+                r.read_bit()?;
+            }
+        }
+    }
 
     // ---- TX mode ----
-    let tx_mode = if r.bits_remaining() >= 2 {
+    let tx_mode = if coded_lossless {
+        0
+    } else if intra || r.bits_remaining() >= 2 {
         if r.read_bit()? != 0 {
             2 // TX_MODE_SELECT
         } else {
@@ -1053,7 +1152,7 @@ pub fn parse_frame_header(
         2
     };
 
-    let reduced_tx_set = if r.bits_remaining() >= 1 {
+    let reduced_tx_set = if intra || r.bits_remaining() >= 1 {
         r.read_bit()? != 0
     } else {
         false
@@ -1069,34 +1168,40 @@ pub fn parse_frame_header(
         false
     };
 
-    Ok(Av1FrameHeader {
-        frame_type,
-        show_frame,
-        showable_frame,
-        error_resilient,
-        disable_cdf_update,
-        allow_screen_content_tools,
-        force_integer_mv,
-        current_frame_id,
-        frame_width,
-        frame_height,
-        use_superres,
-        superres_denom,
-        primary_ref_frame,
-        refresh_frame_flags,
-        ref_frame_idx,
-        order_hint,
-        tile_info,
-        quantization_params,
-        segmentation_params,
-        loop_filter_params,
-        cdef_params,
-        reduced_tx_set,
-        tx_mode,
-        allow_ref_frame_mvs,
-        show_existing_frame: false,
-        frame_to_show_map_idx,
-    })
+    Ok((
+        Av1FrameHeader {
+            frame_type,
+            show_frame,
+            showable_frame,
+            error_resilient,
+            disable_cdf_update,
+            allow_screen_content_tools,
+            force_integer_mv: intra || force_integer_mv,
+            current_frame_id,
+            frame_width,
+            frame_height,
+            use_superres,
+            superres_denom,
+            primary_ref_frame,
+            refresh_frame_flags,
+            ref_frame_idx,
+            order_hint,
+            tile_info,
+            quantization_params,
+            segmentation_params,
+            loop_filter_params,
+            cdef_params,
+            reduced_tx_set,
+            tx_mode,
+            allow_ref_frame_mvs,
+            show_existing_frame: false,
+            frame_to_show_map_idx,
+        },
+        (intra && !seq.film_grain_params_present).then(|| Av1TileLayout {
+            header_bits: r.bits_consumed(),
+            tile_bits,
+        }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,7 +1213,7 @@ fn parse_tile_info(
     seq: &Av1SequenceHeader,
     frame_width: u32,
     frame_height: u32,
-) -> Result<Av1TileInfo, VideoError> {
+) -> Result<(Av1TileInfo, u8), VideoError> {
     let sb_size = seq.sb_size() as u32;
     let sb_cols = frame_width.div_ceil(sb_size);
     let sb_rows = frame_height.div_ceil(sb_size);
@@ -1202,15 +1307,78 @@ fn parse_tile_info(
         tile_size_bytes = (r.read_bits(2)? as u8) + 1;
     }
 
-    Ok(Av1TileInfo {
-        tile_cols,
-        tile_rows,
-        tile_col_widths,
-        tile_row_heights,
-        tile_count,
-        context_update_tile_id,
-        tile_size_bytes,
-    })
+    Ok((
+        Av1TileInfo {
+            tile_cols,
+            tile_rows,
+            tile_col_widths,
+            tile_row_heights,
+            tile_count,
+            context_update_tile_id,
+            tile_size_bytes,
+        },
+        tile_bits as u8,
+    ))
+}
+
+pub(super) fn split_tile_group<'a>(
+    data: &'a [u8],
+    info: &Av1TileInfo,
+    tile_bits: u8,
+    next_tile: usize,
+    combined_frame: bool,
+) -> Result<Vec<&'a [u8]>, VideoError> {
+    let mut r = BitstreamReader::new(data);
+    let (start, end) = if info.tile_count > 1 && r.read_bit()? != 0 {
+        if combined_frame {
+            return Err(VideoError::Malformed {
+                what: "AV1 Frame OBU tile group range flag",
+            });
+        }
+        (r.read_bits(tile_bits)?, r.read_bits(tile_bits)?)
+    } else {
+        (0, info.tile_count - 1)
+    };
+    if start as usize != next_tile || end < start || end >= info.tile_count {
+        return Err(VideoError::Malformed {
+            what: "AV1 tile group range or order",
+        });
+    }
+    let padding = (8 - r.bits_consumed() % 8) % 8;
+    if r.read_bits(padding as u8)? != 0 {
+        return Err(VideoError::Malformed {
+            what: "AV1 tile group byte alignment",
+        });
+    }
+    let mut remaining = &data[r.bits_consumed() / 8..];
+    let mut tiles = Vec::with_capacity((end - start + 1) as usize);
+    for _ in start..end {
+        let size_bytes = info.tile_size_bytes as usize;
+        let (size, payload) =
+            remaining
+                .split_at_checked(size_bytes)
+                .ok_or(VideoError::Truncated {
+                    what: "AV1 tile size",
+                })?;
+        let mut size_field = [0; 4];
+        size_field[..size_bytes].copy_from_slice(size);
+        let tile_len = 1 + u64::from(u32::from_le_bytes(size_field));
+        if tile_len >= payload.len() as u64 {
+            return Err(VideoError::Truncated {
+                what: "AV1 tile payload",
+            });
+        }
+        let (tile, rest) = payload.split_at(tile_len as usize);
+        tiles.push(tile);
+        remaining = rest;
+    }
+    if remaining.is_empty() {
+        return Err(VideoError::Truncated {
+            what: "AV1 last tile payload",
+        });
+    }
+    tiles.push(remaining);
+    Ok(tiles)
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,14 +1435,16 @@ fn parse_quantization_params(
 fn read_delta_q(r: &mut BitstreamReader<'_>) -> Result<i8, VideoError> {
     let present = r.read_bit()? != 0;
     if present {
-        // su(7): signed value in 7 bits
-        let val = r.read_bits(7)?;
-        let sign = (val >> 6) & 1;
-        let mag = val & 0x3F;
-        Ok(if sign != 0 { -(mag as i8) } else { mag as i8 })
+        Ok(read_signed(r, 7)? as i8)
     } else {
         Ok(0)
     }
+}
+
+fn read_signed(r: &mut BitstreamReader<'_>, bits: u8) -> Result<i16, VideoError> {
+    let value = r.read_bits(bits)? as i16;
+    let sign = 1 << (bits - 1);
+    Ok((value ^ sign) - sign)
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,19 +1453,20 @@ fn read_delta_q(r: &mut BitstreamReader<'_>) -> Result<i8, VideoError> {
 
 fn parse_segmentation_params(
     r: &mut BitstreamReader<'_>,
+    primary_ref_none: bool,
 ) -> Result<Av1SegmentationParams, VideoError> {
     let enabled = r.read_bit()? != 0;
     if !enabled {
         return Ok(Av1SegmentationParams::default());
     }
 
-    let update_map = r.read_bit()? != 0;
-    let temporal_update = if update_map {
-        r.read_bit()? != 0
+    let (update_map, temporal_update, update_data) = if primary_ref_none {
+        (true, false, true)
     } else {
-        false
+        let update_map = r.read_bit()? != 0;
+        let temporal_update = update_map && r.read_bit()? != 0;
+        (update_map, temporal_update, r.read_bit()? != 0)
     };
-    let update_data = r.read_bit()? != 0;
 
     let mut feature_enabled = [[false; 8]; 8];
     let mut feature_data = [[0i16; 8]; 8];
@@ -1312,12 +1483,11 @@ fn parse_segmentation_params(
                 if feat_enabled {
                     let bits = SEG_FEATURE_BITS[feat];
                     if bits > 0 {
-                        let val = r.read_bits(bits)? as i16;
                         if SEG_FEATURE_SIGNED[feat] {
-                            let sign = r.read_bit()?;
-                            feature_data[seg][feat] = if sign != 0 { -val } else { val };
+                            let limit = (1 << bits) - 1;
+                            feature_data[seg][feat] = read_signed(r, bits + 1)?.max(-limit);
                         } else {
-                            feature_data[seg][feat] = val;
+                            feature_data[seg][feat] = r.read_bits(bits)? as i16;
                         }
                     } else {
                         feature_data[seg][feat] = 0;
@@ -1344,12 +1514,7 @@ fn parse_segmentation_params(
 fn parse_loop_filter_params(
     r: &mut BitstreamReader<'_>,
     seq: &Av1SequenceHeader,
-    frame_type: Av1FrameType,
 ) -> Result<Av1LoopFilterParams, VideoError> {
-    if frame_type == Av1FrameType::KeyFrame && !seq.reduced_still_picture_header {
-        // Loop filter is still parsed for key frames
-    }
-
     let level0 = r.read_bits(6)? as u8;
     let level1 = r.read_bits(6)? as u8;
     let (level2, level3) = if !seq.monochrome && (level0 != 0 || level1 != 0) {
@@ -1361,7 +1526,7 @@ fn parse_loop_filter_params(
     let sharpness = r.read_bits(3)? as u8;
 
     let delta_enabled = r.read_bit()? != 0;
-    let mut ref_deltas = [1i8, 0, 0, 0, 0, -1, -1, -1]; // AV1 defaults
+    let mut ref_deltas = [1i8, 0, 0, 0, -1, 0, -1, -1]; // AV1 defaults
     let mut mode_deltas = [0i8; 2];
     let mut delta_update = false;
 
@@ -1371,20 +1536,13 @@ fn parse_loop_filter_params(
             for delta in ref_deltas.iter_mut() {
                 let update = r.read_bit()? != 0;
                 if update {
-                    // su(7)
-                    let val = r.read_bits(7)?;
-                    let sign = (val >> 6) & 1;
-                    let mag = (val & 0x3F) as i8;
-                    *delta = if sign != 0 { -mag } else { mag };
+                    *delta = read_signed(r, 7)? as i8;
                 }
             }
             for delta in mode_deltas.iter_mut() {
                 let update = r.read_bit()? != 0;
                 if update {
-                    let val = r.read_bits(7)?;
-                    let sign = (val >> 6) & 1;
-                    let mag = (val & 0x3F) as i8;
-                    *delta = if sign != 0 { -mag } else { mag };
+                    *delta = read_signed(r, 7)? as i8;
                 }
             }
         }
@@ -1407,14 +1565,10 @@ fn parse_loop_filter_params(
 fn parse_cdef_params(
     r: &mut BitstreamReader<'_>,
     seq: &Av1SequenceHeader,
-    frame_type: Av1FrameType,
 ) -> Result<Av1CdefParams, VideoError> {
     if !seq.enable_cdef {
         return Ok(Av1CdefParams::default());
     }
-
-    // CDEF is not applied to lossless frames but still parsed
-    let _ = frame_type;
 
     let damping = (r.read_bits(2)? as u8) + 3;
     let bits = r.read_bits(2)? as u8;
@@ -1584,14 +1738,16 @@ mod tests {
             0x00, 0x00, 0x00, 0x03, 0x37, 0xfb, 0xe6, 0xd7, 0xc8, 0x81, 0x01, 0x03, 0x02,
         ])?;
         let mut single = BitstreamReader::new(&[0b1000_0000]);
-        let tile = parse_tile_info(&mut single, &seq, 128, 96)?;
+        let (tile, tile_bits) = parse_tile_info(&mut single, &seq, 128, 96)?;
         assert_eq!((tile.tile_cols, tile.tile_rows), (1, 1));
+        assert_eq!(tile_bits, 0);
         assert_eq!(single.bits_consumed(), 3);
 
         // Uniform spacing, 2 column bits, 3 row bits, context tile 7, two size bytes.
         let mut multi = BitstreamReader::new(&[0b1111_1100, 0b1110_1000]);
-        let tile = parse_tile_info(&mut multi, &seq, 192, 320)?;
+        let (tile, tile_bits) = parse_tile_info(&mut multi, &seq, 192, 320)?;
         assert_eq!((tile.tile_cols, tile.tile_rows), (3, 5));
+        assert_eq!(tile_bits, 5);
         assert_eq!(tile.context_update_tile_id, 7);
         assert_eq!(tile.tile_size_bytes, 2);
         assert_eq!(multi.bits_consumed(), 13);

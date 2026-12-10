@@ -2,6 +2,8 @@
 pub mod audio;
 #[path = "av1_decoder.rs"]
 mod av1_decoder;
+#[path = "av1_lossless.rs"]
+mod av1_lossless;
 #[path = "av1_obu.rs"]
 pub mod av1_obu;
 #[path = "camera.rs"]

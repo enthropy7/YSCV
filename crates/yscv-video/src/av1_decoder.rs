@@ -1,11 +1,11 @@
 //! AV1 OBU parsing and experimental software reconstruction.
 //!
-//! The intra path synthesizes residuals and the inter path fills planes with
-//! midpoint samples.
+//! Lossless monochrome key frames can be reconstructed from their tile data.
+//! The older experimental paths produce synthetic intra or midpoint inter data.
 
 use super::av1_obu::{
-    Av1FrameHeader, Av1ObuType, Av1SequenceHeader, parse_frame_header, parse_obus,
-    parse_sequence_header,
+    Av1FrameHeader, Av1FrameType, Av1ObuType, Av1SequenceConfig, Av1SequenceHeader,
+    parse_frame_header_with_end, parse_obus, parse_sequence_header_with_config, split_tile_group,
 };
 use super::codec::{DecodedFrame, VideoCodec, VideoDecoder};
 use super::error::VideoError;
@@ -51,11 +51,13 @@ struct Av1ReferenceFrame {
 
 /// Experimental AV1 software reconstruction.
 ///
-/// This decoder parses OBUs and returns approximate RGB8 output. Use the
-/// NVDEC backend for reference-tested AV1 Main decoding.
+/// The software decoder reconstructs a subset of lossless monochrome key
+/// frames. Other profiles and inter frames still use experimental output.
+/// Use NVDEC for reference-tested AV1 Main decoding.
 pub struct Av1Decoder {
     /// Active sequence header (set when SequenceHeader OBU is received).
     seq_header: Option<Av1SequenceHeader>,
+    seq_config: Av1SequenceConfig,
     /// Reference frame buffer (8 slots per AV1 spec).
     ref_frames: [Option<Av1ReferenceFrame>; NUM_REF_FRAMES],
     /// Current frame header (set when FrameHeader / Frame OBU is received).
@@ -68,6 +70,8 @@ pub struct Av1Decoder {
     v_buf: Vec<i16>,
     /// Pending tile group data accumulated before decode.
     pending_tile_data: Vec<Vec<u8>>,
+    /// Number of bits used for each tile index in a lossless tile group.
+    pending_tile_bits: Option<u8>,
     /// Whether a frame header has been received and we're waiting for tile groups.
     awaiting_tiles: bool,
 }
@@ -77,12 +81,14 @@ impl Av1Decoder {
     pub fn new() -> Self {
         Self {
             seq_header: None,
+            seq_config: Av1SequenceConfig::default(),
             ref_frames: Default::default(),
             current_frame_header: None,
             y_buf: Vec::new(),
             u_buf: Vec::new(),
             v_buf: Vec::new(),
             pending_tile_data: Vec::new(),
+            pending_tile_bits: None,
             awaiting_tiles: false,
         }
     }
@@ -105,10 +111,26 @@ impl Av1Decoder {
         for obu in &obus {
             let payload = &data[obu.payload_offset..obu.payload_offset + obu.payload_len];
 
+            if self.pending_tile_bits.is_some()
+                && matches!(
+                    obu.header.obu_type,
+                    Av1ObuType::SequenceHeader | Av1ObuType::FrameHeader | Av1ObuType::Frame
+                )
+            {
+                self.current_frame_header = None;
+                self.pending_tile_data.clear();
+                self.pending_tile_bits = None;
+                self.awaiting_tiles = false;
+                return Err(VideoError::Truncated {
+                    what: "AV1 frame tiles before next header",
+                });
+            }
+
             match obu.header.obu_type {
                 Av1ObuType::SequenceHeader => {
-                    let seq = parse_sequence_header(payload)?;
+                    let (seq, config) = parse_sequence_header_with_config(payload)?;
                     self.seq_header = Some(seq);
+                    self.seq_config = config;
                 }
                 Av1ObuType::TemporalDelimiter => {
                     // Temporal delimiter: marks the start of a new temporal unit.
@@ -123,7 +145,7 @@ impl Av1Decoder {
                     let seq = self.seq_header.as_ref().ok_or(VideoError::Missing {
                         what: "AV1 sequence header before frame header",
                     })?;
-                    let fh = parse_frame_header(payload, seq)?;
+                    let (fh, end) = parse_frame_header_with_end(payload, seq, self.seq_config)?;
                     if fh.show_existing_frame {
                         // Show an existing reference frame
                         let idx = fh.frame_to_show_map_idx as usize;
@@ -132,14 +154,49 @@ impl Av1Decoder {
                             result = Some(frame);
                         }
                     } else {
+                        let tile_bits = if let Some(layout) = end
+                            && reconstructs_lossless_luma(seq, &fh)
+                        {
+                            let end = layout.header_bits;
+                            let rest = &payload[end / 8..];
+                            let stop = 1 << (7 - end % 8);
+                            if rest.len() != 1 || rest[0] & (stop | (stop - 1)) != stop {
+                                return Err(VideoError::Malformed {
+                                    what: "AV1 frame header trailing bits",
+                                });
+                            }
+                            Some(layout.tile_bits)
+                        } else {
+                            None
+                        };
                         self.current_frame_header = Some(fh);
                         self.awaiting_tiles = true;
                         self.pending_tile_data.clear();
+                        self.pending_tile_bits = tile_bits;
                     }
                 }
                 Av1ObuType::TileGroup => {
                     if self.awaiting_tiles {
-                        self.pending_tile_data.push(payload.to_vec());
+                        if let Some(tile_bits) = self.pending_tile_bits
+                            && let Some(fh) = &self.current_frame_header
+                        {
+                            let tiles = split_tile_group(
+                                payload,
+                                &fh.tile_info,
+                                tile_bits,
+                                self.pending_tile_data.len(),
+                                false,
+                            )?;
+                            self.pending_tile_data
+                                .extend(tiles.into_iter().map(<[u8]>::to_vec));
+                            if self.pending_tile_data.len() == fh.tile_info.tile_count as usize
+                                && let Some(frame) = self.flush_pending_frame(timestamp_us)?
+                            {
+                                result = Some(frame);
+                            }
+                        } else {
+                            self.pending_tile_data.push(payload.to_vec());
+                        }
                     }
                 }
                 Av1ObuType::Frame => {
@@ -147,7 +204,7 @@ impl Av1Decoder {
                     let seq = self.seq_header.as_ref().ok_or(VideoError::Missing {
                         what: "AV1 sequence header before frame OBU",
                     })?;
-                    let fh = parse_frame_header(payload, seq)?;
+                    let (fh, end) = parse_frame_header_with_end(payload, seq, self.seq_config)?;
                     if fh.show_existing_frame {
                         let idx = fh.frame_to_show_map_idx as usize;
                         if let Some(ref rf) = self.ref_frames[idx] {
@@ -155,11 +212,30 @@ impl Av1Decoder {
                             result = Some(frame);
                         }
                     } else {
+                        let tiles = if let Some(layout) = end
+                            && reconstructs_lossless_luma(seq, &fh)
+                        {
+                            let end = layout.header_bits;
+                            if !end.is_multiple_of(8) && payload[end / 8] & (0xff >> (end % 8)) != 0
+                            {
+                                return Err(VideoError::Malformed {
+                                    what: "AV1 frame header byte alignment",
+                                });
+                            }
+                            split_tile_group(
+                                &payload[end.div_ceil(8)..],
+                                &fh.tile_info,
+                                layout.tile_bits,
+                                0,
+                                true,
+                            )?
+                        } else {
+                            vec![payload]
+                        };
                         self.current_frame_header = Some(fh);
-                        // The rest of the payload after the frame header is the tile group.
-                        // For simplicity, we pass the entire payload as tile data.
                         self.pending_tile_data.clear();
-                        self.pending_tile_data.push(payload.to_vec());
+                        self.pending_tile_data
+                            .extend(tiles.into_iter().map(<[u8]>::to_vec));
                         self.awaiting_tiles = true;
 
                         // Frame OBU is self-contained, decode immediately
@@ -181,6 +257,7 @@ impl Av1Decoder {
 
         // If we accumulated all tile groups for a FrameHeader + TileGroup sequence
         if self.awaiting_tiles
+            && self.pending_tile_bits.is_none()
             && !self.pending_tile_data.is_empty()
             && let Some(fh) = &self.current_frame_header
         {
@@ -202,6 +279,7 @@ impl Av1Decoder {
         timestamp_us: u64,
     ) -> Result<Option<DecodedFrame>, VideoError> {
         self.awaiting_tiles = false;
+        self.pending_tile_bits = None;
 
         let seq = match &self.seq_header {
             Some(s) => s.clone(),
@@ -212,14 +290,14 @@ impl Av1Decoder {
             None => return Ok(None),
         };
 
-        let frame = self.decode_frame(&seq, &fh, timestamp_us)?;
+        let frame = self.decode_frame(&seq, &fh, timestamp_us);
+        self.pending_tile_data.clear();
+        let frame = frame?;
 
         // Store in reference frame buffer
         if fh.show_frame || fh.showable_frame {
             self.update_reference_frames(&seq, &fh);
         }
-
-        self.pending_tile_data.clear();
 
         if fh.show_frame {
             Ok(Some(frame))
@@ -266,6 +344,73 @@ impl Av1Decoder {
         self.u_buf.resize(uv_size, 0);
         self.v_buf.clear();
         self.v_buf.resize(uv_size, 0);
+
+        if reconstructs_lossless_luma(seq, fh) {
+            if self.pending_tile_data.len() != fh.tile_info.tile_count as usize {
+                return Err(VideoError::Truncated {
+                    what: "AV1 frame tiles",
+                });
+            }
+            let sb_size = seq.sb_size();
+            let options = super::av1_lossless::LosslessOptions {
+                sb_size,
+                bit_depth: seq.bit_depth,
+                disable_cdf_update: fh.disable_cdf_update,
+                edge_filter: seq.enable_intra_edge_filter,
+                filter_intra: seq.enable_filter_intra,
+            };
+            let mut tiles = self.pending_tile_data.iter();
+            let mut y = 0;
+            for &rows in &fh.tile_info.tile_row_heights {
+                let tile_height = (rows as usize * sb_size).min(height - y);
+                let mut x = 0;
+                for &cols in &fh.tile_info.tile_col_widths {
+                    let tile_width = (cols as usize * sb_size).min(width - x);
+                    let tile = tiles.next().ok_or(VideoError::Truncated {
+                        what: "AV1 frame tiles",
+                    })?;
+                    super::av1_lossless::decode_luma(
+                        tile,
+                        tile_width,
+                        tile_height,
+                        options,
+                        &mut self.y_buf[y * width + x..],
+                        width,
+                    )?;
+                    x += tile_width;
+                }
+                y += tile_height;
+            }
+            let depth_shift = seq.bit_depth - 8;
+            let display_luma = |y: i16| {
+                if self.seq_config.full_range {
+                    y as u16
+                } else {
+                    let low = 16 << depth_shift;
+                    let span = 219 << depth_shift;
+                    let max = (1 << seq.bit_depth) - 1;
+                    (((i32::from(y) - low).clamp(0, span) * max + span / 2) / span) as u16
+                }
+            };
+            return Ok(DecodedFrame {
+                width,
+                height,
+                rgb8_data: self
+                    .y_buf
+                    .iter()
+                    .flat_map(|&y| [(display_luma(y) >> depth_shift) as u8; 3])
+                    .collect(),
+                rgb16_data: (seq.bit_depth > 8).then(|| {
+                    self.y_buf
+                        .iter()
+                        .flat_map(|&y| [display_luma(y); 3])
+                        .collect()
+                }),
+                timestamp_us,
+                keyframe: true,
+                bit_depth: seq.bit_depth,
+            });
+        }
 
         if fh.frame_type.is_intra() {
             self.decode_intra_frame(seq, fh, width, height, chroma_w, chroma_h)?;
@@ -776,6 +921,18 @@ impl Av1Decoder {
             }
         }
     }
+}
+
+fn reconstructs_lossless_luma(seq: &Av1SequenceHeader, fh: &Av1FrameHeader) -> bool {
+    seq.profile == 0
+        && seq.monochrome
+        && !seq.film_grain_params_present
+        && fh.frame_type == Av1FrameType::KeyFrame
+        && fh.show_frame
+        && !fh.use_superres
+        && !fh.allow_screen_content_tools
+        && !fh.segmentation_params.enabled
+        && fh.tx_mode == 0
 }
 
 impl Default for Av1Decoder {
