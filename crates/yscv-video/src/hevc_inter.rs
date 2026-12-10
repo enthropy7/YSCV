@@ -12,7 +12,7 @@
 //! - Inter CU prediction data parsing.
 
 use super::hevc_cabac::CabacDecoder;
-use super::hevc_decoder::{HevcSliceType, HevcSps};
+use super::hevc_decoder::{HevcShortTermReference, HevcSliceType, HevcSps};
 use super::hevc_syntax::HevcSliceCabacState;
 
 // ---------------------------------------------------------------------------
@@ -175,6 +175,11 @@ impl HevcDpb {
     /// Look up a reference picture by its POC.
     pub fn get_by_poc(&self, poc: i32) -> Option<&HevcReferencePicture> {
         self.pictures.iter().find(|p| p.poc == poc)
+    }
+
+    pub(crate) fn retain_short_term(&mut self, references: &[HevcShortTermReference]) {
+        self.pictures
+            .retain(|picture| references.iter().any(|entry| entry.poc == picture.poc));
     }
 
     /// Mark a picture as unused by setting its long-term flag to false and

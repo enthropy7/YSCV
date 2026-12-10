@@ -3,9 +3,9 @@ use super::super::h264_params::{
     remove_emulation_prevention, remove_emulation_prevention_with_mapping,
 };
 use super::super::hevc_decoder::{
-    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcSps, HevcSpsMetadata, HevcTileRect, HevcWindow,
-    align_hevc_slice_data, checked_tile_rects, parse_hevc_annex_b, parse_hevc_sps_with_window,
-    read_hevc_pps,
+    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcShortTermReference, HevcSps, HevcSpsMetadata,
+    HevcTileRect, HevcWindow, align_hevc_slice_data, checked_tile_rects, hevc_poc_for_lsb,
+    parse_hevc_annex_b, parse_hevc_sps_with_window, read_hevc_pps, read_hevc_short_term_refs,
 };
 use super::vaapi::{
     VA_INVALID_ID, VA_PICTURE_PARAMETER_BUFFER, VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10,
@@ -253,55 +253,14 @@ fn slice_addresses_follow_tile_order() -> Result<(), VideoError> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Reference {
-    poc: i32,
-    used: bool,
-}
-
 struct ParsedSlice {
     poc: i32,
     slice_type: u32,
-    references: Vec<Reference>,
+    references: Vec<HevcShortTermReference>,
     negative_count: usize,
     rps_bits: u32,
     entry_points: Vec<u32>,
     params: VaSliceParameters,
-}
-
-fn poc_for_lsb(previous_poc: i32, lsb: i32, max_lsb: i32) -> Result<i32, VideoError> {
-    let previous_lsb = previous_poc.rem_euclid(max_lsb);
-    let mut delta = lsb - previous_lsb;
-    if delta <= -(max_lsb / 2) {
-        delta += max_lsb;
-    } else if delta > max_lsb / 2 {
-        delta -= max_lsb;
-    }
-    previous_poc.checked_add(delta).ok_or(UNSUPPORTED)
-}
-
-fn parse_references(
-    reader: &mut BitstreamReader<'_>,
-    poc: i32,
-) -> Result<(Vec<Reference>, usize), VideoError> {
-    let negative = reader.read_ue()? as usize;
-    let positive = reader.read_ue()? as usize;
-    if negative > MAX_REFERENCES || positive > MAX_REFERENCES - negative {
-        return Err(UNSUPPORTED);
-    }
-    let mut refs = Vec::with_capacity(negative + positive);
-    for (count, sign) in [(negative, -1), (positive, 1)] {
-        let mut previous = poc;
-        for _ in 0..count {
-            let delta = i32::try_from(reader.read_ue()? + 1).map_err(|_| UNSUPPORTED)?;
-            previous = previous.checked_add(sign * delta).ok_or(UNSUPPORTED)?;
-            refs.push(Reference {
-                poc: previous,
-                used: reader.read_bit()? != 0,
-            });
-        }
-    }
-    Ok((refs, negative))
 }
 
 fn read_reference_count(reader: &mut BitstreamReader<'_>) -> Result<u8, VideoError> {
@@ -409,12 +368,12 @@ fn parse_slice(
         (0, Vec::new(), 0, 0, false);
     if !idr {
         let poc_lsb = reader.read_bits(sps.log2_max_pic_order_cnt)? as i32;
-        poc = poc_for_lsb(previous_poc, poc_lsb, 1 << sps.log2_max_pic_order_cnt)?;
+        poc = hevc_poc_for_lsb(previous_poc, poc_lsb, 1 << sps.log2_max_pic_order_cnt)?;
         if reader.read_bit()? != 0 {
             return Err(UNSUPPORTED);
         }
         let before = reader.bits_consumed();
-        (references, negative_count) = parse_references(&mut reader, poc)?;
+        (references, negative_count) = read_hevc_short_term_refs(&mut reader, poc)?;
         rps_bits = u32::try_from(reader.bits_consumed() - before).map_err(|_| UNSUPPORTED)?;
         temporal_mvp = sequence.temporal_mvp && reader.read_bit()? != 0;
     }

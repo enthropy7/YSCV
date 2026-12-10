@@ -976,7 +976,7 @@ const fn expand_even_rows(even16: &[[i32; 16]; 16]) -> [[i32; 32]; 16] {
     out
 }
 
-pub(crate) fn inverse_intra_block(coeffs: &[i32], out: &mut [i32], luma: bool, bit_depth: u8) {
+pub(crate) fn inverse_base_block(coeffs: &[i32], out: &mut [i32], luma: bool, bit_depth: u8) {
     static DCT32_MATRIX: [[i32; 32]; 32] = hevc_dct32_matrix();
     match (coeffs.len(), luma) {
         (16, true) => inverse_block(&DST4_MATRIX, coeffs, out, bit_depth),

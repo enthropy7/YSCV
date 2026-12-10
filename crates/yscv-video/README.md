@@ -16,7 +16,7 @@ while let Some(frame) = reader.next_frame()? {
 | Feature | Details |
 |---------|---------|
 | **H.264 decode** | 8-bit software decoding with CAVLC, CABAC, I/P/B slices, 4x4/8x8 DCT and weighted prediction |
-| **HEVC decode** | Reference-tested software decoding for Main and Main 10 IDRs with variable block sizes, with experimental reconstruction outside that subset |
+| **HEVC decode** | Reference-tested software decoding for Main and Main 10 IDRs and selected zero-motion P/B pictures |
 | **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
@@ -44,8 +44,12 @@ independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,
 adaptive quantization groups, and luma and chroma deblocking and SAO. The
 software decoder reads WPP rows and uniform or explicit tile grids in separate
 streams. The tested streams use flat scaling and have transform skip disabled.
-The decoder returns RGB8 with the source bit depth. General HEVC streams still
-use experimental reconstruction.
+The software decoder also handles single-slice P/B pictures with zero motion
+vectors, full-size inter prediction units, explicit short-term references and
+unweighted prediction. This path accepts the first reference in each list and
+the first spatial merge candidate, with temporal MVP disabled. The decoder
+returns RGB8 with the source bit depth. General HEVC streams still use
+experimental reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
 references and flat scaling matrices. HEVC Main and Main 10 support I/P/B

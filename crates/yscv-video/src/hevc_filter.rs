@@ -919,12 +919,12 @@ fn hevc_deblock_frame_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Intra picture deblocking — ITU-T H.265, section 8.7.2
+// Picture deblocking — ITU-T H.265, section 8.7.2
 // ---------------------------------------------------------------------------
 
-/// Deblock one 4:2:0 intra picture. All marked edges have boundary strength 2.
-/// The edge and QP maps use one entry per 4×4 block of luma samples.
-pub(crate) fn deblock_intra_picture(
+/// Deblock one 4:2:0 picture. The edge map stores two bits of strength for
+/// each of the left and top boundaries of each 4×4 block.
+pub(crate) fn deblock_picture(
     planes: &mut [Vec<u16>; 3],
     width: usize,
     bit_depth: u8,
@@ -939,26 +939,27 @@ pub(crate) fn deblock_intra_picture(
     let max_value = (1 << bit_depth) - 1;
     let [luma, cb, cr] = planes;
     for vertical in [true, false] {
-        let (step_x, step_y, flag, prev_stride) = if vertical {
-            (8, 4, 1, 1)
+        let (step_x, step_y, strength_shift, prev_stride) = if vertical {
+            (8, 4, 0, 1)
         } else {
             (4, 8, 2, block_stride)
         };
         for y in (usize::from(!vertical) * 8..height).step_by(step_y) {
             for x in (usize::from(vertical) * 8..width).step_by(step_x) {
                 let i = y / 4 * block_stride + x / 4;
-                if edges[i] & flag == 0 {
+                let strength = i32::from((edges[i] >> strength_shift) & 3);
+                if strength == 0 {
                     continue;
                 }
                 let qp = (i32::from(qp[i]) + i32::from(qp[i - prev_stride]) + 1) >> 1;
                 let beta = BETA_TABLE[(qp + 2 * beta_offset).clamp(0, 51) as usize] << shift;
-                let tc_index = 2 + 2 * tc_offset;
+                let tc_index = 2 * (strength - 1 + tc_offset);
                 let tc = TC_TABLE[(qp + tc_index).clamp(0, 53) as usize] << shift;
                 let (across, along) = if vertical { (1, width) } else { (width, 1) };
                 filter_luma_segment(luma, y * width + x, across, along, beta, tc, max_value);
 
                 let (boundary, segment) = if vertical { (x, y) } else { (y, x) };
-                if boundary.is_multiple_of(16) && segment.is_multiple_of(8) {
+                if strength == 2 && boundary.is_multiple_of(16) && segment.is_multiple_of(8) {
                     let width = width / 2;
                     let (across, along) = if vertical { (1, width) } else { (width, 1) };
                     for (plane, offset) in [&mut *cb, &mut *cr].into_iter().zip(chroma_offsets) {

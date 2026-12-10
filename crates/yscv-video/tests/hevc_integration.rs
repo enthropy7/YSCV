@@ -117,6 +117,60 @@ fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[test]
+fn software_hevc_zero_motion_gops_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    // libx265 at QP 16, predicated on zero motion with temporal MVP, weights,
+    // and subpel search disabled. The gradient and both chroma planes change
+    // each frame. The Main 10 clip contains five B pictures.
+    let cases = [
+        (
+            "main_p_zero_motion_128x96.mp4",
+            8,
+            [
+                0x098768244e992bd6,
+                0x865b916ba3aaaf36,
+                0xa497d83aef74eb46,
+                0xc486c9ff762de75a,
+                0xb2d4be5cfad4e5d8,
+                0x61f985a56de32db2,
+                0x6a1659fbf975dbc0,
+                0xa14270abb24c1f5e,
+                0x3e9a69befe8fd9c6,
+            ],
+        ),
+        (
+            "main10_pb_zero_motion_128x96.mp4",
+            10,
+            [
+                0xfe07abee060e89db,
+                0x199819bd33ad5d67,
+                0x8d2c021ff54c9579,
+                0xb78bd01ba1963ccd,
+                0xdac0b167b6bb116b,
+                0xa60fe0c8919344d9,
+                0xe3a0d3acc44b5f21,
+                0x1b756fb2018b7b93,
+                0x848096979a255877,
+            ],
+        ),
+    ];
+    for (name, bit_depth, digests) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, digest) in digests.into_iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(
+                (frame.width, frame.height, frame.bit_depth),
+                (128, 96, bit_depth)
+            );
+            assert_eq!(frame.keyframe, index == 0);
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]
