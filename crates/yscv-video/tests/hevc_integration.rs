@@ -377,6 +377,55 @@ fn software_hevc_multiple_references_match_ffmpeg() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+#[test]
+fn software_hevc_cra_and_leading_pictures_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    // libx265 at CRF 22 uses a 10-frame open GOP and one leading RASL
+    // picture at each CRA. The full stream repeats its parameter sets.
+    // The second fixture starts at the first CRA and retains its RASL packet.
+    let digests = [
+        0xe4eef1af6248d7db,
+        0x4d48276e9ade58a6,
+        0x187c3017ad714030,
+        0x76f7743146542f79,
+        0x2b696b8cfcefc58a,
+        0x9ad34054d031408d,
+        0xaff4c6241a4cbc5e,
+        0x5d093b3ec27225fd,
+        0xd0992fb986b01051,
+        0x509d8833c01b35db,
+        0x5510538e0ff2dedf,
+        0xf6e1f18c03ddac8c,
+        0x93fd4bcc0d5e2842,
+        0xf521c688effcdaf7,
+        0x100428714a8d4ee4,
+        0x76b4ac51adbe0a84,
+        0x66555fcfd8622fc0,
+        0x08a31904bbcf32a5,
+        0x555676d3ad972610,
+        0x6e9bbf6895fcb6c9,
+        0x2ae8c61769fcd91e,
+        0x742e13d1dafbf359,
+        0xa31e57d2a17df9f0,
+        0xa23946f001aaab9c,
+        0xc3e027e86e985be4,
+    ];
+    for (name, start) in [
+        ("main_open_gop_176x144.mp4", 0),
+        ("main_cra_entry_176x144.mp4", 10),
+    ] {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, &digest) in digests[start..].iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(frame.keyframe, index.is_multiple_of(10));
+            assert_eq!((frame.width, frame.height, frame.bit_depth), (176, 144, 8));
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]

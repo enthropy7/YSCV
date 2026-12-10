@@ -1997,6 +1997,8 @@ pub struct HevcDecoder {
     base_previous_poc: Option<i32>,
     base_inter_sps_supported: bool,
     base_temporal_mvp: bool,
+    sps_payload: Vec<u8>,
+    suppress_rasl: bool,
     base_amp_enabled: bool,
     /// Decoded Picture Buffer for inter prediction reference frames.
     dpb: super::hevc_inter::HevcDpb,
@@ -2031,6 +2033,8 @@ impl HevcDecoder {
             base_previous_poc: None,
             base_inter_sps_supported: false,
             base_temporal_mvp: false,
+            sps_payload: Vec::new(),
+            suppress_rasl: false,
             base_amp_enabled: false,
             dpb: super::hevc_inter::HevcDpb::new(16),
             mv_field_buf: Vec::new(),
@@ -2115,10 +2119,14 @@ impl HevcDecoder {
     fn try_decode_base_picture(
         &mut self,
         payload: &[u8],
-        idr: bool,
-        reference: bool,
+        nal_type: HevcNalUnitType,
         temporal_id: u8,
     ) -> Result<Option<crate::DecodedFrame>, VideoError> {
+        use HevcNalUnitType::*;
+        let idr = nal_type.is_idr();
+        let keyframe = idr || nal_type == CraNut;
+        let reference = keyframe || matches!(nal_type, TrailR | TsaR | StsaR | RadlR | RaslR);
+        let leading = matches!(nal_type, RadlN | RadlR | RaslN | RaslR);
         let (Some(sps), Some(pps), Some((meta, list_modification, merge_region_log2, extension))) =
             (&self.sps, &self.pps, self.base_settings)
         else {
@@ -2159,7 +2167,7 @@ impl HevcDecoder {
         if reader.read_bit()? == 0 {
             return Ok(None);
         }
-        if idr {
+        if keyframe {
             reader.read_bit()?; // no_output_of_prior_pics_flag
         }
         if reader.read_ue()? != u32::from(pps.pps_id) {
@@ -2168,7 +2176,7 @@ impl HevcDecoder {
         reader.read_bits(pps.num_extra_slice_header_bits)?;
         let slice_type = reader.read_ue()?;
         if slice_type > 2
-            || (idr && slice_type != 2)
+            || (keyframe && slice_type != 2)
             || (pps.output_flag_present && reader.read_bit()? == 0)
         {
             return Ok(None);
@@ -2176,14 +2184,17 @@ impl HevcDecoder {
         let (poc, references, negative_count, temporal_mvp) = if idr {
             (0, Vec::new(), 0, false)
         } else {
-            let Some(previous) = self
-                .base_previous_poc
-                .filter(|_| self.base_inter_sps_supported)
-            else {
+            if !self.base_inter_sps_supported {
+                return Ok(None);
+            }
+            let lsb = reader.read_bits(sps.log2_max_pic_order_cnt)? as i32;
+            let poc = if let Some(previous) = self.base_previous_poc {
+                hevc_poc_for_lsb(previous, lsb, 1 << sps.log2_max_pic_order_cnt)?
+            } else if keyframe {
+                lsb
+            } else {
                 return Ok(None);
             };
-            let lsb = reader.read_bits(sps.log2_max_pic_order_cnt)? as i32;
-            let poc = hevc_poc_for_lsb(previous, lsb, 1 << sps.log2_max_pic_order_cnt)?;
             if reader.read_bit()? != 0 {
                 return Ok(None);
             }
@@ -2421,7 +2432,7 @@ impl HevcDecoder {
                 },
                 motion,
             );
-            if temporal_id == 0 {
+            if temporal_id == 0 && !leading {
                 self.base_previous_poc = Some(poc);
             }
         }
@@ -2431,7 +2442,7 @@ impl HevcDecoder {
             height: window.height,
             rgb8_data: rgb,
             timestamp_us: 0,
-            keyframe: idr,
+            keyframe,
             bit_depth: sps.bit_depth_luma,
             rgb16_data: None,
         }))
@@ -2469,8 +2480,8 @@ impl HevcDecoder {
 
     /// Decode a single NAL unit (payload after start code, including the 2-byte header).
     ///
-    /// Returns `Some(DecodedFrame)` when a complete picture is produced (IDR / CRA),
-    /// or `None` for parameter-set and other non-VCL NALs.
+    /// Returns `Some(DecodedFrame)` when a complete picture is produced, or
+    /// `None` for parameter sets, other non-VCL NALs and suppressed leading pictures.
     pub fn decode_nal(
         &mut self,
         nal_data: &[u8],
@@ -2484,6 +2495,7 @@ impl HevcDecoder {
         }
         let nal_type = HevcNalUnitType::from_header(nal_data);
         let payload = &nal_data[2..]; // skip 2-byte NAL header
+        let layer_zero = nal_data[0] & 1 == 0 && (1..=7).contains(&nal_data[1]);
 
         match nal_type {
             HevcNalUnitType::VpsNut => {
@@ -2491,7 +2503,12 @@ impl HevcDecoder {
                 Ok(None)
             }
             HevcNalUnitType::SpsNut => {
+                if self.sps.is_some() && self.sps_payload == payload {
+                    return Ok(None);
+                }
                 let (sps, metadata) = parse_hevc_sps_with_window(payload)?;
+                self.sps_payload.clear();
+                self.sps_payload.extend_from_slice(payload);
                 self.sps = Some(sps);
                 self.conformance_window = metadata.window;
                 self.base_sps_supported = metadata.main_profile && !metadata.scaling_list_enabled;
@@ -2513,23 +2530,20 @@ impl HevcDecoder {
                 self.pps = Some(pps);
                 Ok(None)
             }
-            HevcNalUnitType::IdrWRadl | HevcNalUnitType::IdrNLp => {
-                self.dpb.clear();
-                self.poc = 0;
-                self.base_previous_poc = None;
-                if let Some(frame) = self.try_decode_base_picture(payload, true, true, 0)? {
+            HevcNalUnitType::IdrWRadl | HevcNalUnitType::IdrNLp | HevcNalUnitType::CraNut => {
+                self.suppress_rasl =
+                    nal_type == HevcNalUnitType::CraNut && self.base_previous_poc.is_none();
+                if nal_type.is_idr() || self.suppress_rasl {
+                    self.dpb.clear();
+                    self.poc = 0;
+                    self.base_previous_poc = None;
+                }
+                if layer_zero
+                    && let Some(frame) =
+                        self.try_decode_base_picture(payload, nal_type, nal_data[1] - 1)?
+                {
                     return Ok(Some(frame));
                 }
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.decode_picture(payload, true)
-                })) {
-                    Ok(r) => r,
-                    Err(_) => Err(VideoError::DecodePanicked {
-                        codec: VideoCodec::H265,
-                    }),
-                }
-            }
-            HevcNalUnitType::CraNut => {
                 self.base_previous_poc = None;
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.decode_picture(payload, true)
@@ -2551,16 +2565,15 @@ impl HevcDecoder {
             | HevcNalUnitType::RadlR
             | HevcNalUnitType::RaslN
             | HevcNalUnitType::RaslR => {
+                if self.suppress_rasl
+                    && matches!(nal_type, HevcNalUnitType::RaslN | HevcNalUnitType::RaslR)
+                {
+                    return Ok(None);
+                }
                 if self.base_previous_poc.is_some()
-                    && matches!(nal_type, HevcNalUnitType::TrailN | HevcNalUnitType::TrailR)
-                    && nal_data[0] & 1 == 0
-                    && (1..=7).contains(&nal_data[1])
-                    && let Some(frame) = self.try_decode_base_picture(
-                        payload,
-                        false,
-                        nal_type == HevcNalUnitType::TrailR,
-                        nal_data[1] - 1,
-                    )?
+                    && layer_zero
+                    && let Some(frame) =
+                        self.try_decode_base_picture(payload, nal_type, nal_data[1] - 1)?
                 {
                     return Ok(Some(frame));
                 }

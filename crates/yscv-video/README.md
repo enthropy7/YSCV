@@ -49,7 +49,9 @@ short-term references, weighted luma and chroma prediction, and full-size,
 rectangular and asymmetric inter prediction units. Motion compensation uses
 quarter-pel luma and eighth-pel chroma interpolation. This path supports
 multiple short-term references and spatial, temporal, combined and zero-motion
-merge candidates. The decoder returns RGB8 with the source bit depth. Other
+merge candidates. Open GOPs can retain references across CRA pictures. When
+starting at a CRA, the reader omits associated RASL pictures that depend on
+earlier pictures. The decoder returns RGB8 with the source bit depth. Other
 HEVC streams still use experimental reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
