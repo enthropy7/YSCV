@@ -1171,6 +1171,25 @@ fn cosine_warm_restarts_reset() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn lookahead_uses_initial_weights_for_each_parameter() -> Result<(), OptimError> {
+    let mut optimizer = Lookahead::new(Sgd::new(1.0)?, 0.5, 2);
+    let mut first = Tensor::from_vec(vec![1], vec![10.0])?;
+    let mut second = Tensor::from_vec(vec![1], vec![20.0])?;
+    let grad = Tensor::ones(vec![1])?;
+
+    optimizer.step(0, &mut first, &grad)?;
+    optimizer.step(1, &mut second, &grad)?;
+    assert_eq!(first.data(), &[9.0]);
+    assert_eq!(second.data(), &[19.0]);
+
+    optimizer.step(0, &mut first, &grad)?;
+    optimizer.step(1, &mut second, &grad)?;
+    assert_eq!(first.data(), &[9.0]);
+    assert_eq!(second.data(), &[19.0]);
+    Ok(())
+}
+
+#[test]
 fn lookahead_sgd_basic() {
     let sgd = Sgd::new(0.1).unwrap();
     let mut optimizer = Lookahead::new(sgd, 0.5, 5);

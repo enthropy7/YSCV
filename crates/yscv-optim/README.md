@@ -19,6 +19,9 @@ for epoch in 0..100 {
 
 `Sgd`, `Adam`, `AdamW`, `RmsProp`, `RAdam`, `Lars`, `Lamb`, `Adagrad`, plus `Lookahead<O>` which wraps any of them.
 
+Lookahead initializes each parameter's slow weights before its first update
+and synchronizes after every configured number of updates to that parameter.
+
 ## LR Schedulers (11)
 
 `StepLr`, `MultiStepLr`, `ExponentialLr`, `CosineAnnealingLr`, `CosineAnnealingWarmRestarts`, `LinearWarmupLr`, `PolynomialDecayLr`, `OneCycleLr`, `ReduceLrOnPlateau`, `CyclicLr`, `LambdaLr`.
