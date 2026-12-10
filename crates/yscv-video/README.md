@@ -47,9 +47,9 @@ streams. The tested streams use flat scaling and have transform skip disabled.
 Software parity tests also cover single-slice P/B pictures with explicit
 short-term references, weighted luma and chroma prediction, and full-size,
 rectangular and asymmetric inter prediction units. Motion compensation uses
-quarter-pel luma and eighth-pel chroma interpolation. This path accepts the
-first reference in each list and the first spatial merge candidate, with
-temporal MVP disabled. The decoder returns RGB8 with the source bit depth.
+quarter-pel luma and eighth-pel chroma interpolation. This path supports
+multiple short-term references and spatial, combined and zero-motion merge
+candidates with temporal MVP disabled. The decoder returns RGB8 with the source bit depth.
 Other HEVC streams still use experimental reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term

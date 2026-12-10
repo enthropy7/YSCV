@@ -2199,6 +2199,7 @@ impl HevcDecoder {
             0
         };
         let weights;
+        let lists;
         let inter = if slice_type < 2 {
             if pps.constrained_intra_pred {
                 return Ok(None);
@@ -2218,13 +2219,13 @@ impl HevcDecoder {
                 .collect();
             let split = order.partition_point(|(i, _)| *i < negative_count);
             let Some(list0) =
-                self.read_first_base_reference(&mut reader, &order, active[0], list_modification)?
+                self.read_base_reference_list(&mut reader, &order, active[0], list_modification)?
             else {
                 return Ok(None);
             };
             let (list1, mvd_l1_zero) = if b_slice {
                 order.rotate_left(split);
-                let Some(reference) = self.read_first_base_reference(
+                let Some(list1) = self.read_base_reference_list(
                     &mut reader,
                     &order,
                     active[1],
@@ -2233,10 +2234,11 @@ impl HevcDecoder {
                 else {
                     return Ok(None);
                 };
-                (Some(reference), reader.read_bit()? != 0)
+                (list1, reader.read_bit()? != 0)
             } else {
-                (None, false)
+                (Vec::new(), false)
             };
+            lists = [list0, list1];
             let cabac_init = pps.cabac_init_present && reader.read_bit()? != 0;
             let prediction_weights = if (slice_type == 1 && pps.weighted_pred_flag)
                 || (b_slice && pps.weighted_bipred_flag)
@@ -2252,11 +2254,9 @@ impl HevcDecoder {
             };
             let candidates = 5 - read_ue_u8(&mut reader, "HEVC five_minus_max_num_merge_cand", 4)?;
             Some(super::hevc_syntax::HevcInterSlice {
-                list0,
-                list1,
+                lists: [&lists[0], &lists[1]],
                 candidates,
                 cabac_init,
-                active_refs: active,
                 mvd_l1_zero,
                 amp_enabled: self.base_amp_enabled,
                 weights: prediction_weights,
@@ -2411,29 +2411,34 @@ impl HevcDecoder {
         }))
     }
 
-    fn read_first_base_reference(
+    fn read_base_reference_list(
         &self,
         reader: &mut BitstreamReader<'_>,
         order: &[(usize, i32)],
         active: u8,
         list_modification: bool,
-    ) -> Result<Option<&super::hevc_inter::HevcReferencePicture>, VideoError> {
-        let mut first = 0;
-        if list_modification && order.len() > 1 && reader.read_bit()? != 0 {
-            let bits = usize::BITS - (order.len() - 1).leading_zeros();
-            for entry in 0..active {
-                let index = reader.read_bits(bits as u8)? as usize;
-                if index >= order.len() {
-                    return Ok(None);
-                }
-                if entry == 0 {
-                    first = index;
-                }
-            }
+    ) -> Result<Option<Vec<&super::hevc_inter::HevcReferencePicture>>, VideoError> {
+        if order.is_empty() {
+            return Ok(None);
         }
-        Ok(order
-            .get(first)
-            .and_then(|&(_, poc)| self.dpb.get_by_poc(poc)))
+        let modified = list_modification && order.len() > 1 && reader.read_bit()? != 0;
+        let bits = usize::BITS - (order.len() - 1).leading_zeros();
+        let mut references = Vec::with_capacity(usize::from(active));
+        for position in 0..usize::from(active) {
+            let index = if modified {
+                reader.read_bits(bits as u8)? as usize
+            } else {
+                position % order.len()
+            };
+            let Some(picture) = order
+                .get(index)
+                .and_then(|&(_, poc)| self.dpb.get_by_poc(poc))
+            else {
+                return Ok(None);
+            };
+            references.push(picture);
+        }
+        Ok(Some(references))
     }
 
     /// Decode a single NAL unit (payload after start code, including the 2-byte header).
