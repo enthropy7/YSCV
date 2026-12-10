@@ -393,6 +393,7 @@ pub fn parse_sequence_header(data: &[u8]) -> Result<Av1SequenceHeader, VideoErro
 #[derive(Clone, Copy, Default)]
 pub(super) struct Av1SequenceConfig {
     pub(super) full_range: bool,
+    pub(super) matrix_coefficients: u8,
     decoder_model_info_present: bool,
 }
 
@@ -557,12 +558,12 @@ pub(super) fn parse_sequence_header_with_config(
     let color_description_present = r.read_bit()? != 0;
     let mut color_primaries = Av1ColorPrimaries::Unspecified;
     let mut _transfer_characteristics = 2u8; // unspecified
-    let mut _matrix_coefficients = 2u8; // unspecified
+    let mut matrix_coefficients = 2u8; // unspecified
 
     if color_description_present {
         color_primaries = Av1ColorPrimaries::from_raw(r.read_bits(8)? as u8);
         _transfer_characteristics = r.read_bits(8)? as u8;
-        _matrix_coefficients = r.read_bits(8)? as u8;
+        matrix_coefficients = r.read_bits(8)? as u8;
     }
 
     #[allow(unused_assignments)]
@@ -580,7 +581,7 @@ pub(super) fn parse_sequence_header_with_config(
         subsampling_y = 1;
     } else if matches!(color_primaries, Av1ColorPrimaries::Bt709)
         && _transfer_characteristics == 13
-        && _matrix_coefficients == 0
+        && matrix_coefficients == 0
     {
         // sRGB/sYCC: 4:4:4
         full_range = true;
@@ -660,6 +661,7 @@ pub(super) fn parse_sequence_header_with_config(
         header,
         Av1SequenceConfig {
             full_range,
+            matrix_coefficients,
             decoder_model_info_present: buffer_delay_bits.is_some(),
         },
     ))
@@ -869,9 +871,11 @@ pub fn parse_frame_header(
     parse_frame_header_with_end(data, seq, Av1SequenceConfig::default()).map(|(header, _)| header)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Av1TileLayout {
     pub(super) header_bits: usize,
     pub(super) tile_bits: u8,
+    pub(super) allow_intrabc: bool,
 }
 
 // For the complete intra syntax, also return the position before OBU alignment.
@@ -1200,6 +1204,7 @@ pub(super) fn parse_frame_header_with_end(
         (intra && !seq.film_grain_params_present).then(|| Av1TileLayout {
             header_bits: r.bits_consumed(),
             tile_bits,
+            allow_intrabc,
         }),
     ))
 }

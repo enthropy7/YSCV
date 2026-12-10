@@ -1,7 +1,9 @@
-//! Lossless monochrome AV1 intra tiles.
+//! Lossless AV1 intra tiles.
 
 #[path = "av1_lossless_cdf.rs"]
 mod cdf;
+#[path = "av1_lossless_palette.rs"]
+mod palette;
 
 use super::error::VideoError;
 use crate::BitstreamReader;
@@ -85,6 +87,14 @@ impl<'a> Symbols<'a> {
         self.read(&mut [16384, CDF_TOP, 0], false)
     }
 
+    fn literal(&mut self, bits: u8) -> Result<usize, VideoError> {
+        let mut value = 0;
+        for _ in 0..bits {
+            value = (value << 1) | self.bit()?;
+        }
+        Ok(value)
+    }
+
     fn finish(self) -> Result<(), VideoError> {
         let lookahead = (self.remaining + 15).min(15) as usize;
         let pos = self.reader.bits_consumed() - lookahead;
@@ -109,6 +119,7 @@ struct Block {
     height: u8,
     mode: u8,
     skip: bool,
+    palette: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +128,8 @@ struct Prediction {
     angle: i32,
     smooth_neighbor: bool,
     filter: Option<usize>,
+    cfl_alpha: i32,
+    palette: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -126,32 +139,79 @@ struct CoeffContext {
     decoded: bool,
 }
 
+struct Plane {
+    cols: usize,
+    rows: usize,
+    sb_cols: usize,
+    sb_rows: usize,
+    mid: i32,
+    edge_filter: bool,
+    samples: Vec<i16>,
+    coeffs: Vec<CoeffContext>,
+}
+
+impl Plane {
+    fn new(cols: usize, rows: usize, shifts: [usize; 2], options: LosslessOptions) -> Self {
+        Self {
+            cols,
+            rows,
+            sb_cols: (options.sb_size / 4) >> shifts[0],
+            sb_rows: (options.sb_size / 4) >> shifts[1],
+            mid: 1 << (options.bit_depth - 1),
+            edge_filter: options.edge_filter,
+            samples: vec![0; cols * rows * 16],
+            coeffs: vec![CoeffContext::default(); cols * rows],
+        }
+    }
+
+    fn neighbor_contexts(&self, x: usize, y: usize) -> [CoeffContext; 2] {
+        let index = y * self.cols + x;
+        [
+            if y > 0 {
+                self.coeffs[index - self.cols]
+            } else {
+                CoeffContext::default()
+            },
+            if x > 0 {
+                self.coeffs[index - 1]
+            } else {
+                CoeffContext::default()
+            },
+        ]
+    }
+}
+
 struct IntraTile<'a> {
     symbols: Symbols<'a>,
     cols: usize,
     rows: usize,
-    sb_units: usize,
     mid: i32,
-    edge_filter: bool,
     filter_intra_enabled: bool,
-    samples: Vec<i16>,
+    palette: Option<palette::PaletteState>,
+    intrabc: Option<[u16; 3]>,
+    chroma_shifts: [usize; 2],
+    planes: [Plane; 3],
     blocks: Vec<Block>,
-    coeffs: Vec<CoeffContext>,
+    uv_modes: Vec<u8>,
     partition8: [[u16; 5]; 4],
     partition: [[[u16; 11]; 4]; 3],
     partition128: [[u16; 9]; 4],
     skip: [[u16; 3]; 3],
     y_mode: [[[u16; 14]; 5]; 5],
+    uv_mode: [[u16; 14]; 13],
+    uv_mode_cfl: [[u16; 15]; 13],
+    cfl_sign: [u16; 9],
+    cfl_alpha: [[u16; 17]; 6],
     angle_delta: [[u16; 8]; 8],
     filter_intra: [[u16; 3]; 22],
     filter_mode: [u16; 6],
-    txb_skip: [[u16; 3]; 7],
-    eob_pt: [u16; 6],
-    eob_extra: [[u16; 3]; 3],
-    dc_sign: [[u16; 3]; 3],
-    base_eob: [[u16; 4]; 4],
-    base: [[u16; 5]; 26],
-    br: [[u16; 5]; 21],
+    txb_skip: [[u16; 3]; 13],
+    eob_pt: [[u16; 6]; 2],
+    eob_extra: [[[u16; 3]; 3]; 2],
+    dc_sign: [[[u16; 3]; 3]; 2],
+    base_eob: [[[u16; 4]; 4]; 2],
+    base: [[[u16; 5]; 26]; 2],
+    br: [[[u16; 5]; 21]; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -161,36 +221,52 @@ pub(super) struct LosslessOptions {
     pub(super) disable_cdf_update: bool,
     pub(super) edge_filter: bool,
     pub(super) filter_intra: bool,
+    pub(super) chroma_shifts: Option<[usize; 2]>,
+    pub(super) screen_tools: bool,
+    pub(super) allow_intrabc: bool,
 }
 
-pub(super) fn decode_luma(
+pub(super) fn decode_tile(
     data: &[u8],
     width: usize,
     height: usize,
     options: LosslessOptions,
-    out: &mut [i16],
-    stride: usize,
+    output: [(&mut [i16], usize); 3],
 ) -> Result<(), VideoError> {
     // AV1 pads frames to the next multiple of eight before partition decoding.
     let cols = width.div_ceil(8) * 2;
     let rows = height.div_ceil(8) * 2;
     let sb_units = options.sb_size / 4;
+    let chroma_shifts = options.chroma_shifts.unwrap_or([0, 0]);
+    let [sx, sy] = chroma_shifts;
+    let (uv_cols, uv_rows) = options
+        .chroma_shifts
+        .map_or((0, 0), |_| (cols >> sx, rows >> sy));
     let mut tile = IntraTile {
         symbols: Symbols::new(data, !options.disable_cdf_update)?,
         cols,
         rows,
-        sb_units,
         mid: 1 << (options.bit_depth - 1),
-        edge_filter: options.edge_filter,
         filter_intra_enabled: options.filter_intra,
-        samples: vec![0; cols * rows * 16],
+        palette: options.screen_tools.then(palette::PaletteState::default),
+        intrabc: options.allow_intrabc.then_some(cdf::INTRABC),
+        chroma_shifts,
+        planes: [
+            Plane::new(cols, rows, [0, 0], options),
+            Plane::new(uv_cols, uv_rows, chroma_shifts, options),
+            Plane::new(uv_cols, uv_rows, chroma_shifts, options),
+        ],
         blocks: vec![Block::default(); cols * rows],
-        coeffs: vec![CoeffContext::default(); cols * rows],
+        uv_modes: vec![0; uv_cols * uv_rows],
         partition8: cdf::PARTITION_8,
         partition: cdf::PARTITION,
         partition128: cdf::PARTITION_128,
         skip: cdf::SKIP,
         y_mode: cdf::Y_MODE,
+        uv_mode: cdf::UV_MODE,
+        uv_mode_cfl: cdf::UV_MODE_CFL,
+        cfl_sign: cdf::CFL_SIGN,
+        cfl_alpha: cdf::CFL_ALPHA,
         angle_delta: cdf::ANGLE_DELTA,
         filter_intra: cdf::FILTER_INTRA,
         filter_mode: cdf::FILTER_MODE,
@@ -208,12 +284,19 @@ pub(super) fn decode_luma(
         }
     }
     tile.symbols.finish()?;
-    for (dst, src) in out
-        .chunks_mut(stride)
-        .zip(tile.samples.chunks_exact(cols * 4))
-        .take(height)
-    {
-        dst[..width].copy_from_slice(&src[..width]);
+    for (index, ((out, stride), plane)) in output.into_iter().zip(tile.planes).enumerate() {
+        if plane.cols == 0 {
+            continue;
+        }
+        let [sx, sy] = if index == 0 { [0, 0] } else { chroma_shifts };
+        let visible_width = width.div_ceil(1 << sx);
+        for (dst, src) in out
+            .chunks_mut(stride)
+            .zip(plane.samples.chunks_exact(plane.cols * 4))
+            .take(height.div_ceil(1 << sy))
+        {
+            dst[..visible_width].copy_from_slice(&src[..visible_width]);
+        }
     }
     Ok(())
 }
@@ -335,21 +418,69 @@ impl IntraTile<'_> {
         };
         let skip_ctx = usize::from(top.skip) + usize::from(left.skip);
         let skip = self.symbols.read(&mut self.skip[skip_ctx], true)? != 0;
+        if let Some(intrabc) = &mut self.intrabc
+            && self.symbols.read(intrabc, true)? != 0
+        {
+            return Err(VideoError::Unavailable {
+                what: "software AV1 intra block copy",
+            });
+        }
         let mode = self.symbols.read(
             &mut self.y_mode[MODE_CONTEXT[usize::from(top.mode)]]
                 [MODE_CONTEXT[usize::from(left.mode)]],
             true,
         )?;
-        let mut angle = 0;
-        if (1..=8).contains(&mode) {
-            angle = MODE_ANGLE[mode - 1];
-            if width * height >= 4 {
-                let delta = self.symbols.read(&mut self.angle_delta[mode - 1], true)? as i32 - 3;
-                angle += 3 * delta;
-            }
-        }
+        let large = width * height >= 4;
+        let angle = self.angle(mode, large)?;
+        let [sx, sy] = self.chroma_shifts;
+        let has_chroma = !self.uv_modes.is_empty()
+            && (sx == 0 || width > 1 || x % 2 == 1)
+            && (sy == 0 || height > 1 || y % 2 == 1);
+        let uv_width = (width >> sx).max(1);
+        let uv_height = (height >> sy).max(1);
+        let chroma = if has_chroma {
+            let uv_mode = if uv_width * uv_height == 1 {
+                self.symbols.read(&mut self.uv_mode_cfl[mode], true)?
+            } else {
+                self.symbols.read(&mut self.uv_mode[mode], true)?
+            };
+            let alphas = if uv_mode == 13 {
+                self.cfl_alphas()?
+            } else {
+                [0; 2]
+            };
+            let uv_angle = self.angle(uv_mode, large)?;
+            let uv_cols = self.planes[1].cols;
+            let uv_x = x >> sx;
+            let uv_y = y >> sy;
+            let uv_index = uv_y * uv_cols + uv_x;
+            let smooth_neighbor = (uv_y > 0
+                && (9..=11).contains(&self.uv_modes[uv_index - uv_cols]))
+                || (uv_x > 0 && (9..=11).contains(&self.uv_modes[uv_index - 1]));
+            Some((uv_mode, uv_angle, alphas, smooth_neighbor))
+        } else {
+            None
+        };
+        let saw_uv_dc = chroma.is_some_and(|(mode, ..)| mode == 0);
+        let colors = if let Some(palette) = &mut self.palette
+            && large
+            && width.max(height) <= 16
+        {
+            palette.read_colors(
+                &mut self.symbols,
+                self.mid.ilog2() as u8 + 1,
+                (width.ilog2() + height.ilog2() - 2) as usize,
+                [mode == 0, saw_uv_dc],
+                [top.palette as usize, left.palette as usize],
+                !y.is_multiple_of(16),
+            )?
+        } else {
+            palette::Colors::default()
+        };
+        let y_palette = !colors[0].is_empty();
+        let uv_palette = !colors[1].is_empty();
         let mut filter = None;
-        if self.filter_intra_enabled && mode == 0 && width.max(height) <= 8 {
+        if self.filter_intra_enabled && mode == 0 && !y_palette && width.max(height) <= 8 {
             let size = FILTER_BLOCK[width.ilog2() as usize][height.ilog2() as usize];
             let cdf = self
                 .filter_intra
@@ -366,12 +497,39 @@ impl IntraTile<'_> {
             angle,
             smooth_neighbor: (9..=11).contains(&top.mode) || (9..=11).contains(&left.mode),
             filter,
+            cfl_alpha: 0,
+            palette: y_palette,
         };
+        let mut palette_id = 0;
+        if let Some(palette) = &mut self.palette {
+            if y_palette {
+                let width = width.min(self.cols - x) * 4;
+                let height = height.min(self.rows - y) * 4;
+                let map =
+                    palette.read_map(&mut self.symbols, false, colors[0].len(), width, height)?;
+                self.planes[0].apply_palette(x, y, width, &map, &colors[0]);
+            }
+            if uv_palette {
+                let uv_x = x >> sx;
+                let uv_y = y >> sy;
+                let width = uv_width.min(self.planes[1].cols - uv_x) * 4;
+                let height = uv_height.min(self.planes[1].rows - uv_y) * 4;
+                let map =
+                    palette.read_map(&mut self.symbols, true, colors[1].len(), width, height)?;
+                self.planes[1].apply_palette(uv_x, uv_y, width, &map, &colors[1]);
+                self.planes[2].apply_palette(uv_x, uv_y, width, &map, &colors[2]);
+            }
+            if y_palette || uv_palette {
+                palette_id = palette.colors.len() as u32;
+                palette.colors.push(colors);
+            }
+        }
         let block = Block {
             width: width as u8,
             height: height as u8,
             mode: mode as u8,
             skip,
+            palette: palette_id,
         };
         // Blocks larger than 64x64 visit each 64x64 chunk in raster order.
         let end_y = (y + height).min(self.rows);
@@ -381,22 +539,37 @@ impl IntraTile<'_> {
                 for row in chunk_y..(chunk_y + 16).min(end_y) {
                     for col in chunk_x..(chunk_x + 16).min(end_x) {
                         let index = row * self.cols + col;
-                        let pred = self.predict(col, row, prediction);
-                        let (residual, mut context) = if skip {
-                            ([0; 16], CoeffContext::default())
-                        } else {
-                            self.residual(col, row, width == 1 && height == 1)?
-                        };
-                        context.decoded = true;
-                        self.coeffs[index] = context;
+                        self.transform(0, col, row, prediction, skip, width * height == 1)?;
                         self.blocks[index] = block;
-                        for i in 0..4 {
-                            let dest = ((row * 4 + i) * self.cols + col) * 4;
-                            for j in 0..4 {
-                                let offset = i * 4 + j;
-                                self.samples[dest + j] = (pred[offset] + residual[offset])
-                                    .clamp(0, 2 * self.mid - 1)
-                                    as i16;
+                    }
+                }
+                if let Some((uv_mode, uv_angle, alphas, smooth_neighbor)) = chroma {
+                    let uv_cols = self.planes[1].cols;
+                    let uv_rows = self.planes[1].rows;
+                    let uv_x = chunk_x >> sx;
+                    let uv_y = chunk_y >> sy;
+                    let uv_end_x = (uv_x + uv_width.min(16 >> sx)).min(uv_cols);
+                    let uv_end_y = (uv_y + uv_height.min(16 >> sy)).min(uv_rows);
+                    for (i, cfl_alpha) in alphas.into_iter().enumerate() {
+                        let pred = Prediction {
+                            mode: if uv_mode == 13 { 0 } else { uv_mode },
+                            angle: uv_angle,
+                            smooth_neighbor,
+                            filter: None,
+                            cfl_alpha,
+                            palette: uv_palette,
+                        };
+                        for row in uv_y..uv_end_y {
+                            for col in uv_x..uv_end_x {
+                                self.transform(
+                                    i + 1,
+                                    col,
+                                    row,
+                                    pred,
+                                    skip,
+                                    uv_width * uv_height == 1,
+                                )?;
+                                self.uv_modes[row * uv_cols + col] = uv_mode as u8;
                             }
                         }
                     }
@@ -406,26 +579,95 @@ impl IntraTile<'_> {
         Ok(())
     }
 
-    fn residual(
+    fn angle(&mut self, mode: usize, large: bool) -> Result<i32, VideoError> {
+        if !(1..=8).contains(&mode) {
+            return Ok(0);
+        }
+        let mut angle = MODE_ANGLE[mode - 1];
+        if large {
+            let delta = self.symbols.read(&mut self.angle_delta[mode - 1], true)? as i32 - 3;
+            angle += 3 * delta;
+        }
+        Ok(angle)
+    }
+
+    fn cfl_alphas(&mut self) -> Result<[i32; 2], VideoError> {
+        let signs = self.symbols.read(&mut self.cfl_sign, true)? + 1;
+        let signs = [signs / 3, signs % 3];
+        let mut alphas = [0; 2];
+        for (i, &sign) in signs.iter().enumerate() {
+            if sign != 0 {
+                let context = (sign - 1) * 3 + signs[1 - i];
+                let magnitude = 1 + self.symbols.read(&mut self.cfl_alpha[context], true)? as i32;
+                alphas[i] = if sign == 1 { -magnitude } else { magnitude };
+            }
+        }
+        Ok(alphas)
+    }
+
+    fn transform(
         &mut self,
+        plane: usize,
         x: usize,
         y: usize,
+        prediction: Prediction,
+        skip: bool,
+        single_tx: bool,
+    ) -> Result<(), VideoError> {
+        let mut pred = self.planes[plane].predict(x, y, prediction);
+        if prediction.cfl_alpha != 0 {
+            let luma = &self.planes[0];
+            let stride = luma.cols * 4;
+            let [sx, sy] = self.chroma_shifts;
+            let origin = ((y * 4) << sy) * stride + ((x * 4) << sx);
+            let luma_q3: [i32; 16] = std::array::from_fn(|i| {
+                let pos = origin + (((i / 4) << sy) * stride) + ((i % 4) << sx);
+                let mut sum = 0;
+                for dy in 0..(1 << sy) {
+                    for dx in 0..(1 << sx) {
+                        sum += i32::from(luma.samples[pos + dy * stride + dx]);
+                    }
+                }
+                sum << (3 - sx - sy)
+            });
+            let mean = (luma_q3.iter().sum::<i32>() + 8) >> 4;
+            for (p, luma_sample) in pred.iter_mut().zip(luma_q3) {
+                let scaled = (luma_sample - mean) * prediction.cfl_alpha;
+                *p = (*p + (scaled.signum() * ((scaled.abs() + 32) >> 6)))
+                    .clamp(0, 2 * self.mid - 1);
+            }
+        }
+        let (residual, mut context) = if skip {
+            ([0; 16], CoeffContext::default())
+        } else {
+            let neighbors = self.planes[plane].neighbor_contexts(x, y);
+            self.residual(neighbors, plane != 0, single_tx)?
+        };
+        context.decoded = true;
+        let plane = &mut self.planes[plane];
+        plane.coeffs[y * plane.cols + x] = context;
+        let stride = plane.cols * 4;
+        for (i, (p, r)) in pred.into_iter().zip(residual).enumerate() {
+            let pos = (y * 4 + i / 4) * stride + x * 4 + i % 4;
+            plane.samples[pos] = (p + r).clamp(0, 2 * self.mid - 1) as i16;
+        }
+        Ok(())
+    }
+
+    fn residual(
+        &mut self,
+        [top, left]: [CoeffContext; 2],
+        chroma: bool,
         single_tx: bool,
     ) -> Result<([i32; 16], CoeffContext), VideoError> {
-        let idx = y * self.cols + x;
-        let top = if y == 0 {
-            CoeffContext::default()
-        } else {
-            self.coeffs[idx - self.cols]
-        };
-        let left = if x == 0 {
-            CoeffContext::default()
-        } else {
-            self.coeffs[idx - 1]
-        };
+        let plane = usize::from(chroma);
         let max = top.level.max(left.level);
         let min = top.level.min(left.level);
-        let ctx = if single_tx {
+        let ctx = if chroma {
+            7 + usize::from(top.level != 0 || top.dc_sign != 0)
+                + usize::from(left.level != 0 || left.dc_sign != 0)
+                + if single_tx { 0 } else { 3 }
+        } else if single_tx {
             0
         } else if max == 0 {
             1
@@ -441,10 +683,13 @@ impl IntraTile<'_> {
         if self.symbols.read(&mut self.txb_skip[ctx], true)? != 0 {
             return Ok(([0; 16], CoeffContext::default()));
         }
-        let pt = self.symbols.read(&mut self.eob_pt, true)?;
+        let pt = self.symbols.read(&mut self.eob_pt[plane], true)?;
         let mut eob = if pt == 0 { 1 } else { (1 << (pt - 1)) + 1 };
         if pt >= 2 {
-            eob += self.symbols.read(&mut self.eob_extra[pt - 2], true)? << (pt - 2);
+            eob += self
+                .symbols
+                .read(&mut self.eob_extra[plane][pt - 2], true)?
+                << (pt - 2);
             for shift in (0..pt - 2).rev() {
                 eob += self.symbols.bit()? << shift;
             }
@@ -464,7 +709,7 @@ impl IntraTile<'_> {
             };
             let mut level = if i == eob - 1 {
                 let ctx = usize::from(i > 0) + usize::from(i > 2) + usize::from(i > 4);
-                self.symbols.read(&mut self.base_eob[ctx], true)? + 1
+                self.symbols.read(&mut self.base_eob[plane][ctx], true)? + 1
             } else {
                 let mag = magnitude(&[(0, 1), (1, 0), (1, 1), (0, 2), (2, 0)], 3).min(4);
                 let offset = match row + col {
@@ -474,7 +719,7 @@ impl IntraTile<'_> {
                     _ => 21,
                 };
                 let ctx = if pos == 0 { 0 } else { offset + mag };
-                self.symbols.read(&mut self.base[ctx], true)?
+                self.symbols.read(&mut self.base[plane][ctx], true)?
             };
             if level > 2 {
                 let mag = magnitude(&[(0, 1), (1, 0), (1, 1)], 15).min(6);
@@ -486,7 +731,7 @@ impl IntraTile<'_> {
                     14 + mag
                 };
                 for _ in 0..4 {
-                    let extra = self.symbols.read(&mut self.br[ctx], true)?;
+                    let extra = self.symbols.read(&mut self.br[plane][ctx], true)?;
                     level += extra;
                     if extra < 3 {
                         break;
@@ -507,7 +752,8 @@ impl IntraTile<'_> {
                 continue;
             }
             let sign = if pos == 0 {
-                self.symbols.read(&mut self.dc_sign[sign_ctx], true)?
+                self.symbols
+                    .read(&mut self.dc_sign[plane][sign_ctx], true)?
             } else {
                 self.symbols.bit()?
             };
@@ -532,7 +778,7 @@ impl IntraTile<'_> {
             if pos == 0 && *level != 0 {
                 context.dc_sign = polarity as i8;
             }
-            // All lossless 8/10-bit quantizer entries at qindex 0 equal four.
+            // All lossless quantizer entries at qindex 0 equal four.
             let limit = self.mid << 8;
             *level = (*level * polarity * 4).clamp(-limit, limit - 1) >> 2;
         }
@@ -561,10 +807,26 @@ fn inverse_wht([a, c, d, b]: [i32; 4]) -> [i32; 4] {
     [a - b, b, c, d + c]
 }
 
-impl IntraTile<'_> {
+impl Plane {
+    fn apply_palette(&mut self, x: usize, y: usize, width: usize, map: &[u8], colors: &[i16]) {
+        let stride = self.cols * 4;
+        let start = y * 4 * stride + x * 4;
+        for (row, indices) in map.chunks_exact(width).enumerate() {
+            let offset = start + row * stride;
+            for (dst, &index) in self.samples[offset..offset + width].iter_mut().zip(indices) {
+                *dst = colors[usize::from(index)];
+            }
+        }
+    }
+
     fn predict(&self, x: usize, y: usize, prediction: Prediction) -> [i32; 16] {
         let stride = self.cols * 4;
         let pos = y * 4 * stride + x * 4;
+        if prediction.palette {
+            return std::array::from_fn(|i| {
+                i32::from(self.samples[pos + (i / 4) * stride + i % 4])
+            });
+        }
         let have_above = y != 0;
         let have_left = x != 0;
         let mut above = [self.mid - 1; 8];
@@ -572,8 +834,8 @@ impl IntraTile<'_> {
         if have_above {
             let start = pos - stride;
             let above_right = x + 1 < self.cols
-                && (y.is_multiple_of(self.sb_units)
-                    || (!(x + 1).is_multiple_of(self.sb_units)
+                && (y.is_multiple_of(self.sb_rows)
+                    || (!(x + 1).is_multiple_of(self.sb_cols)
                         && self.coeffs[(y - 1) * self.cols + x + 1].decoded));
             for (i, sample) in above.iter_mut().enumerate() {
                 *sample = i32::from(self.samples[start + i.min(if above_right { 7 } else { 3 })]);
@@ -584,8 +846,8 @@ impl IntraTile<'_> {
         if have_left {
             let start = pos - 1;
             let below_left = y + 1 < self.rows
-                && !(y + 1).is_multiple_of(self.sb_units)
-                && (x.is_multiple_of(self.sb_units)
+                && !(y + 1).is_multiple_of(self.sb_rows)
+                && (x.is_multiple_of(self.sb_cols)
                     || self.coeffs[(y + 1) * self.cols + x - 1].decoded);
             for (i, sample) in left.iter_mut().enumerate() {
                 *sample =

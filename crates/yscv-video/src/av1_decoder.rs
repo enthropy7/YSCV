@@ -1,10 +1,10 @@
 //! AV1 OBU parsing and experimental software reconstruction.
 //!
-//! Lossless monochrome key frames can be reconstructed from their tile data.
+//! Lossless key frames can be reconstructed from their tile data.
 //! The older experimental paths produce synthetic intra or midpoint inter data.
 
 use super::av1_obu::{
-    Av1FrameHeader, Av1FrameType, Av1ObuType, Av1SequenceConfig, Av1SequenceHeader,
+    Av1FrameHeader, Av1FrameType, Av1ObuType, Av1SequenceConfig, Av1SequenceHeader, Av1TileLayout,
     parse_frame_header_with_end, parse_obus, parse_sequence_header_with_config, split_tile_group,
 };
 use super::codec::{DecodedFrame, VideoCodec, VideoDecoder};
@@ -51,8 +51,8 @@ struct Av1ReferenceFrame {
 
 /// Experimental AV1 software reconstruction.
 ///
-/// The software decoder reconstructs a subset of lossless monochrome key
-/// frames. Other profiles and inter frames still use experimental output.
+/// The software decoder reconstructs lossless monochrome and color key frames.
+/// Lossy and inter frames still use experimental output.
 /// Use NVDEC for reference-tested AV1 Main decoding.
 pub struct Av1Decoder {
     /// Active sequence header (set when SequenceHeader OBU is received).
@@ -70,8 +70,8 @@ pub struct Av1Decoder {
     v_buf: Vec<i16>,
     /// Pending tile group data accumulated before decode.
     pending_tile_data: Vec<Vec<u8>>,
-    /// Number of bits used for each tile index in a lossless tile group.
-    pending_tile_bits: Option<u8>,
+    /// Tile layout and flags for a lossless frame awaiting reconstruction.
+    pending_lossless: Option<Av1TileLayout>,
     /// Whether a frame header has been received and we're waiting for tile groups.
     awaiting_tiles: bool,
 }
@@ -88,7 +88,7 @@ impl Av1Decoder {
             u_buf: Vec::new(),
             v_buf: Vec::new(),
             pending_tile_data: Vec::new(),
-            pending_tile_bits: None,
+            pending_lossless: None,
             awaiting_tiles: false,
         }
     }
@@ -111,7 +111,7 @@ impl Av1Decoder {
         for obu in &obus {
             let payload = &data[obu.payload_offset..obu.payload_offset + obu.payload_len];
 
-            if self.pending_tile_bits.is_some()
+            if self.pending_lossless.is_some()
                 && matches!(
                     obu.header.obu_type,
                     Av1ObuType::SequenceHeader | Av1ObuType::FrameHeader | Av1ObuType::Frame
@@ -119,7 +119,7 @@ impl Av1Decoder {
             {
                 self.current_frame_header = None;
                 self.pending_tile_data.clear();
-                self.pending_tile_bits = None;
+                self.pending_lossless = None;
                 self.awaiting_tiles = false;
                 return Err(VideoError::Truncated {
                     what: "AV1 frame tiles before next header",
@@ -154,8 +154,8 @@ impl Av1Decoder {
                             result = Some(frame);
                         }
                     } else {
-                        let tile_bits = if let Some(layout) = end
-                            && reconstructs_lossless_luma(seq, &fh)
+                        let lossless = if let Some(layout) = end
+                            && reconstructs_lossless(seq, &fh)
                         {
                             let end = layout.header_bits;
                             let rest = &payload[end / 8..];
@@ -165,25 +165,25 @@ impl Av1Decoder {
                                     what: "AV1 frame header trailing bits",
                                 });
                             }
-                            Some(layout.tile_bits)
+                            Some(layout)
                         } else {
                             None
                         };
                         self.current_frame_header = Some(fh);
                         self.awaiting_tiles = true;
                         self.pending_tile_data.clear();
-                        self.pending_tile_bits = tile_bits;
+                        self.pending_lossless = lossless;
                     }
                 }
                 Av1ObuType::TileGroup => {
                     if self.awaiting_tiles {
-                        if let Some(tile_bits) = self.pending_tile_bits
+                        if let Some(layout) = self.pending_lossless
                             && let Some(fh) = &self.current_frame_header
                         {
                             let tiles = split_tile_group(
                                 payload,
                                 &fh.tile_info,
-                                tile_bits,
+                                layout.tile_bits,
                                 self.pending_tile_data.len(),
                                 false,
                             )?;
@@ -212,9 +212,8 @@ impl Av1Decoder {
                             result = Some(frame);
                         }
                     } else {
-                        let tiles = if let Some(layout) = end
-                            && reconstructs_lossless_luma(seq, &fh)
-                        {
+                        let lossless = end.filter(|_| reconstructs_lossless(seq, &fh));
+                        let tiles = if let Some(layout) = lossless {
                             let end = layout.header_bits;
                             if !end.is_multiple_of(8) && payload[end / 8] & (0xff >> (end % 8)) != 0
                             {
@@ -233,6 +232,7 @@ impl Av1Decoder {
                             vec![payload]
                         };
                         self.current_frame_header = Some(fh);
+                        self.pending_lossless = lossless;
                         self.pending_tile_data.clear();
                         self.pending_tile_data
                             .extend(tiles.into_iter().map(<[u8]>::to_vec));
@@ -257,7 +257,7 @@ impl Av1Decoder {
 
         // If we accumulated all tile groups for a FrameHeader + TileGroup sequence
         if self.awaiting_tiles
-            && self.pending_tile_bits.is_none()
+            && self.pending_lossless.is_none()
             && !self.pending_tile_data.is_empty()
             && let Some(fh) = &self.current_frame_header
         {
@@ -279,7 +279,6 @@ impl Av1Decoder {
         timestamp_us: u64,
     ) -> Result<Option<DecodedFrame>, VideoError> {
         self.awaiting_tiles = false;
-        self.pending_tile_bits = None;
 
         let seq = match &self.seq_header {
             Some(s) => s.clone(),
@@ -291,6 +290,7 @@ impl Av1Decoder {
         };
 
         let frame = self.decode_frame(&seq, &fh, timestamp_us);
+        self.pending_lossless = None;
         self.pending_tile_data.clear();
         let frame = frame?;
 
@@ -345,19 +345,26 @@ impl Av1Decoder {
         self.v_buf.clear();
         self.v_buf.resize(uv_size, 0);
 
-        if reconstructs_lossless_luma(seq, fh) {
+        if let Some(layout) = self.pending_lossless {
             if self.pending_tile_data.len() != fh.tile_info.tile_count as usize {
                 return Err(VideoError::Truncated {
                     what: "AV1 frame tiles",
                 });
             }
             let sb_size = seq.sb_size();
+            let chroma_shifts = [
+                usize::from(seq.subsampling_x),
+                usize::from(seq.subsampling_y),
+            ];
             let options = super::av1_lossless::LosslessOptions {
                 sb_size,
                 bit_depth: seq.bit_depth,
                 disable_cdf_update: fh.disable_cdf_update,
                 edge_filter: seq.enable_intra_edge_filter,
                 filter_intra: seq.enable_filter_intra,
+                chroma_shifts: (!seq.monochrome).then_some(chroma_shifts),
+                screen_tools: fh.allow_screen_content_tools,
+                allow_intrabc: layout.allow_intrabc,
             };
             let mut tiles = self.pending_tile_data.iter();
             let mut y = 0;
@@ -369,17 +376,37 @@ impl Av1Decoder {
                     let tile = tiles.next().ok_or(VideoError::Truncated {
                         what: "AV1 frame tiles",
                     })?;
-                    super::av1_lossless::decode_luma(
+                    let uv_offset = if seq.monochrome {
+                        0
+                    } else {
+                        (y >> chroma_shifts[1]) * chroma_w + (x >> chroma_shifts[0])
+                    };
+                    super::av1_lossless::decode_tile(
                         tile,
                         tile_width,
                         tile_height,
                         options,
-                        &mut self.y_buf[y * width + x..],
-                        width,
+                        [
+                            (&mut self.y_buf[y * width + x..], width),
+                            (&mut self.u_buf[uv_offset..], chroma_w),
+                            (&mut self.v_buf[uv_offset..], chroma_w),
+                        ],
                     )?;
                     x += tile_width;
                 }
                 y += tile_height;
+            }
+            if !seq.monochrome {
+                let (rgb8_data, rgb16_data) = self.lossless_color_rgb(seq, width, chroma_w)?;
+                return Ok(DecodedFrame {
+                    width,
+                    height,
+                    rgb8_data,
+                    rgb16_data,
+                    timestamp_us,
+                    keyframe: true,
+                    bit_depth: seq.bit_depth,
+                });
             }
             let depth_shift = seq.bit_depth - 8;
             let display_luma = |y: i16| {
@@ -441,6 +468,71 @@ impl Av1Decoder {
             keyframe: fh.frame_type.is_intra(),
             bit_depth: seq.bit_depth,
         })
+    }
+
+    fn lossless_color_rgb(
+        &self,
+        seq: &Av1SequenceHeader,
+        width: usize,
+        chroma_width: usize,
+    ) -> Result<(Vec<u8>, Option<Vec<u16>>), VideoError> {
+        let identity = self.seq_config.matrix_coefficients == 0
+            && self.seq_config.full_range
+            && seq.subsampling_x == 0
+            && seq.subsampling_y == 0;
+        let (kr, kb) = match self.seq_config.matrix_coefficients {
+            0 if identity => (0.0, 0.0),
+            1 => (0.2126, 0.0722),       // BT.709
+            2 | 5 | 6 => (0.299, 0.114), // Unspecified, BT.470BG, SMPTE 170M
+            4 => (0.30, 0.11),           // FCC
+            7 => (0.2122, 0.0865),       // SMPTE 240M
+            9 => (0.2627, 0.0593),       // BT.2020 non-constant luminance
+            _ => {
+                return Err(VideoError::Unavailable {
+                    what: "software AV1 color matrix",
+                });
+            }
+        };
+        let depth_shift = seq.bit_depth - 8;
+        let max = (1 << seq.bit_depth) - 1;
+        let mid = 1 << (seq.bit_depth - 1);
+        let (y_offset, y_range, uv_range) = if self.seq_config.full_range {
+            (0, max, max)
+        } else {
+            (16 << depth_shift, 219 << depth_shift, 224 << depth_shift)
+        };
+        let q14 =
+            |gain: f64, range| (gain * f64::from(max) * 16384.0 / f64::from(range)).round() as i32;
+        let kg = 1.0 - kr - kb;
+        let cy = q14(1.0, y_range);
+        let crv = q14(2.0 * (1.0 - kr), uv_range);
+        let cbu = q14(2.0 * (1.0 - kb), uv_range);
+        let cgu = q14(2.0 * kb * (1.0 - kb) / kg, uv_range);
+        let cgv = q14(2.0 * kr * (1.0 - kr) / kg, uv_range);
+        let mut rgb8 = Vec::with_capacity(self.y_buf.len() * 3);
+        let mut rgb16 = (depth_shift != 0).then(|| Vec::with_capacity(self.y_buf.len() * 3));
+        for (row, samples) in self.y_buf.chunks_exact(width).enumerate() {
+            let chroma_start = (row >> seq.subsampling_y) * chroma_width;
+            for (col, &luma) in samples.iter().enumerate() {
+                let chroma_idx = chroma_start + (col >> seq.subsampling_x);
+                let cb = self.u_buf[chroma_idx];
+                let cr = self.v_buf[chroma_idx];
+                let rgb = if identity {
+                    [cr as u16, luma as u16, cb as u16]
+                } else {
+                    let y = (i32::from(luma) - y_offset) * cy;
+                    let u = i32::from(cb) - mid;
+                    let v = i32::from(cr) - mid;
+                    [y + crv * v, y - cgu * u - cgv * v, y + cbu * u]
+                        .map(|value| ((value + 8192) >> 14).clamp(0, max) as u16)
+                };
+                rgb8.extend(rgb.map(|value| (value >> depth_shift) as u8));
+                if let Some(rgb16) = &mut rgb16 {
+                    rgb16.extend(rgb);
+                }
+            }
+        }
+        Ok((rgb8, rgb16))
     }
 
     /// Decode an intra frame by iterating over superblocks and applying
@@ -923,14 +1015,11 @@ impl Av1Decoder {
     }
 }
 
-fn reconstructs_lossless_luma(seq: &Av1SequenceHeader, fh: &Av1FrameHeader) -> bool {
-    seq.profile == 0
-        && seq.monochrome
-        && !seq.film_grain_params_present
+fn reconstructs_lossless(seq: &Av1SequenceHeader, fh: &Av1FrameHeader) -> bool {
+    !seq.film_grain_params_present
         && fh.frame_type == Av1FrameType::KeyFrame
         && fh.show_frame
         && !fh.use_superres
-        && !fh.allow_screen_content_tools
         && !fh.segmentation_params.enabled
         && fh.tx_mode == 0
 }
@@ -1314,5 +1403,121 @@ mod tests {
     fn video_decoder_trait_codec() {
         let dec = Av1Decoder::new();
         assert_eq!(dec.codec(), VideoCodec::Av1);
+    }
+
+    // These synthetic fixtures were encoded by libaom-av1 with lossless=1.
+    // FFmpeg/libdav1d reproduced the input planes at their native bit depth.
+    fn verify_lossless_color(
+        encoded: &[u8],
+        width: usize,
+        height: usize,
+        depth: u8,
+        [sx, sy]: [usize; 2],
+        sample: impl Fn(usize, usize, usize) -> i16,
+    ) -> Result<DecodedFrame, VideoError> {
+        let mut decoder = Av1Decoder::new();
+        let frame = decoder
+            .decode_obu(encoded, 13)?
+            .ok_or(VideoError::Missing {
+                what: "AV1 color frame",
+            })?;
+        assert_eq!(
+            (frame.width, frame.height, frame.bit_depth),
+            (width, height, depth)
+        );
+        assert!(frame.keyframe);
+        assert_eq!(frame.timestamp_us, 13);
+        let chroma_width = width.div_ceil(1 << sx);
+        let chroma_height = height.div_ceil(1 << sy);
+        for (plane, reconstructed) in [decoder.y_buf, decoder.u_buf, decoder.v_buf]
+            .into_iter()
+            .enumerate()
+        {
+            let (w, h) = if plane == 0 {
+                (width, height)
+            } else {
+                (chroma_width, chroma_height)
+            };
+            assert_eq!(reconstructed.len(), w * h);
+            for (i, &actual) in reconstructed.iter().enumerate() {
+                let (x, y) = (i % w, i / w);
+                assert_eq!(actual, sample(plane, x, y), "plane {plane}, ({x}, {y})");
+            }
+        }
+        Ok(frame)
+    }
+
+    #[test]
+    fn lossless_yuv420_padded_edges() -> Result<(), VideoError> {
+        let encoded = include_bytes!("../tests/fixtures/av1/lossless_yuv420_8.obu");
+        verify_lossless_color(encoded, 120, 107, 8, [1, 1], |k, x, y| {
+            (((x + y) / 5 * (19 + k) + 3 * k) & 255) as i16
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_yuv420_palette() -> Result<(), VideoError> {
+        let encoded = include_bytes!("../tests/fixtures/av1/lossless_palette420_10.obu");
+        let sample = |k, x, y| {
+            let index = if k == 0 {
+                (x * 5 + y * 3 + x * y / 17) % 5
+            } else {
+                (x * 7 + y * 5 + x * y / 13) % 5
+            };
+            let base = match k {
+                0 => 24 + index * 29,
+                1 => 44 + index * 23,
+                _ => 228 - index * 27,
+            };
+            (base * 4 + index % 4) as i16
+        };
+        let frame = verify_lossless_color(encoded, 64, 48, 10, [1, 1], sample)?;
+        let rgb16 = frame.rgb16_data.ok_or(VideoError::Missing {
+            what: "AV1 RGB16 output",
+        })?;
+        let (rgb16, _) = rgb16.as_chunks::<3>();
+        assert_eq!(rgb16.len(), 64 * 48);
+        // BT.709 limited-range reference using a floating-point matrix.
+        for (i, pixel) in rgb16.iter().enumerate() {
+            let x = i % 64;
+            let y = i / 64;
+            let luma = (f64::from(sample(0, x, y)) - 64.0) / 876.0;
+            let cb = (f64::from(sample(1, x / 2, y / 2)) - 512.0) / 896.0;
+            let cr = (f64::from(sample(2, x / 2, y / 2)) - 512.0) / 896.0;
+            let r = luma + 1.5748 * cr;
+            let b = luma + 1.8556 * cb;
+            let g = (luma - 0.2126 * r - 0.0722 * b) / 0.7152;
+            for (&actual, reference) in pixel.iter().zip([r, g, b]) {
+                assert!(actual.abs_diff((reference.clamp(0.0, 1.0) * 1023.0).round() as u16) <= 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_yuv422_12bit_superblocks() -> Result<(), VideoError> {
+        let encoded = include_bytes!("../tests/fixtures/av1/lossless_yuv422_12.obu");
+        verify_lossless_color(encoded, 259, 141, 12, [1, 0], |k, x, y| {
+            (20 + (x / 16 + y / 8 + 2 * k) * 33) as i16
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_gbr444_identity() -> Result<(), VideoError> {
+        let encoded = include_bytes!("../tests/fixtures/av1/lossless_gbr444_10.obu");
+        let sample = |k, x, y| ((x * 39 + y * 72 + k * 115) & 1023) as i16;
+        let frame = verify_lossless_color(encoded, 29, 23, 10, [0, 0], sample)?;
+        let rgb16 = frame.rgb16_data.ok_or(VideoError::Missing {
+            what: "AV1 RGB16 output",
+        })?;
+        let (rgb16, _) = rgb16.as_chunks::<3>();
+        assert_eq!(rgb16.len(), 29 * 23);
+        for (i, pixel) in rgb16.iter().enumerate() {
+            let (x, y) = (i % 29, i / 29);
+            assert_eq!(*pixel, [2, 0, 1].map(|k| sample(k, x, y) as u16));
+        }
+        Ok(())
     }
 }

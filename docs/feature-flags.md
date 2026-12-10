@@ -401,8 +401,8 @@ bind it as an NPU input. Full recipe in [`edge-deployment.md`](edge-deployment.m
 ## Hardware video decode — `videotoolbox` / `vaapi` / `nvdec` / `mediafoundation`
 
 YSCV detects hardware availability at runtime. H.264 and HEVC have software
-fallbacks. Automatic AV1 decoding requires NVDEC. Applications can select
-experimental AV1 software decoding explicitly.
+fallbacks. Automatic AV1 decoding requires NVDEC. The explicit AV1 software
+path supports a subset of lossless key frames, including color and palettes.
 
 | Flag | Platform | Codecs |
 |---|---|---|

@@ -17,7 +17,7 @@ while let Some(frame) = reader.next_frame()? {
 |---------|---------|
 | **H.264 decode** | Reference-tested software I/P/B decoding at 8 bits and progressive High 10 |
 | **HEVC decode** | Reference-tested software decoding for Main and Main 10 IDRs and selected P/B pictures |
-| **AV1 decode** | Reference-tested NVDEC Main 8/10-bit on RTX 4090 and software reconstruction of lossless monochrome Main key frames |
+| **AV1 decode** | Reference-tested NVDEC Main 8/10-bit on RTX 4090 and software reconstruction of monochrome and color lossless key frames |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
 | **HW decode** | VideoToolbox (macOS), VA-API (Linux, H.264 Constrained Baseline/Main/High and HEVC Main/Main 10), NVDEC, MediaFoundation |
@@ -30,12 +30,15 @@ while let Some(frame) = reader.next_frame()? {
 MP4 selects its codec, configuration and samples from the first video track.
 For AV1, `open_hw` reports hardware errors and keeps hardware decoding on rewind.
 Use `open` to select the experimental software path.
-Software AV1 has pixel parity tests for 8-bit and 10-bit lossless monochrome
-Main key frames with 64×64 and 128×128 superblocks. It handles regular and
-reduced still-picture headers, multiple tiles, and separate tile group OBUs.
-It preserves 10-bit precision in RGB16 output. The tested streams use no
-screen-content tools, segmentation, super-resolution, or film grain. Color,
-lossy, and inter software reconstruction remain experimental.
+Software AV1 has pixel parity tests for lossless monochrome and 4:2:0, 4:2:2,
+and 4:4:4 key frames across Main, High, and Professional profiles at 8, 10,
+and 12 bits. It handles 64×64 and 128×128 superblocks, regular and reduced
+still-picture headers, multiple tiles, chroma-from-luma prediction, and
+screen-content palettes. RGB output honors full or limited range and the
+common BT.601, BT.709, BT.2020 non-constant luminance, and full-range identity
+matrices. RGB16 preserves the native sample precision. Intra block copy
+returns an unsupported error. Lossy and inter software reconstruction remain
+experimental, as do streams with segmentation, super-resolution, or film grain.
 Tracks that change sample descriptions during playback return an error at open.
 MP4 frames carry presentation timestamps in microseconds. The reader accounts
 for composition offsets and the start of the first media edit. The reader returns
