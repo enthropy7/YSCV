@@ -3,8 +3,8 @@ use super::super::h264_params::{
     remove_emulation_prevention, remove_emulation_prevention_with_mapping,
 };
 use super::super::hevc_decoder::{
-    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcPredictionWeights, HevcShortTermReference,
-    HevcSps, HevcSpsMetadata, HevcTileRect, HevcWindow, align_hevc_slice_data, checked_tile_rects,
+    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcPredictionWeights, HevcReferenceEntry, HevcSps,
+    HevcSpsMetadata, HevcTileRect, HevcWindow, align_hevc_slice_data, checked_tile_rects,
     hevc_poc_for_lsb, parse_hevc_annex_b, parse_hevc_sps_with_window, read_hevc_pps,
     read_hevc_prediction_weights, read_hevc_short_term_refs,
 };
@@ -213,7 +213,7 @@ fn slice_addresses_follow_tile_order() -> Result<(), VideoError> {
 struct ParsedSlice {
     poc: i32,
     slice_type: u32,
-    references: Vec<HevcShortTermReference>,
+    references: Vec<HevcReferenceEntry>,
     negative_count: usize,
     rps_bits: u32,
     entry_points: Vec<u32>,

@@ -481,8 +481,11 @@ pub(crate) struct HevcSpsMetadata {
     pub(crate) max_reorder: [u32; 7],
     pub(crate) amp_enabled: bool,
     pub(crate) scaling_list_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
     pub(crate) uses_long_term_refs: bool,
-    short_term_sets: Vec<Vec<HevcShortTermReference>>,
+    long_term_used: Vec<bool>,
+    reference_flags_parsed: bool,
+    short_term_sets: Vec<Vec<HevcReferenceEntry>>,
     pub(crate) temporal_mvp: bool,
     #[cfg(all(target_os = "linux", feature = "vaapi"))]
     pub(crate) strong_intra_smoothing: bool,
@@ -660,7 +663,18 @@ pub(crate) fn parse_hevc_sps_with_window(
     for _ in 0..num_short_term_ref_pic_sets {
         short_term_sets.push(read_hevc_reference_set(&mut reader, &short_term_sets, false)?.0);
     }
-    let tail = if reader.read_bit().ok() == Some(0) {
+    let mut long_term_ref_pics_present = false;
+    let mut lt_ref_pic_poc_lsb_sps = Vec::new();
+    let mut long_term_used = Vec::new();
+    let tail = if reader.more_rbsp_data() {
+        long_term_ref_pics_present = reader.read_bit()? != 0;
+        if long_term_ref_pics_present {
+            let count = read_ue_u8(&mut reader, "HEVC num_long_term_ref_pics_sps", 32)?;
+            for _ in 0..count {
+                lt_ref_pic_poc_lsb_sps.push(reader.read_bits(log2_max_pic_order_cnt)?);
+                long_term_used.push(reader.read_bit()? != 0);
+            }
+        }
         reader.read_bits(2).ok()
     } else {
         None
@@ -685,10 +699,10 @@ pub(crate) fn parse_hevc_sps_with_window(
         sample_adaptive_offset_enabled,
         pcm_enabled,
         num_short_term_ref_pic_sets,
-        long_term_ref_pics_present: false,
-        sps_temporal_mvp_enabled: false,
+        long_term_ref_pics_present,
+        sps_temporal_mvp_enabled: tail.is_some_and(|flags| flags & 2 != 0),
         strong_intra_smoothing_enabled: tail.is_some_and(|flags| flags & 1 != 0),
-        lt_ref_pic_poc_lsb_sps: Vec::new(),
+        lt_ref_pic_poc_lsb_sps,
     };
     Ok((
         sps,
@@ -703,7 +717,10 @@ pub(crate) fn parse_hevc_sps_with_window(
             max_reorder: _max_reorder,
             amp_enabled: _amp_enabled != 0,
             scaling_list_enabled,
-            uses_long_term_refs: tail.is_none(),
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            uses_long_term_refs: long_term_ref_pics_present || tail.is_none(),
+            long_term_used,
+            reference_flags_parsed: tail.is_some(),
             short_term_sets,
             temporal_mvp: tail.is_some_and(|flags| flags & 2 != 0),
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
@@ -859,7 +876,7 @@ const INVALID_HEVC_REFERENCE_SET: VideoError = VideoError::Malformed {
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HevcShortTermReference {
+pub(crate) struct HevcReferenceEntry {
     pub(crate) poc: i32,
     pub(crate) used: bool,
 }
@@ -884,7 +901,7 @@ pub(crate) fn hevc_poc_for_lsb(
 pub(crate) fn read_hevc_short_term_refs(
     reader: &mut BitstreamReader<'_>,
     poc: i32,
-) -> Result<(Vec<HevcShortTermReference>, usize), VideoError> {
+) -> Result<(Vec<HevcReferenceEntry>, usize), VideoError> {
     let negative = reader.read_ue()? as usize;
     let positive = reader.read_ue()? as usize;
     if negative > 15 || positive > 15 - negative {
@@ -899,7 +916,7 @@ pub(crate) fn read_hevc_short_term_refs(
             previous = previous
                 .checked_add(sign * delta)
                 .ok_or(INVALID_HEVC_REFERENCE_SET)?;
-            refs.push(HevcShortTermReference {
+            refs.push(HevcReferenceEntry {
                 poc: previous,
                 used: reader.read_bit()? != 0,
             });
@@ -910,9 +927,9 @@ pub(crate) fn read_hevc_short_term_refs(
 
 fn read_hevc_reference_set(
     reader: &mut BitstreamReader<'_>,
-    sets: &[Vec<HevcShortTermReference>],
+    sets: &[Vec<HevcReferenceEntry>],
     in_slice: bool,
-) -> Result<(Vec<HevcShortTermReference>, usize), VideoError> {
+) -> Result<(Vec<HevcReferenceEntry>, usize), VideoError> {
     if sets.is_empty() || reader.read_bit()? == 0 {
         return read_hevc_short_term_refs(reader, 0);
     }
@@ -940,7 +957,7 @@ fn read_hevc_reference_set(
                 .checked_add(delta)
                 .ok_or(INVALID_HEVC_REFERENCE_SET)?;
             if poc != 0 {
-                set.push(HevcShortTermReference { poc, used });
+                set.push(HevcReferenceEntry { poc, used });
             }
         }
     }
@@ -955,9 +972,9 @@ fn read_hevc_reference_set(
 
 fn read_slice_reference_set(
     reader: &mut BitstreamReader<'_>,
-    sets: &[Vec<HevcShortTermReference>],
+    sets: &[Vec<HevcReferenceEntry>],
     poc: i32,
-) -> Result<(Vec<HevcShortTermReference>, usize), VideoError> {
+) -> Result<(Vec<HevcReferenceEntry>, usize), VideoError> {
     let from_sps = reader.read_bit()? != 0;
     if !from_sps && sets.is_empty() {
         return read_hevc_short_term_refs(reader, poc);
@@ -2079,7 +2096,8 @@ pub struct HevcDecoder {
     base_inter_sps_supported: bool,
     base_temporal_mvp: bool,
     sps_payload: Vec<u8>,
-    base_short_term_sets: Vec<Vec<HevcShortTermReference>>,
+    base_short_term_sets: Vec<Vec<HevcReferenceEntry>>,
+    base_long_term_used: Vec<bool>,
     suppress_rasl: bool,
     base_amp_enabled: bool,
     /// Decoded Picture Buffer for inter prediction reference frames.
@@ -2117,6 +2135,7 @@ impl HevcDecoder {
             base_temporal_mvp: false,
             sps_payload: Vec::new(),
             base_short_term_sets: Vec::new(),
+            base_long_term_used: Vec::new(),
             suppress_rasl: false,
             base_amp_enabled: false,
             dpb: super::hevc_inter::HevcDpb::new(16),
@@ -2276,6 +2295,7 @@ impl HevcDecoder {
             if let Some(header) = &slice.header
                 && (header.poc != first_header.poc
                     || header.references != first_header.references
+                    || header.long_term != first_header.long_term
                     || header.deblock_offsets != first_header.deblock_offsets
                     || header.inter.is_some() != first_header.inter.is_some()
                     || header
@@ -2305,8 +2325,13 @@ impl HevcDecoder {
         ) else {
             return Ok(None);
         };
-        let (poc, references) = (first_header.poc, &first_header.references);
         drop(slices);
+        let Some(first_header) = first.header else {
+            return Ok(None);
+        };
+        let poc = first_header.poc;
+        let references = first_header.references;
+        let long_term = first_header.long_term;
         let (width, height) = (sps.pic_width as usize, sps.pic_height as usize);
         let window = HevcWindow::new(sps, self.conformance_window)?;
         let rgb = if self.skip_rgb {
@@ -2323,7 +2348,7 @@ impl HevcDecoder {
             window.crop_rgb(&mut rgb, width);
             rgb
         };
-        self.dpb.retain_short_term(references);
+        self.dpb.retain_references(&references, &long_term);
         if reference {
             self.dpb.add_with_motion(
                 super::hevc_inter::HevcReferencePicture {
@@ -2479,8 +2504,8 @@ impl HevcDecoder {
         {
             return Ok(None);
         }
-        let (poc, references, negative_count, temporal_mvp) = if idr {
-            (0, Vec::new(), 0, false)
+        let (poc, references, negative_count, long_term, temporal_mvp) = if idr {
+            (0, Vec::new(), 0, Vec::new(), false)
         } else {
             if !self.base_inter_sps_supported {
                 return Ok(None);
@@ -2495,8 +2520,13 @@ impl HevcDecoder {
             };
             let (references, negative_count) =
                 read_slice_reference_set(reader, &self.base_short_term_sets, poc)?;
+            let long_term = if sps.long_term_ref_pics_present {
+                self.read_long_term_refs(reader, sps, poc, references.len())?
+            } else {
+                Vec::new()
+            };
             let temporal_mvp = self.base_temporal_mvp && reader.read_bit()? != 0;
-            (poc, references, negative_count, temporal_mvp)
+            (poc, references, negative_count, long_term, temporal_mvp)
         };
         let sao = if sps.sample_adaptive_offset_enabled {
             reader.read_bits(2)?
@@ -2514,19 +2544,34 @@ impl HevcDecoder {
                     *count = read_ue_u8(reader, "HEVC active reference count minus 1", 14)? + 1;
                 }
             }
-            let mut order: Vec<_> = references
-                .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| entry.used.then_some((i, entry.poc)))
-                .collect();
-            let split = order.partition_point(|(i, _)| *i < negative_count);
+            let mut order = Vec::with_capacity(references.len() + long_term.len());
+            order.extend(
+                references[..negative_count]
+                    .iter()
+                    .filter(|entry| entry.used)
+                    .map(|entry| entry.poc),
+            );
+            let split = order.len();
+            order.extend(
+                references[negative_count..]
+                    .iter()
+                    .filter(|entry| entry.used)
+                    .map(|entry| entry.poc),
+            );
+            let short_count = order.len();
+            order.extend(
+                long_term
+                    .iter()
+                    .filter(|entry| entry.used)
+                    .map(|entry| entry.poc),
+            );
             let Some(list0) =
                 self.read_base_reference_list(reader, &order, active[0], list_modification)?
             else {
                 return Ok(None);
             };
             let (list1, mvd_l1_zero) = if b_slice {
-                order.rotate_left(split);
+                order[..short_count].rotate_left(split);
                 let Some(list1) =
                     self.read_base_reference_list(reader, &order, active[1], list_modification)?
                 else {
@@ -2537,6 +2582,16 @@ impl HevcDecoder {
                 (Vec::new(), false)
             };
             let lists = [list0, list1];
+            let long_term_mask = if long_term.is_empty() {
+                [0; 2]
+            } else {
+                lists.each_ref().map(|list| {
+                    list.iter().enumerate().fold(0, |mask, (index, picture)| {
+                        mask | (u16::from(long_term.iter().any(|entry| entry.poc == picture.poc))
+                            << index)
+                    })
+                })
+            };
             let cabac_init = pps.cabac_init_present && reader.read_bit()? != 0;
             let temporal = if temporal_mvp {
                 let col_list = usize::from(b_slice && reader.read_bit()? == 0);
@@ -2575,6 +2630,7 @@ impl HevcDecoder {
             let candidates = 5 - read_ue_u8(reader, "HEVC five_minus_max_num_merge_cand", 4)?;
             Some(super::hevc_syntax::HevcInterSlice {
                 lists,
+                long_term_mask,
                 candidates,
                 cabac_init,
                 mvd_l1_zero,
@@ -2623,14 +2679,74 @@ impl HevcDecoder {
             sao: [sao & 2 != 0, sao & 1 != 0],
             inter,
             references,
+            long_term,
             poc,
         }))
+    }
+
+    fn read_long_term_refs(
+        &self,
+        reader: &mut BitstreamReader<'_>,
+        sps: &HevcSps,
+        poc: i32,
+        short_count: usize,
+    ) -> Result<Vec<HevcReferenceEntry>, VideoError> {
+        let sps_count = sps.lt_ref_pic_poc_lsb_sps.len();
+        let from_sps = if sps_count != 0 {
+            reader.read_ue()? as usize
+        } else {
+            0
+        };
+        let explicit = reader.read_ue()? as usize;
+        if from_sps > sps_count
+            || from_sps > 15 - short_count
+            || explicit > 15 - short_count - from_sps
+        {
+            return Err(INVALID_HEVC_REFERENCE_SET);
+        }
+        let max_lsb = 1 << sps.log2_max_pic_order_cnt;
+        let mut cycle = 0i64;
+        let mut long_term = Vec::with_capacity(from_sps + explicit);
+        for i in 0..from_sps + explicit {
+            if i == from_sps {
+                cycle = 0;
+            }
+            let (lsb, used) = if i < from_sps {
+                let bits = usize::BITS - (sps_count - 1).leading_zeros();
+                let index = reader.read_bits(bits as u8)? as usize;
+                let lsb = *sps
+                    .lt_ref_pic_poc_lsb_sps
+                    .get(index)
+                    .ok_or(INVALID_HEVC_REFERENCE_SET)?;
+                (lsb as i32, self.base_long_term_used[index])
+            } else {
+                (
+                    reader.read_bits(sps.log2_max_pic_order_cnt)? as i32,
+                    reader.read_bit()? != 0,
+                )
+            };
+            let has_msb = reader.read_bit()? != 0;
+            let resolved = if has_msb {
+                cycle += i64::from(reader.read_ue()?);
+                let full_poc =
+                    i64::from(poc - poc.rem_euclid(max_lsb) + lsb) - cycle * i64::from(max_lsb);
+                Some(i32::try_from(full_poc).map_err(|_| INVALID_HEVC_REFERENCE_SET)?)
+            } else {
+                self.dpb.poc_with_lsb(lsb, max_lsb)
+            };
+            if let Some(poc) = resolved {
+                long_term.push(HevcReferenceEntry { poc, used });
+            } else if used {
+                return Err(INVALID_HEVC_REFERENCE_SET);
+            }
+        }
+        Ok(long_term)
     }
 
     fn read_base_reference_list(
         &self,
         reader: &mut BitstreamReader<'_>,
-        order: &[(usize, i32)],
+        order: &[i32],
         active: u8,
         list_modification: bool,
     ) -> Result<Option<Vec<&super::hevc_inter::HevcReferencePicture>>, VideoError> {
@@ -2646,10 +2762,7 @@ impl HevcDecoder {
             } else {
                 position % order.len()
             };
-            let Some(picture) = order
-                .get(index)
-                .and_then(|&(_, poc)| self.dpb.get_by_poc(poc))
-            else {
+            let Some(picture) = order.get(index).and_then(|&poc| self.dpb.get_by_poc(poc)) else {
                 return Ok(None);
             };
             references.push(picture);
@@ -2709,7 +2822,8 @@ impl HevcDecoder {
                 self.sps = Some(sps);
                 self.conformance_window = metadata.window;
                 self.base_sps_supported = metadata.main_profile && !metadata.scaling_list_enabled;
-                self.base_inter_sps_supported = !metadata.uses_long_term_refs;
+                self.base_inter_sps_supported = metadata.reference_flags_parsed;
+                self.base_long_term_used = metadata.long_term_used;
                 self.base_short_term_sets = metadata.short_term_sets;
                 self.base_temporal_mvp = metadata.temporal_mvp;
                 self.base_amp_enabled = metadata.amp_enabled;

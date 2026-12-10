@@ -12,7 +12,7 @@
 //! - Inter CU prediction data parsing.
 
 use super::hevc_cabac::CabacDecoder;
-use super::hevc_decoder::{HevcShortTermReference, HevcSliceType, HevcSps};
+use super::hevc_decoder::{HevcReferenceEntry, HevcSliceType, HevcSps};
 use super::hevc_syntax::HevcSliceCabacState;
 
 // ---------------------------------------------------------------------------
@@ -202,10 +202,25 @@ impl HevcDpb {
             .find(|p| p.poc == poc)
     }
 
-    pub(crate) fn retain_short_term(&mut self, references: &[HevcShortTermReference]) {
+    pub(crate) fn poc_with_lsb(&self, lsb: i32, modulus: i32) -> Option<i32> {
+        let mut pictures = self
+            .pictures
+            .iter()
+            .map(|entry| entry.picture.poc)
+            .filter(|&poc| poc.rem_euclid(modulus) == lsb);
+        let poc = pictures.next()?;
+        pictures.next().is_none().then_some(poc)
+    }
+
+    pub(crate) fn retain_references(
+        &mut self,
+        references: &[HevcReferenceEntry],
+        long_term: &[HevcReferenceEntry],
+    ) {
         self.pictures.retain(|picture| {
             references
                 .iter()
+                .chain(long_term)
                 .any(|entry| entry.poc == picture.picture.poc)
         });
     }
@@ -304,6 +319,7 @@ pub(crate) struct HevcCollocatedMotion {
     pub(crate) stride: usize,
     pub(crate) poc: i32,
     pub(crate) references: [Vec<i32>; 2],
+    pub(crate) long_term_mask: [u16; 2],
 }
 
 pub(crate) fn scale_hevc_motion(

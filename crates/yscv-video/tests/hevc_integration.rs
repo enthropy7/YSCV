@@ -655,6 +655,39 @@ fn software_hevc_transform_skip_matches_hm() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+#[test]
+fn software_hevc_long_term_poc_wrap_matches_hm() -> Result<(), Box<dyn std::error::Error>> {
+    // Main 10, with four-bit POC LSBs. The first P slice uses an SPS long-term
+    // entry. Later slices carry explicit entries, including MSB cycles across
+    // two POC wraps. Golden output comes from HM 16.20.
+    let expected = [
+        0xc9e106be1a26694b,
+        0x75008e186168bd96,
+        0x9f2350f453cffd37,
+        0x2de9b0dafd293034,
+        0xd1060bc84c1c9b13,
+        0x9eb6c50dbb463540,
+        0xa04ce1004c71d201,
+        0x85cc4c78ee0e9217,
+    ];
+    let mut reader = Mp4VideoReader::open(&fixture("main10_long_term_poc_wrap_176x144.mp4"))?;
+    for pass in 0..2 {
+        for (index, digest) in expected.into_iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!((frame.width, frame.height, frame.bit_depth), (176, 144, 10));
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(
+                rgb_digest(&frame.rgb8_data),
+                digest,
+                "pass {pass}, frame {index}"
+            );
+        }
+        assert!(reader.next_frame()?.is_none());
+        reader.seek_start();
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]

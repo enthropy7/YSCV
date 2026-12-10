@@ -6,7 +6,7 @@
 
 use super::hevc_cabac::{CabacDecoder, ContextModel};
 use super::hevc_decoder::{
-    HevcPps, HevcPredMode, HevcShortTermReference, HevcSliceType, HevcSps, HevcTileRect,
+    HevcPps, HevcPredMode, HevcReferenceEntry, HevcSliceType, HevcSps, HevcTileRect,
 };
 use super::hevc_filter::{SaoCtu, apply_picture_sao, deblock_picture};
 use super::hevc_inter::{
@@ -677,6 +677,7 @@ fn parse_cbf_chroma(state: &mut HevcSliceCabacState<'_>, trafo_depth: u32) -> bo
 
 pub(crate) struct HevcInterSlice<'a> {
     pub(crate) lists: [Vec<&'a HevcReferencePicture>; 2],
+    pub(crate) long_term_mask: [u16; 2],
     pub(crate) candidates: u8,
     pub(crate) cabac_init: bool,
     pub(crate) mvd_l1_zero: bool,
@@ -703,7 +704,8 @@ pub(crate) struct HevcCtuSliceHeader<'a> {
     pub(crate) filter_across_slices: bool,
     pub(crate) sao: [bool; 2],
     pub(crate) inter: Option<HevcInterSlice<'a>>,
-    pub(crate) references: Vec<HevcShortTermReference>,
+    pub(crate) references: Vec<HevcReferenceEntry>,
+    pub(crate) long_term: Vec<HevcReferenceEntry>,
     pub(crate) poc: i32,
 }
 
@@ -1052,6 +1054,7 @@ pub(crate) fn decode_base_ctus<'a>(
             field,
             stride: width.div_ceil(16),
             poc: slice.poc,
+            long_term_mask: slice.long_term_mask,
             references: std::array::from_fn(|list| {
                 slice.lists[list]
                     .iter()
@@ -1583,8 +1586,8 @@ impl<'a> BasePicture<'a> {
         }
         if inter.temporal.is_some() {
             let temporal = std::array::from_fn(|list| {
-                let picture = inter.lists[list].first()?;
-                self.temporal_motion(part, list, picture.poc, inter)
+                inter.lists[list].first()?;
+                self.temporal_motion(part, list, 0, inter)
                     .map(|vector| ReferenceMotion { vector, index: 0 })
             });
             if temporal != [None; 2] {
@@ -1728,6 +1731,7 @@ impl<'a> BasePicture<'a> {
             self.motion_at(x - 1, y - 1),
         ];
         let current_poc = inter.lists[list][reference].poc;
+        let current_long = inter.long_term_mask[list] & (1 << reference) != 0;
         let from = |neighbors: &[Option<InterMotion>], scale: bool| {
             neighbors.iter().flatten().find_map(|motion| {
                 [list, 1 - list].into_iter().find_map(|candidate| {
@@ -1736,14 +1740,22 @@ impl<'a> BasePicture<'a> {
                     let other_poc = inter.lists[candidate][usize::from(candidate_motion.index)].poc;
                     if other_poc == current_poc {
                         Some(vector)
-                    } else if scale {
-                        scale_hevc_motion(
-                            vector,
-                            i64::from(inter.poc) - i64::from(other_poc),
-                            i64::from(inter.poc) - i64::from(current_poc),
-                        )
-                    } else {
+                    } else if !scale {
                         None
+                    } else {
+                        let other_long =
+                            inter.long_term_mask[candidate] & (1 << candidate_motion.index) != 0;
+                        if other_long != current_long {
+                            None
+                        } else if current_long {
+                            Some(vector)
+                        } else {
+                            scale_hevc_motion(
+                                vector,
+                                i64::from(inter.poc) - i64::from(other_poc),
+                                i64::from(inter.poc) - i64::from(current_poc),
+                            )
+                        }
                     }
                 })
             })
@@ -1762,7 +1774,7 @@ impl<'a> BasePicture<'a> {
         {
             return [a, b];
         }
-        let temporal = self.temporal_motion(part, list, current_poc, inter);
+        let temporal = self.temporal_motion(part, list, reference, inter);
         match a.or(b) {
             Some(spatial) => [spatial, temporal.unwrap_or_default()],
             None => [temporal.unwrap_or_default(), HevcMv::default()],
@@ -1773,10 +1785,12 @@ impl<'a> BasePicture<'a> {
         &self,
         part: PredictionBlock,
         list: usize,
-        reference_poc: i32,
+        reference_index: usize,
         inter: &HevcInterSlice<'_>,
     ) -> Option<HevcMv> {
         let (collocated, preferred_list) = inter.temporal?;
+        let reference_poc = inter.lists[list][reference_index].poc;
+        let current_long = inter.long_term_mask[list] & (1 << reference_index) != 0;
         let preferred_list = preferred_list.unwrap_or(list);
         let motion_at = |x: usize, y: usize| {
             let motion = collocated.field.get(y / 16 * collocated.stride + x / 16)?;
@@ -1785,6 +1799,13 @@ impl<'a> BasePicture<'a> {
             } else {
                 (1 - preferred_list, motion[1 - preferred_list]?)
             };
+            let col_long = collocated.long_term_mask[col_list] & (1 << selected.index) != 0;
+            if current_long != col_long {
+                return None;
+            }
+            if current_long {
+                return Some(selected.vector);
+            }
             let reference = collocated.references[col_list][usize::from(selected.index)];
             scale_hevc_motion(
                 selected.vector,
