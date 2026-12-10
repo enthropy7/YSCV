@@ -574,19 +574,6 @@ unsafe fn frac_x_neon_lane<const L: i32>(
     super::neon_compat::zip1q_f32(vsubq_f32(one, d), d)
 }
 
-/// `[1-a, a, 1-a, a]`, the x half of the tap weights.
-#[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
-#[inline(always)]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn frac_x_neon(a: f32) -> super::neon_compat::float32x4_t {
-    #[cfg(target_arch = "aarch64")]
-    use std::arch::aarch64::*;
-    #[cfg(target_arch = "arm")]
-    use std::arch::arm::*;
-    let d = vdupq_n_f32(a);
-    super::neon_compat::zip1q_f32(vsubq_f32(vdupq_n_f32(1.0), d), d)
-}
-
 /// `[1-a, 1-a, a, a]`, the y half of the tap weights.
 #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
 #[inline(always)]

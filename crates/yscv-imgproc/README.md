@@ -29,10 +29,12 @@ let resized = resize_bilinear(&img, 224, 224)?;
 | **Stereo** | disparity_map, optical_flow (Farneback) |
 | **I/O** | imread, imwrite (PNG, JPEG, BMP) |
 
+`warp_affine` and `warp_perspective` sample through the last row and column, including single-pixel images. Coordinates outside the source pixel centers use the requested border value.
+
 ## Performance
 
 All hot paths have NEON (aarch64) and SSE2/AVX (x86_64) SIMD. GCD parallel dispatch on macOS, rayon on Linux/Windows.
 
 ## Tests
 
-253 tests. Criterion benchmarks for grayscale, resize, blur, morphology, sobel.
+254 tests. Criterion benchmarks for grayscale, resize, blur, morphology, sobel.

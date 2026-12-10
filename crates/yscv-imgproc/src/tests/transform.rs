@@ -199,16 +199,15 @@ fn distance_transform_all_foreground_stays_large() {
 // ── Warp affine ─────────────────────────────────────────────────────
 
 #[test]
-fn warp_affine_identity_preserves_center() {
-    let img = Tensor::from_vec(
-        vec![3, 3, 1],
-        vec![0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0],
-    )
-    .unwrap();
+fn warp_affine_identity_preserves_every_pixel() {
     let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-    let out = warp_affine(&img, 3, 3, &identity, 0.0).unwrap();
-    assert_eq!(out.shape(), &[3, 3, 1]);
-    assert!((out.data()[4] - 5.0).abs() < 1e-5);
+    for (h, w, c) in [(1, 1, 1), (3, 4, 3)] {
+        let data = (1..=h * w * c).map(|v| v as f32).collect::<Vec<_>>();
+        let img = Tensor::from_vec(vec![h, w, c], data.clone()).unwrap();
+        let out = warp_affine(&img, h, w, &identity, -1.0).unwrap();
+        assert_eq!(out.shape(), &[h, w, c]);
+        assert_eq!(out.data(), data);
+    }
 }
 
 #[test]
@@ -232,25 +231,14 @@ fn warp_affine_translation_shifts_content() {
 // ── Perspective warp ────────────────────────────────────────────────
 
 #[test]
-fn warp_perspective_identity_preserves_center() {
-    // Use a large enough image so bilinear sampling at half-pixel center converges
-    let size = 8;
-    let data: Vec<f32> = (0..size * size).map(|v| v as f32).collect();
-    let img = Tensor::from_vec(vec![size, size, 1], data.clone()).unwrap();
+fn warp_perspective_identity_preserves_every_pixel() {
     let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    let out = warp_perspective(&img, &identity, size, size, 0.0).unwrap();
-    assert_eq!(out.shape(), &[size, size, 1]);
-    // Check interior pixels (borders may have sub-pixel interpolation effects)
-    for y in 1..size - 1 {
-        for x in 1..size - 1 {
-            let idx = y * size + x;
-            assert!(
-                (out.data()[idx] - data[idx]).abs() < 0.6,
-                "identity warp interior pixel ({x},{y}): got {} vs {}",
-                out.data()[idx],
-                data[idx]
-            );
-        }
+    for (h, w, c) in [(1, 1, 1), (1, 8, 1), (4, 8, 1), (4, 9, 1), (3, 4, 3)] {
+        let data = (1..=h * w * c).map(|v| v as f32).collect::<Vec<_>>();
+        let img = Tensor::from_vec(vec![h, w, c], data.clone()).unwrap();
+        let out = warp_perspective(&img, &identity, h, w, -1.0).unwrap();
+        assert_eq!(out.shape(), &[h, w, c]);
+        assert_eq!(out.data(), data);
     }
 }
 

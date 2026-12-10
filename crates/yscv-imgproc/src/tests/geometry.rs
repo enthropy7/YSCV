@@ -1,6 +1,6 @@
 use yscv_tensor::Tensor;
 
-use super::super::{crop, flip_horizontal, flip_vertical, pad_constant, rotate90_cw};
+use super::super::{ImgProcError, crop, flip_horizontal, flip_vertical, pad_constant, rotate90_cw};
 
 #[test]
 fn flip_horizontal_mirrors_width_axis() {
@@ -85,4 +85,18 @@ fn crop_extracts_subregion() {
     let cropped = crop(&img, 1, 1, 2, 2).unwrap();
     assert_eq!(cropped.shape(), &[2, 2, 1]);
     assert_eq!(cropped.data(), &[5.0, 6.0, 8.0, 9.0]);
+}
+
+#[test]
+fn crop_rejects_out_of_range_origins() {
+    let img = Tensor::zeros(vec![2, 2, 1]).unwrap();
+    for (top, left) in [(2, 0), (0, 2), (usize::MAX, 0), (0, usize::MAX)] {
+        assert!(matches!(
+            crop(&img, top, left, 1, 1),
+            Err(ImgProcError::InvalidSize {
+                height: 1,
+                width: 1
+            })
+        ));
+    }
 }

@@ -707,7 +707,11 @@ pub fn crop(
     crop_w: usize,
 ) -> Result<Tensor, ImgProcError> {
     let (in_h, in_w, channels) = hwc_shape(input)?;
-    if top + crop_h > in_h || left + crop_w > in_w || crop_h == 0 || crop_w == 0 {
+    if crop_h == 0
+        || crop_w == 0
+        || crop_h > in_h.saturating_sub(top)
+        || crop_w > in_w.saturating_sub(left)
+    {
         return Err(ImgProcError::InvalidSize {
             height: crop_h,
             width: crop_w,
@@ -745,37 +749,38 @@ pub fn warp_affine(
         return Err(ImgProcError::InvalidOutputDimensions { out_h, out_w });
     }
 
-    let data = input.data();
-    let mut out = vec![border_value; out_h * out_w * channels];
+    let mut output = Tensor::filled(vec![out_h, out_w, channels], border_value)?;
+    if h == 0 || w == 0 || output.is_empty() {
+        return Ok(output);
+    }
+    let data = input.try_data()?;
+    let out = output.try_data_mut()?;
     let [a00, a01, tx, a10, a11, ty] = *matrix;
+    let x_range = 0.0..=(w - 1) as f32;
+    let y_range = 0.0..=(h - 1) as f32;
+    let row_stride = w * channels;
 
     for dy in 0..out_h {
         for dx in 0..out_w {
             let src_xf = a00 * dx as f32 + a01 * dy as f32 + tx;
             let src_yf = a10 * dx as f32 + a11 * dy as f32 + ty;
-
-            let x0 = src_xf.floor() as isize;
-            let y0 = src_yf.floor() as isize;
-            let x1 = x0 + 1;
-            let y1 = y0 + 1;
-
-            if x0 < 0 || y0 < 0 || x1 >= w as isize || y1 >= h as isize {
+            if !x_range.contains(&src_xf) || !y_range.contains(&src_yf) {
                 continue;
             }
 
+            let x0 = (src_xf as usize).min(w - 1);
+            let y0 = (src_yf as usize).min(h - 1);
             let fx = src_xf - x0 as f32;
             let fy = src_yf - y0 as f32;
-
-            let x0u = x0 as usize;
-            let y0u = y0 as usize;
-            let x1u = x1 as usize;
-            let y1u = y1 as usize;
+            let base = y0 * row_stride + x0 * channels;
+            let right = if x0 + 1 < w { channels } else { 0 };
+            let below = if y0 + 1 < h { row_stride } else { 0 };
 
             for c in 0..channels {
-                let v00 = data[(y0u * w + x0u) * channels + c];
-                let v01 = data[(y0u * w + x1u) * channels + c];
-                let v10 = data[(y1u * w + x0u) * channels + c];
-                let v11 = data[(y1u * w + x1u) * channels + c];
+                let v00 = data[base + c];
+                let v01 = data[base + right + c];
+                let v10 = data[base + below + c];
+                let v11 = data[base + below + right + c];
 
                 let val = v00 * (1.0 - fx) * (1.0 - fy)
                     + v01 * fx * (1.0 - fy)
@@ -787,14 +792,14 @@ pub fn warp_affine(
         }
     }
 
-    Ok(Tensor::from_vec(vec![out_h, out_w, channels], out)?)
+    Ok(output)
 }
 
 /// Applies a 3x3 perspective (homography) transformation to an `[H, W, C]` image.
 ///
 /// `transform` is a 3x3 row-major matrix (9 elements).
 ///
-/// Uses SIMD (NEON/SSE) to process 4 output pixels at a time for the coordinate
+/// Uses SIMD (NEON/SSE2) to process 4 output pixels at a time for the coordinate
 /// transformation and bilinear interpolation (single-channel fast path).
 #[allow(clippy::too_many_arguments, unsafe_code)]
 pub fn warp_perspective(
@@ -805,21 +810,25 @@ pub fn warp_perspective(
     border_value: f32,
 ) -> Result<Tensor, ImgProcError> {
     let (ih, iw, channels) = hwc_shape(input)?;
-    let in_data = input.data();
 
     let inv = invert_3x3(transform)
         .ok_or(ImgProcError::InvalidOutputDimensions { out_h: 0, out_w: 0 })?;
 
-    let mut out = vec![border_value; out_h * out_w * channels];
+    let mut output = Tensor::filled(vec![out_h, out_w, channels], border_value)?;
+    if ih == 0 || iw == 0 || output.is_empty() {
+        return Ok(output);
+    }
+    let in_data = input.try_data()?;
+    let out = output.try_data_mut()?;
 
     // For single-channel images, use SIMD-optimized path
     if channels == 1 {
-        warp_perspective_c1(in_data, ih, iw, &inv, &mut out, out_h, out_w, border_value);
+        warp_perspective_c1(in_data, ih, iw, &inv, out, out_h, out_w, border_value);
     } else {
-        warp_perspective_scalar(in_data, ih, iw, channels, &inv, &mut out, out_h, out_w);
+        warp_perspective_scalar(in_data, ih, iw, channels, &inv, out, out_h, out_w);
     }
 
-    Ok(Tensor::from_vec(vec![out_h, out_w, channels], out)?)
+    Ok(output)
 }
 
 /// Multi-channel warp perspective, parallelized across output rows.
@@ -840,6 +849,8 @@ fn warp_perspective_scalar(
     let in_len = in_data.len();
     let row_stride = out_w * channels;
     let inv = *inv; // copy for closure capture
+    let x_range = 0.0..=(iw - 1) as f32;
+    let y_range = 0.0..=(ih - 1) as f32;
 
     gcd::parallel_for(out_h, |dy| {
         // SAFETY: each row writes to non-overlapping out[dy*row_stride..(dy+1)*row_stride].
@@ -863,11 +874,11 @@ fn warp_perspective_scalar(
             let sx = (inv[0] * xf + base_num_x) * inv_denom - 0.5;
             let sy = (inv[3] * xf + base_num_y) * inv_denom - 0.5;
 
-            if sx < 0.0 || sy < 0.0 || sx >= (iw - 1) as f32 || sy >= (ih - 1) as f32 {
+            if !x_range.contains(&sx) || !y_range.contains(&sy) {
                 continue;
             }
-            let x0 = sx.floor() as usize;
-            let y0 = sy.floor() as usize;
+            let x0 = (sx as usize).min(iw - 1);
+            let y0 = (sy as usize).min(ih - 1);
             let x1 = (x0 + 1).min(iw - 1);
             let y1 = (y0 + 1).min(ih - 1);
             let fx = sx - x0 as f32;
@@ -947,7 +958,7 @@ fn warp_perspective_c1(
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if yscv_cpu::host_cpu().features.sse {
+            if yscv_cpu::host_cpu().features.sse2 {
                 dx = unsafe {
                     warp_perspective_c1_sse_row(
                         in_data,
@@ -981,11 +992,11 @@ fn warp_perspective_c1(
             let sx = (inv[0] * xf + base_num_x) * inv_denom - 0.5;
             let sy = (inv[3] * xf + base_num_y) * inv_denom - 0.5;
 
-            if sx >= 0.0 && sy >= 0.0 && sx < iw_f && sy < ih_f {
-                let x0 = sx.floor() as usize;
-                let y0 = sy.floor() as usize;
-                let x1 = x0 + 1;
-                let y1 = y0 + 1;
+            if sx >= 0.0 && sy >= 0.0 && sx <= iw_f && sy <= ih_f {
+                let x0 = (sx as usize).min(iw - 1);
+                let y0 = (sy as usize).min(ih - 1);
+                let x1 = (x0 + 1).min(iw - 1);
+                let y1 = (y0 + 1).min(ih - 1);
                 let fx = sx - x0 as f32;
                 let fy = sy - y0 as f32;
                 let v00 = in_data[y0 * iw + x0];
@@ -1007,7 +1018,7 @@ fn warp_perspective_c1(
 #[target_feature(enable = "neon")]
 unsafe fn warp_perspective_c1_neon_row(
     in_data: &[f32],
-    _ih: usize,
+    ih: usize,
     iw: usize,
     inv: &[f32; 9],
     out: &mut [f32],
@@ -1033,7 +1044,8 @@ unsafe fn warp_perspective_c1_neon_row(
     let zero = vdupq_n_f32(0.0);
     let iw_max = vdupq_n_f32(iw_f);
     let ih_max = vdupq_n_f32(ih_f);
-    let iw_s = vdupq_n_f32(iw as f32);
+    let denom_min = vdupq_n_f32(1e-10);
+    let one = vdupq_n_f32(1.0);
     let border = vdupq_n_f32(border_value);
 
     let row_start = dy * out_w;
@@ -1049,9 +1061,7 @@ unsafe fn warp_perspective_c1_neon_row(
     while dx + 4 <= out_w {
         // denom = inv[6] * xf + base_den
         let denom = vmlaq_f32(base_d, inv6, xf);
-        // Fast reciprocal: 2 iterations of Newton-Raphson for ~24-bit precision
-        let recip_est = vrecpeq_f32(denom);
-        let inv_denom = vmulq_f32(recip_est, vrecpsq_f32(denom, recip_est));
+        let inv_denom = vdivq_f32(one, denom);
 
         // sx = (inv[0] * xf + base_num_x) / denom - 0.5
         let num_x = vmlaq_f32(base_nx, inv0, xf);
@@ -1061,10 +1071,12 @@ unsafe fn warp_perspective_c1_neon_row(
         let num_y = vmlaq_f32(base_ny, inv3, xf);
         let sy = vsubq_f32(vmulq_f32(num_y, inv_denom), half);
 
-        // Bounds check: sx >= 0 && sy >= 0 && sx < iw_f && sy < ih_f
         let in_bounds = vandq_u32(
-            vandq_u32(vcgeq_f32(sx, zero), vcgeq_f32(sy, zero)),
-            vandq_u32(vcltq_f32(sx, iw_max), vcltq_f32(sy, ih_max)),
+            vcgeq_f32(vabsq_f32(denom), denom_min),
+            vandq_u32(
+                vandq_u32(vcgeq_f32(sx, zero), vcgeq_f32(sy, zero)),
+                vandq_u32(vcleq_f32(sx, iw_max), vcleq_f32(sy, ih_max)),
+            ),
         );
 
         // If no pixels are in bounds, skip
@@ -1084,24 +1096,25 @@ unsafe fn warp_perspective_c1_neon_row(
         let fx = vsubq_f32(sx, sx_floor);
         let fy = vsubq_f32(sy, sy_floor);
 
-        // Compute linear indices: y0*iw + x0
-        let idx_base = vmlaq_f32(sx_floor, sy_floor, iw_s);
-
         // Process each of 4 pixels (scatter-gather for bilinear)
         let mut result = border;
         let fx_arr: [f32; 4] = std::mem::transmute(fx);
         let fy_arr: [f32; 4] = std::mem::transmute(fy);
-        let idx_arr: [f32; 4] = std::mem::transmute(idx_base);
+        let xs: [f32; 4] = std::mem::transmute(sx_floor);
+        let ys: [f32; 4] = std::mem::transmute(sy_floor);
         let mask_arr: [u32; 4] = std::mem::transmute(in_bounds);
         let mut res_arr: [f32; 4] = std::mem::transmute(result);
 
         for i in 0..4 {
             if mask_arr[i] != 0 {
-                let base = idx_arr[i] as usize;
-                let v00 = *in_ptr.add(base);
-                let v10 = *in_ptr.add(base + 1);
-                let v01 = *in_ptr.add(base + iw);
-                let v11 = *in_ptr.add(base + iw + 1);
+                let x0 = (xs[i] as usize).min(iw - 1);
+                let y0 = (ys[i] as usize).min(ih - 1);
+                let x1 = (x0 + 1).min(iw - 1);
+                let y1 = (y0 + 1).min(ih - 1);
+                let v00 = *in_ptr.add(y0 * iw + x0);
+                let v10 = *in_ptr.add(y0 * iw + x1);
+                let v01 = *in_ptr.add(y1 * iw + x0);
+                let v11 = *in_ptr.add(y1 * iw + x1);
                 let fxi = fx_arr[i];
                 let fyi = fy_arr[i];
                 res_arr[i] = v00 * (1.0 - fxi) * (1.0 - fyi)
@@ -1121,10 +1134,10 @@ unsafe fn warp_perspective_c1_neon_row(
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(unsafe_code, unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
-#[target_feature(enable = "sse")]
+#[target_feature(enable = "sse2")]
 unsafe fn warp_perspective_c1_sse_row(
     in_data: &[f32],
-    _ih: usize,
+    ih: usize,
     iw: usize,
     inv: &[f32; 9],
     out: &mut [f32],
@@ -1154,8 +1167,8 @@ unsafe fn warp_perspective_c1_sse_row(
     let iw_max = _mm_set1_ps(iw_f);
     let ih_max = _mm_set1_ps(ih_f);
     let one = _mm_set1_ps(1.0);
-    let iw_s = _mm_set1_ps(iw as f32);
-    let _border = _mm_set1_ps(border_value);
+    let denom_min = _mm_set1_ps(1e-10);
+    let abs_mask = _mm_set1_ps(f32::from_bits(0x7fff_ffff));
 
     let row_start = dy * out_w;
     let out_ptr = out.as_mut_ptr().add(row_start);
@@ -1182,10 +1195,12 @@ unsafe fn warp_perspective_c1_sse_row(
         let num_y = _mm_add_ps(_mm_mul_ps(inv3, xf), base_ny);
         let sy = _mm_sub_ps(_mm_mul_ps(num_y, inv_denom), half);
 
-        // Bounds check
         let in_bounds = _mm_and_ps(
-            _mm_and_ps(_mm_cmpge_ps(sx, zero), _mm_cmpge_ps(sy, zero)),
-            _mm_and_ps(_mm_cmplt_ps(sx, iw_max), _mm_cmplt_ps(sy, ih_max)),
+            _mm_cmpge_ps(_mm_and_ps(denom, abs_mask), denom_min),
+            _mm_and_ps(
+                _mm_and_ps(_mm_cmpge_ps(sx, zero), _mm_cmpge_ps(sy, zero)),
+                _mm_and_ps(_mm_cmple_ps(sx, iw_max), _mm_cmple_ps(sy, ih_max)),
+            ),
         );
 
         let mask_bits = _mm_movemask_ps(in_bounds);
@@ -1200,22 +1215,23 @@ unsafe fn warp_perspective_c1_sse_row(
         let fx = _mm_sub_ps(sx, sx_floor);
         let fy = _mm_sub_ps(sy, sy_floor);
 
-        // Index base: y0 * iw + x0
-        let idx_base = _mm_add_ps(_mm_mul_ps(sy_floor, iw_s), sx_floor);
-
         // Scatter-gather for bilinear interpolation
         let mut res_arr = [border_value; 4];
         let fx_arr: [f32; 4] = std::mem::transmute(fx);
         let fy_arr: [f32; 4] = std::mem::transmute(fy);
-        let idx_arr: [f32; 4] = std::mem::transmute(idx_base);
+        let xs: [f32; 4] = std::mem::transmute(sx_floor);
+        let ys: [f32; 4] = std::mem::transmute(sy_floor);
 
         for i in 0..4 {
             if (mask_bits >> i) & 1 != 0 {
-                let base = idx_arr[i] as usize;
-                let v00 = *in_ptr.add(base);
-                let v10 = *in_ptr.add(base + 1);
-                let v01 = *in_ptr.add(base + iw);
-                let v11 = *in_ptr.add(base + iw + 1);
+                let x0 = (xs[i] as usize).min(iw - 1);
+                let y0 = (ys[i] as usize).min(ih - 1);
+                let x1 = (x0 + 1).min(iw - 1);
+                let y1 = (y0 + 1).min(ih - 1);
+                let v00 = *in_ptr.add(y0 * iw + x0);
+                let v10 = *in_ptr.add(y0 * iw + x1);
+                let v01 = *in_ptr.add(y1 * iw + x0);
+                let v11 = *in_ptr.add(y1 * iw + x1);
                 let fxi = fx_arr[i];
                 let fyi = fy_arr[i];
                 res_arr[i] = v00 * (1.0 - fxi) * (1.0 - fyi)
