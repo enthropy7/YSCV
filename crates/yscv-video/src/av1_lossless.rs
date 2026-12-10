@@ -2,6 +2,8 @@
 
 #[path = "av1_lossless_cdf.rs"]
 mod cdf;
+#[path = "av1_lossless_intrabc.rs"]
+mod intrabc;
 #[path = "av1_lossless_palette.rs"]
 mod palette;
 
@@ -120,6 +122,7 @@ struct Block {
     mode: u8,
     skip: bool,
     palette: u32,
+    displacement: [i16; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +133,7 @@ struct Prediction {
     filter: Option<usize>,
     cfl_alpha: i32,
     palette: bool,
+    displacement: [i16; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -188,7 +192,7 @@ struct IntraTile<'a> {
     mid: i32,
     filter_intra_enabled: bool,
     palette: Option<palette::PaletteState>,
-    intrabc: Option<[u16; 3]>,
+    intrabc: Option<intrabc::IntraCopy>,
     chroma_shifts: [usize; 2],
     planes: [Plane; 3],
     blocks: Vec<Block>,
@@ -249,7 +253,7 @@ pub(super) fn decode_tile(
         mid: 1 << (options.bit_depth - 1),
         filter_intra_enabled: options.filter_intra,
         palette: options.screen_tools.then(palette::PaletteState::default),
-        intrabc: options.allow_intrabc.then_some(cdf::INTRABC),
+        intrabc: options.allow_intrabc.then(intrabc::IntraCopy::default),
         chroma_shifts,
         planes: [
             Plane::new(cols, rows, [0, 0], options),
@@ -418,18 +422,30 @@ impl IntraTile<'_> {
         };
         let skip_ctx = usize::from(top.skip) + usize::from(left.skip);
         let skip = self.symbols.read(&mut self.skip[skip_ctx], true)? != 0;
-        if let Some(intrabc) = &mut self.intrabc
-            && self.symbols.read(intrabc, true)? != 0
+        let displacement = if let Some(intrabc) = &mut self.intrabc
+            && self.symbols.read(&mut intrabc.enabled, true)? != 0
         {
-            return Err(VideoError::Unavailable {
-                what: "software AV1 intra block copy",
-            });
-        }
-        let mode = self.symbols.read(
-            &mut self.y_mode[MODE_CONTEXT[usize::from(top.mode)]]
-                [MODE_CONTEXT[usize::from(left.mode)]],
-            true,
-        )?;
+            let reference = intrabc::reference(
+                &self.blocks,
+                [self.cols, self.rows],
+                [x, y],
+                [width, height],
+                self.planes[0].sb_rows,
+            );
+            intrabc.displacement(&mut self.symbols, reference)?
+        } else {
+            [0, 0]
+        };
+        let copy = displacement != [0, 0];
+        let mode = if copy {
+            0
+        } else {
+            self.symbols.read(
+                &mut self.y_mode[MODE_CONTEXT[usize::from(top.mode)]]
+                    [MODE_CONTEXT[usize::from(left.mode)]],
+                true,
+            )?
+        };
         let large = width * height >= 4;
         let angle = self.angle(mode, large)?;
         let [sx, sy] = self.chroma_shifts;
@@ -438,7 +454,9 @@ impl IntraTile<'_> {
             && (sy == 0 || height > 1 || y % 2 == 1);
         let uv_width = (width >> sx).max(1);
         let uv_height = (height >> sy).max(1);
-        let chroma = if has_chroma {
+        let chroma = if has_chroma && copy {
+            Some((0, 0, [0; 2], false))
+        } else if has_chroma {
             let uv_mode = if uv_width * uv_height == 1 {
                 self.symbols.read(&mut self.uv_mode_cfl[mode], true)?
             } else {
@@ -463,6 +481,7 @@ impl IntraTile<'_> {
         };
         let saw_uv_dc = chroma.is_some_and(|(mode, ..)| mode == 0);
         let colors = if let Some(palette) = &mut self.palette
+            && !copy
             && large
             && width.max(height) <= 16
         {
@@ -480,7 +499,7 @@ impl IntraTile<'_> {
         let y_palette = !colors[0].is_empty();
         let uv_palette = !colors[1].is_empty();
         let mut filter = None;
-        if self.filter_intra_enabled && mode == 0 && !y_palette && width.max(height) <= 8 {
+        if self.filter_intra_enabled && !copy && mode == 0 && !y_palette && width.max(height) <= 8 {
             let size = FILTER_BLOCK[width.ilog2() as usize][height.ilog2() as usize];
             let cdf = self
                 .filter_intra
@@ -499,6 +518,7 @@ impl IntraTile<'_> {
             filter,
             cfl_alpha: 0,
             palette: y_palette,
+            displacement,
         };
         let mut palette_id = 0;
         if let Some(palette) = &mut self.palette {
@@ -530,6 +550,7 @@ impl IntraTile<'_> {
             mode: mode as u8,
             skip,
             palette: palette_id,
+            displacement,
         };
         // Blocks larger than 64x64 visit each 64x64 chunk in raster order.
         let end_y = (y + height).min(self.rows);
@@ -558,6 +579,7 @@ impl IntraTile<'_> {
                             filter: None,
                             cfl_alpha,
                             palette: uv_palette,
+                            displacement,
                         };
                         for row in uv_y..uv_end_y {
                             for col in uv_x..uv_end_x {
@@ -614,7 +636,16 @@ impl IntraTile<'_> {
         skip: bool,
         single_tx: bool,
     ) -> Result<(), VideoError> {
-        let mut pred = self.planes[plane].predict(x, y, prediction);
+        let mut pred = if prediction.displacement == [0, 0] {
+            self.planes[plane].predict(x, y, prediction)
+        } else {
+            let shifts = if plane == 0 {
+                [0, 0]
+            } else {
+                self.chroma_shifts
+            };
+            self.planes[plane].copy_prediction(x, y, prediction.displacement, shifts)?
+        };
         if prediction.cfl_alpha != 0 {
             let luma = &self.planes[0];
             let stride = luma.cols * 4;
@@ -808,6 +839,49 @@ fn inverse_wht([a, c, d, b]: [i32; 4]) -> [i32; 4] {
 }
 
 impl Plane {
+    fn copy_prediction(
+        &self,
+        x: usize,
+        y: usize,
+        [dy, dx]: [i16; 2],
+        [sx, sy]: [usize; 2],
+    ) -> Result<[i32; 16], VideoError> {
+        let stride = self.cols * 4;
+        let ref_x = x as i32 * 4 + (i32::from(dx) >> sx);
+        let ref_y = y as i32 * 4 + (i32::from(dy) >> sy);
+        let phase_x = usize::from(sx == 1 && dx & 1 != 0);
+        let phase_y = usize::from(sy == 1 && dy & 1 != 0);
+        if ref_x < 0
+            || ref_y < 0
+            || ref_x as usize + 4 + phase_x > stride
+            || ref_y as usize + 4 + phase_y > self.rows * 4
+        {
+            return Err(VideoError::Malformed {
+                what: "AV1 intra block copy reference bounds",
+            });
+        }
+        let ref_x = ref_x as usize;
+        let ref_y = ref_y as usize;
+        for row in (ref_y / 4)..=((ref_y + 3 + phase_y) / 4) {
+            for col in (ref_x / 4)..=((ref_x + 3 + phase_x) / 4) {
+                if !self.coeffs[row * self.cols + col].decoded {
+                    return Err(VideoError::Malformed {
+                        what: "AV1 intra block copy reference order",
+                    });
+                }
+            }
+        }
+        Ok(std::array::from_fn(|i| {
+            let index = (ref_y + i / 4) * stride + ref_x + i % 4;
+            let other = index + phase_y * stride;
+            let a = i32::from(self.samples[index]);
+            let b = i32::from(self.samples[index + phase_x]);
+            let c = i32::from(self.samples[other]);
+            let d = i32::from(self.samples[other + phase_x]);
+            (a + b + c + d + 2) >> 2
+        }))
+    }
+
     fn apply_palette(&mut self, x: usize, y: usize, width: usize, map: &[u8], colors: &[i16]) {
         let stride = self.cols * 4;
         let start = y * 4 * stride + x * 4;

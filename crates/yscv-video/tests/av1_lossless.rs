@@ -115,3 +115,25 @@ fn mono10_lossless_rejects_unfinished_tiles() -> Result<(), VideoError> {
     })?;
     assert_luma10(frame)
 }
+
+#[test]
+fn mono8_lossless_intra_block_copy() -> Result<(), VideoError> {
+    // libaom-av1 with lossless=1, screen tuning, palette disabled and intrabc
+    // enabled. The input texture repeats horizontally and vertically.
+    let encoded = include_bytes!("fixtures/av1/lossless_intrabc_mono8.obu");
+    let frame = Av1Decoder::new()
+        .decode_obu(encoded, 421)?
+        .ok_or(VideoError::Missing {
+            what: "AV1 decoded frame",
+        })?;
+    assert_eq!((frame.width, frame.height, frame.bit_depth), (384, 96, 8));
+    let (rgb, _) = frame.rgb8_data.as_chunks::<3>();
+    assert_eq!(rgb.len(), 384 * 96);
+    for (i, &pixel) in rgb.iter().enumerate() {
+        let x = i % 384;
+        let y = i / 384;
+        let luma = (48 + ((5 * (x % 41)) ^ (7 * (y % 29))) % 160) as u8;
+        assert_eq!(pixel, [luma; 3], "pixel ({x}, {y})");
+    }
+    Ok(())
+}
