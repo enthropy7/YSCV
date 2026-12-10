@@ -3,14 +3,21 @@ use super::*;
 
 pub(super) fn exec_flatten(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
-    let axis = get_attr_int(node, Attr::Axis).unwrap_or(1) as usize;
-    let shape = input.shape();
-
-    let outer: usize = shape[..axis].iter().product();
-    let inner: usize = shape[axis..].iter().product();
-    let out = input.reshape(vec![outer, inner])?;
+    let out = input.reshape(flatten_shape(node, input.shape())?.to_vec())?;
     env.insert(node.outputs[0].clone(), out);
     Ok(())
+}
+
+pub(super) fn flatten_shape(node: &OnnxNode, shape: &[usize]) -> Result<[usize; 2], OnnxError> {
+    let axis = get_attr_int(node, Attr::Axis).unwrap_or(1);
+    let axis = if axis == shape.len() as i64 {
+        shape.len()
+    } else {
+        normalize_axis(axis, shape.len(), "Flatten")?
+    };
+    let outer: usize = shape[..axis].iter().product();
+    let inner: usize = shape[axis..].iter().product();
+    Ok([outer, inner])
 }
 
 /// Reshape using the runner's cached shape-inference result. This is used only
@@ -362,75 +369,110 @@ pub(super) fn exec_split(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), Onn
     Ok(())
 }
 
+pub(super) struct SliceBounds {
+    pub starts: Vec<i64>,
+    pub steps: Vec<i64>,
+    pub shape: Vec<usize>,
+}
+
+pub(super) fn slice_bounds(
+    shape: &[usize],
+    starts: &[i64],
+    ends: &[i64],
+    axes: Option<&[i64]>,
+    steps: Option<&[i64]>,
+) -> Result<SliceBounds, OnnxError> {
+    let bad_input = |input, reason| OnnxError::InvalidOpInput {
+        op: "Slice",
+        input,
+        reason,
+    };
+    for (name, len) in [
+        ("ends", ends.len()),
+        ("axes", axes.map_or(starts.len(), <[i64]>::len)),
+        ("steps", steps.map_or(starts.len(), <[i64]>::len)),
+    ] {
+        if starts.len() != len {
+            return Err(bad_input(name, "must have the same length as starts"));
+        }
+    }
+
+    let rank = shape.len();
+    let mut bounds = SliceBounds {
+        starts: vec![0; rank],
+        steps: vec![1; rank],
+        shape: shape.to_vec(),
+    };
+    let mut seen = vec![false; rank];
+    for (i, (&start, &end)) in starts.iter().zip(ends).enumerate() {
+        let axis = normalize_axis(axes.map_or(i as i64, |a| a[i]), rank, "Slice")?;
+        if std::mem::replace(&mut seen[axis], true) {
+            return Err(bad_input("axes", "must be unique"));
+        }
+        let step = steps.map_or(1, |s| s[i]);
+        if step == 0 {
+            return Err(bad_input("steps", "must be nonzero"));
+        }
+
+        let dim = i64::try_from(shape[axis])
+            .map_err(|_| bad_input("data", "has an axis larger than i64::MAX"))?;
+        if dim == 0 {
+            continue;
+        }
+        let normalize = |index| if index < 0 { dim + index } else { index };
+        let start = normalize(start).clamp(0, if step > 0 { dim } else { dim - 1 });
+        let distance = if step > 0 {
+            normalize(end).clamp(0, dim) - start
+        } else {
+            start - normalize(end).clamp(-1, dim - 1)
+        };
+        bounds.starts[axis] = start;
+        bounds.steps[axis] = step;
+        bounds.shape[axis] = (distance.max(0) as u64).div_ceil(step.unsigned_abs()) as usize;
+    }
+    Ok(bounds)
+}
+
+pub(super) fn slice_bounds_for_node(
+    node: &OnnxNode,
+    env: &TensorEnv,
+    shape: &[usize],
+) -> Result<SliceBounds, OnnxError> {
+    let read = |i: usize| -> Result<Option<Vec<i64>>, OnnxError> {
+        node.inputs
+            .get(i)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                let t = get_tensor(env, &node.name, name)?;
+                Ok(t.try_data()?.iter().map(|&v| v as i64).collect())
+            })
+            .transpose()
+    };
+    let required = |i, name: &str| {
+        read(i)?.ok_or_else(|| OnnxError::MissingInput {
+            node: node.name.clone(),
+            input: name.to_string(),
+        })
+    };
+    slice_bounds(
+        shape,
+        &required(1, "starts")?,
+        &required(2, "ends")?,
+        read(3)?.as_deref(),
+        read(4)?.as_deref(),
+    )
+}
+
 pub(super) fn exec_slice(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
     let shape = input.shape();
-    let rank = shape.len();
-
-    let starts_t = get_tensor(env, &node.name, &node.inputs[1])?;
-    let ends_t = get_tensor(env, &node.name, &node.inputs[2])?;
-    let axes_t = if node.inputs.len() > 3 && !node.inputs[3].is_empty() {
-        Some(get_tensor(env, &node.name, &node.inputs[3])?)
-    } else {
-        None
-    };
-    let steps_t = if node.inputs.len() > 4 && !node.inputs[4].is_empty() {
-        Some(get_tensor(env, &node.name, &node.inputs[4])?)
-    } else {
-        None
-    };
-
-    let mut starts = vec![0i64; rank];
-    let mut ends: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-    let mut steps = vec![1i64; rank];
-
-    let s_data = starts_t.data();
-    let e_data = ends_t.data();
-    let axes: Vec<usize> = if let Some(at) = axes_t {
-        at.data()
-            .iter()
-            .map(|&v| {
-                let i = v as i64;
-                if i < 0 {
-                    (rank as i64 + i) as usize
-                } else {
-                    i as usize
-                }
-            })
-            .collect()
-    } else {
-        (0..s_data.len()).collect()
-    };
-
-    for (i, &ax) in axes.iter().enumerate() {
-        starts[ax] = s_data[i] as i64;
-        ends[ax] = e_data[i] as i64;
-        if let Some(st) = steps_t {
-            steps[ax] = st.data()[i] as i64;
-        }
-    }
-
-    // Normalize negative indices and clamp
-    for d in 0..rank {
-        let dim = shape[d] as i64;
-        if starts[d] < 0 {
-            starts[d] += dim;
-        }
-        if ends[d] < 0 {
-            ends[d] += dim;
-        }
-        starts[d] = starts[d].max(0).min(dim);
-        ends[d] = ends[d].max(0).min(dim);
-    }
-
-    let mut out_shape = Vec::with_capacity(rank);
-    for d in 0..rank {
-        let s = ((ends[d] - starts[d]) as f64 / steps[d] as f64).ceil() as usize;
-        out_shape.push(s);
-    }
-
+    let SliceBounds {
+        starts,
+        steps,
+        shape: out_shape,
+    } = slice_bounds_for_node(node, env, shape)?;
     let out_size: usize = out_shape.iter().product();
-    let data = input.data();
+    let data = input.try_data()?;
     let in_strides = compute_strides(shape);
     let out_strides = compute_strides(&out_shape);
     let mut out_data = Vec::with_capacity(out_size);
@@ -438,11 +480,11 @@ pub(super) fn exec_slice(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), Onn
     for flat in 0..out_size {
         let mut in_idx = 0;
         let mut r = flat;
-        for d in 0..rank {
+        for d in 0..shape.len() {
             let coord = r / out_strides[d];
             r %= out_strides[d];
-            let src_coord = starts[d] as usize + coord * steps[d] as usize;
-            in_idx += src_coord * in_strides[d];
+            let src_coord = starts[d] + coord as i64 * steps[d];
+            in_idx += src_coord as usize * in_strides[d];
         }
         out_data.push(data[in_idx]);
     }
@@ -452,56 +494,68 @@ pub(super) fn exec_slice(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), Onn
     Ok(())
 }
 
-pub(super) fn exec_expand(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
-    let input = get_tensor(env, &node.name, &node.inputs[0])?;
-    let shape_t = get_tensor(env, &node.name, &node.inputs[1])?;
-    let target_shape: Vec<usize> = shape_t.data().iter().map(|&v| v as usize).collect();
-    let in_shape = input.shape();
+pub(super) fn expand_shape(in_shape: &[usize], target: &[f32]) -> Result<Vec<usize>, OnnxError> {
+    let target_shape: Vec<usize> = target
+        .iter()
+        .map(|&dim| {
+            if dim < 0.0 || dim >= usize::MAX as f32 || dim.fract() != 0.0 {
+                return Err(OnnxError::InvalidOpInput {
+                    op: "Expand",
+                    input: "shape",
+                    reason: "must contain nonnegative integer dimensions",
+                });
+            }
+            Ok(dim as usize)
+        })
+        .collect::<Result<_, _>>()?;
 
     let rank = target_shape.len().max(in_shape.len());
     let mut out_shape = vec![1; rank];
-    for i in 0..rank {
-        let in_d = if i < rank - in_shape.len() {
-            1
-        } else {
-            in_shape[i - (rank - in_shape.len())]
+    for (i, dim) in out_shape.iter_mut().rev().enumerate() {
+        let a = in_shape.iter().rev().nth(i).copied().unwrap_or(1);
+        let b = target_shape.iter().rev().nth(i).copied().unwrap_or(1);
+        *dim = match (a, b) {
+            (1, b) => b,
+            (a, 1) => a,
+            (a, b) if a == b => a,
+            _ => {
+                return Err(OnnxError::IncompatibleShapes {
+                    op: "Expand",
+                    left: in_shape.to_vec(),
+                    right: target_shape,
+                });
+            }
         };
-        let tgt_d = if i < rank - target_shape.len() {
-            1
-        } else {
-            target_shape[i - (rank - target_shape.len())]
-        };
-        out_shape[i] = in_d.max(tgt_d);
+    }
+    Ok(out_shape)
+}
+
+pub(super) fn exec_expand(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
+    let input = get_tensor(env, &node.name, &node.inputs[0])?;
+    let shape_t = get_tensor(env, &node.name, &node.inputs[1])?;
+    let in_shape = input.shape();
+    let out_shape = expand_shape(in_shape, shape_t.try_data()?)?;
+    let rank = out_shape.len();
+    let mut out = Tensor::zeros(out_shape.clone())?;
+    if out.is_empty() {
+        env.insert(node.outputs[0].clone(), out);
+        return Ok(());
     }
 
-    let out_size: usize = out_shape.iter().product();
     let data = input.data();
     let in_strides = compute_strides(in_shape);
     let out_strides = compute_strides(&out_shape);
-    let mut out_data = Vec::with_capacity(out_size);
-
-    let in_padded: Vec<usize> = {
-        let pad = rank - in_shape.len();
-        let mut s = vec![1; pad];
-        s.extend_from_slice(in_shape);
-        s
-    };
-
-    for flat in 0..out_size {
+    let pad = rank - in_shape.len();
+    for (flat, value) in out.try_data_mut()?.iter_mut().enumerate() {
         let mut src_idx = 0;
-        let mut r = flat;
-        for d in 0..rank {
-            let coord = r / out_strides[d];
-            r %= out_strides[d];
-            let in_coord = if in_padded[d] == 1 { 0 } else { coord };
-            if d >= rank - in_shape.len() {
-                src_idx += in_coord * in_strides[d - (rank - in_shape.len())];
+        for (d, &dim) in in_shape.iter().enumerate() {
+            if dim != 1 {
+                let coord = flat / out_strides[d + pad] % dim;
+                src_idx += coord * in_strides[d];
             }
         }
-        out_data.push(data[src_idx]);
+        *value = data[src_idx];
     }
-
-    let out = Tensor::from_vec(out_shape, out_data)?;
     env.insert(node.outputs[0].clone(), out);
     Ok(())
 }

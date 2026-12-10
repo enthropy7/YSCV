@@ -156,6 +156,12 @@ pub enum OnnxError {
         expected: usize,
         got: usize,
     },
+    #[error("{op}: {input} {reason}")]
+    InvalidOpInput {
+        op: &'static str,
+        input: &'static str,
+        reason: &'static str,
+    },
     #[error("no Metal device available")]
     MetalUnavailable,
     #[error("MPSGraph: {reason}")]

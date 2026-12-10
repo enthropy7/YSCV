@@ -1331,8 +1331,15 @@ pub(crate) fn record_node(
             let in_is_f32 = f32_bufs.contains(in_name.as_str());
 
             if bufs.contains_key(in_name) {
-                let n_in = in_shape.iter().product::<usize>().max(1);
-                let n_out = out_shape.iter().product::<usize>().max(1);
+                let n_in: usize = in_shape.iter().product();
+                let n_out: usize = out_shape.iter().product();
+                if node.op_type == "Expand" && n_in != n_out {
+                    return Err(OnnxError::MpsGraph {
+                        reason: "recorded Metal Expand requires a reshape without broadcasting",
+                    });
+                }
+                let n_in = n_in.max(1);
+                let n_out = n_out.max(1);
 
                 if std::env::var("METAL_DEBUG").is_ok() {
                     eprintln!(
@@ -1399,67 +1406,52 @@ pub(crate) fn record_node(
             let ends = read_const(2);
             let axes_opt = read_const(3);
             let steps = read_const(4);
-            let can_metal = starts.is_some()
-                && ends.is_some()
-                && steps.as_ref().is_none_or(|s| s.iter().all(|&v| v == 1));
-
-            if can_metal && !in_shape.is_empty() {
-                let starts = starts.unwrap();
-                let ends = ends.unwrap();
-                let ndim = in_shape.len();
-                let axes: Vec<usize> = axes_opt.map_or_else(
-                    || (0..starts.len()).collect(),
-                    |a| {
-                        a.iter()
-                            .map(|&v| {
-                                if v < 0 {
-                                    (ndim as i64 + v) as usize
-                                } else {
-                                    v as usize
-                                }
-                            })
-                            .collect()
-                    },
-                );
-
-                let mut out_shape = in_shape.clone();
-                let mut n_sliced = 0;
-                let mut slice_axis = 0usize;
-                let mut slice_start = 0usize;
-
-                for (i, &ax) in axes.iter().enumerate() {
-                    let dim = in_shape[ax] as i64;
-                    let s = if starts[i] < 0 {
-                        dim + starts[i]
-                    } else {
-                        starts[i]
-                    };
-                    let e = if ends[i] < 0 {
-                        dim + ends[i]
-                    } else {
-                        ends[i].min(dim)
-                    };
-                    let s = s.max(0) as usize;
-                    let e = e.max(0) as usize;
-                    out_shape[ax] = e - s;
-                    if out_shape[ax] != in_shape[ax] {
-                        n_sliced += 1;
-                        slice_axis = ax;
-                        slice_start = s;
-                    }
+            let in_nhwc = in_shape.len() == 4 && nhwc.get(in_name).copied().unwrap_or(false);
+            if let (Some(starts), Some(ends)) = (starts, ends)
+                && !in_shape.is_empty()
+                && steps.as_ref().is_none_or(|s| s.iter().all(|&v| v == 1))
+            {
+                let logical_shape =
+                    in_nhwc.then(|| [in_shape[0], in_shape[3], in_shape[1], in_shape[2]]);
+                let mut bounds = super::super::reshape::slice_bounds(
+                    logical_shape
+                        .as_ref()
+                        .map_or(in_shape.as_slice(), |s| s.as_slice()),
+                    &starts,
+                    &ends,
+                    axes_opt.as_deref(),
+                    steps.as_deref(),
+                )?;
+                if in_nhwc {
+                    bounds.starts[1..].rotate_left(1);
+                    bounds.shape[1..].rotate_left(1);
                 }
+                let out_shape = bounds.shape;
+                let mut sliced_axes = out_shape
+                    .iter()
+                    .zip(&in_shape)
+                    .enumerate()
+                    .filter(|&(_, (out, input))| out != input);
+                let slice_axis = sliced_axes.next().map_or(0, |(axis, _)| axis);
+                let slice_start = bounds.starts[slice_axis] as usize;
 
                 let inner: usize = in_shape.iter().skip(slice_axis + 1).product();
                 let outer: usize = in_shape.iter().take(slice_axis).product();
 
-                if n_sliced <= 1 && outer <= 1 {
+                if sliced_axes.next().is_none() && outer <= 1 && !out_shape.contains(&0) {
                     let src_offset = slice_start * inner;
                     let out_n: usize = out_shape.iter().product();
 
                     ensure_on_metal(inf, in_name, env, bufs, shapes, nhwc);
-                    bufs.insert(out_name.clone(), inf.output_buffer_f16(out_n));
+                    let f16 = !f32_bufs.contains(in_name.as_str());
+                    let buf = if f16 {
+                        inf.output_buffer_f16(out_n)
+                    } else {
+                        f32_bufs.insert(out_name.clone());
+                        inf.output_buffer(out_n)
+                    };
+                    bufs.insert(out_name.clone(), buf);
                     shapes.insert(out_name.clone(), out_shape);
-                    let in_nhwc = *nhwc.get(in_name).unwrap_or(&false);
                     nhwc.insert(out_name.clone(), in_nhwc);
 
                     ops.push(MetalOp::SliceCopy {
@@ -1467,14 +1459,20 @@ pub(crate) fn record_node(
                         out: out_name.clone(),
                         n: out_n as u32,
                         src_offset: src_offset as u32,
-                        f16: true,
+                        f16,
                     });
-                } else {
-                    cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                    return Ok(());
                 }
-            } else {
-                cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
             }
+            return Err(OnnxError::MpsGraph {
+                reason: "recorded Metal Slice requires a nonempty contiguous slice",
+            });
+        }
+
+        "ArgMax" | "ArgMin" | "TopK" => {
+            return Err(OnnxError::UnsupportedOpType {
+                op_type: node.op_type.to_string(),
+            });
         }
 
         "Gather" | "Shape" | "Cast" | "ConstantOfShape" | "Range" => {

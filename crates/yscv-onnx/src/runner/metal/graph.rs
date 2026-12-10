@@ -8,7 +8,6 @@ use std::cell::{Cell, RefCell};
 
 use metal::*;
 
-use yscv_kernels::KernelError;
 use yscv_kernels::metal_backend::mpsgraph::{
     Conv2dDesc, MpsGraph, MpsGraphExecutable, MpsGraphTensorRef, Pool2dDesc, PreparedInputs,
 };
@@ -741,7 +740,7 @@ fn build_graph_node(
     shapes: &FxHashMap<String, Vec<usize>>,
     model: &OnnxExecutable,
     const_values: &FxHashMap<String, Vec<f32>>,
-) -> Result<Option<Vec<(String, MpsGraphTensorRef, Vec<usize>)>>, KernelError> {
+) -> Result<Option<Vec<(String, MpsGraphTensorRef, Vec<usize>)>>, OnnxError> {
     // Helper: return Ok(None) when an input tensor is not found (unsupported path)
     macro_rules! try_get {
         ($name:expr) => {
@@ -1017,24 +1016,24 @@ fn build_graph_node(
             let in_shape = get_shape(&node.inputs[0]);
 
             // For Flatten, compute shape from axis
-            let target = if node.op_type == "Flatten" {
-                let axis = get_attr_int(node, Attr::Axis).unwrap_or(1) as usize;
-                let before: usize = in_shape.iter().take(axis).product();
-                let after: usize = in_shape.iter().skip(axis).product();
-                vec![before as i64, after as i64]
+            if node.op_type == "Flatten" {
+                let out_shape = super::super::reshape::flatten_shape(node, &in_shape)?.to_vec();
+                let shape_i64: Vec<i64> = out_shape.iter().map(|&d| d as i64).collect();
+                let out = graph.reshape(input, &shape_i64)?;
+                return Ok(Some(vec![(node.outputs[0].clone(), out, out_shape)]));
+            }
+
+            // Reshape: read target shape from the shape initializer
+            if node.inputs.len() < 2 || node.inputs[1].is_empty() {
+                return Ok(None);
+            }
+            let shape_name = &node.inputs[1];
+            let target: Vec<i64> = if let Some(shape_tensor) = model.initializers.get(shape_name) {
+                shape_tensor.data().iter().map(|&v| v as i64).collect()
+            } else if let Some(cv) = const_values.get(shape_name) {
+                cv.iter().map(|&v| v as i64).collect()
             } else {
-                // Reshape: read target shape from the shape initializer
-                if node.inputs.len() < 2 || node.inputs[1].is_empty() {
-                    return Ok(None);
-                }
-                let shape_name = &node.inputs[1];
-                if let Some(shape_tensor) = model.initializers.get(shape_name) {
-                    shape_tensor.data().iter().map(|&v| v as i64).collect()
-                } else if let Some(cv) = const_values.get(shape_name) {
-                    cv.iter().map(|&v| v as i64).collect()
-                } else {
-                    return Ok(None); // Dynamic shape not supported
-                }
+                return Ok(None); // Dynamic shape not supported
             };
 
             // Resolve -1 and 0 in target shape
@@ -1255,7 +1254,6 @@ fn build_graph_node(
         "Slice" => {
             let input = try_get!(&node.inputs[0]);
             let in_shape = get_shape(&node.inputs[0]);
-            let rank = in_shape.len();
 
             // Read starts, ends, axes, steps from initializers or const_values
             let read_i64 = |idx: usize| -> Option<Vec<i64>> {
@@ -1272,62 +1270,35 @@ fn build_graph_node(
                 }
             };
 
-            let starts_raw = match read_i64(1) {
-                Some(v) => v,
-                None => return Ok(None),
+            let (Some(starts), Some(ends)) = (read_i64(1), read_i64(2)) else {
+                return Ok(None);
             };
-            let ends_raw = match read_i64(2) {
-                Some(v) => v,
-                None => return Ok(None),
-            };
-            let axes_raw = read_i64(3);
-            let steps_raw = read_i64(4);
-
-            let axes: Vec<usize> = if let Some(a) = axes_raw {
-                a.iter()
-                    .map(|&v| {
-                        if v < 0 {
-                            (rank as i64 + v) as usize
-                        } else {
-                            v as usize
-                        }
-                    })
-                    .collect()
-            } else {
-                (0..starts_raw.len()).collect()
-            };
-
-            let mut starts = vec![0i64; rank];
-            let mut ends: Vec<i64> = in_shape.iter().map(|&d| d as i64).collect();
-            let mut steps = vec![1i64; rank];
-
-            for (i, &ax) in axes.iter().enumerate() {
-                starts[ax] = starts_raw[i];
-                ends[ax] = ends_raw[i];
-                if let Some(ref st) = steps_raw {
-                    steps[ax] = st[i];
-                }
+            let axes = read_i64(3);
+            let steps = read_i64(4);
+            if [(3, &axes), (4, &steps)].iter().any(|&(i, values)| {
+                values.is_none() && node.inputs.get(i).is_some_and(|s| !s.is_empty())
+            }) {
+                return Ok(None);
             }
-
-            // Normalize negative indices and clamp
-            for d in 0..rank {
-                let dim = in_shape[d] as i64;
-                if starts[d] < 0 {
-                    starts[d] += dim;
-                }
-                if ends[d] < 0 {
-                    ends[d] += dim;
-                }
-                starts[d] = starts[d].max(0).min(dim);
-                ends[d] = ends[d].max(0).min(dim);
+            let bounds = super::super::reshape::slice_bounds(
+                &in_shape,
+                &starts,
+                &ends,
+                axes.as_deref(),
+                steps.as_deref(),
+            )?;
+            if bounds.shape.contains(&0) || bounds.steps.iter().any(|&s| s < 0) {
+                return Ok(None);
             }
-
-            let out_shape: Vec<usize> = (0..rank)
-                .map(|d| ((ends[d] - starts[d]) as f64 / steps[d] as f64).ceil() as usize)
+            let ends: Vec<i64> = bounds
+                .starts
+                .iter()
+                .zip(&bounds.shape)
+                .zip(&bounds.steps)
+                .map(|((&start, &len), &step)| start + (len as i64 - 1) * step + 1)
                 .collect();
-
-            let out = graph.slice(input, &starts, &ends, &steps)?;
-            Ok(Some(vec![(node.outputs[0].clone(), out, out_shape)]))
+            let out = graph.slice(input, &bounds.starts, &ends, &bounds.steps)?;
+            Ok(Some(vec![(node.outputs[0].clone(), out, bounds.shape)]))
         }
 
         "Cast" => {
@@ -1439,37 +1410,24 @@ fn build_graph_node(
             let input = try_get!(&node.inputs[0]);
             let in_shape = get_shape(&node.inputs[0]);
 
-            // Read target shape from second input (initializer or const_values)
-            let target_shape: Vec<usize> = if let Some(t) = model.initializers.get(&node.inputs[1])
-            {
-                t.data().iter().map(|&v| v as usize).collect()
+            let target = if let Some(t) = model.initializers.get(&node.inputs[1]) {
+                t.try_data()?
             } else if let Some(cv) = const_values.get(&node.inputs[1]) {
-                cv.iter().map(|&v| v as usize).collect()
+                cv.as_slice()
             } else {
-                // No static target shape available — pass through
-                return Ok(Some(vec![(node.outputs[0].clone(), input, in_shape)]));
+                return Ok(None);
             };
-
-            // Compute broadcast output shape (NumPy-style)
-            let ndim = in_shape.len().max(target_shape.len());
-            let mut out_shape = vec![1usize; ndim];
-            for i in 0..ndim {
-                let a = if i < ndim - in_shape.len() {
-                    1
-                } else {
-                    in_shape[i - (ndim - in_shape.len())]
-                };
-                let b = if i < ndim - target_shape.len() {
-                    1
-                } else {
-                    target_shape[i - (ndim - target_shape.len())]
-                };
-                out_shape[i] = a.max(b);
+            let out_shape = super::super::reshape::expand_shape(&in_shape, target)?;
+            if out_shape.contains(&0) {
+                return Ok(None);
             }
-
-            // Use MPSGraph broadcast: reshape input to match ndim, then broadcast via mul with ones
-            let shape_i64: Vec<i64> = out_shape.iter().map(|&d| d as i64).collect();
-            let ones_data: Vec<u16> = vec![f32_to_f16_bits(1.0); out_shape.iter().product()];
+            let size = out_shape
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .ok_or_else(|| yscv_tensor::TensorError::SizeOverflow {
+                    shape: out_shape.clone(),
+                })?;
+            let ones_data = vec![f32_to_f16_bits(1.0); size];
             let ones = graph.constant_f16(&ones_data, &out_shape)?;
             let out = graph.mul(input, ones);
             Ok(Some(vec![(node.outputs[0].clone(), out, out_shape)]))

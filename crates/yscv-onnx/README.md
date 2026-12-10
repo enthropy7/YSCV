@@ -23,6 +23,8 @@ let outputs = runner.run(&[("images", &input)])?;
 ## Capabilities
 
 - **ONNX rounding**. `Round` rounds halfway values to the nearest even integer.
+- `Slice` supports negative strides, `Flatten` accepts negative axes, and `Expand` preserves zero-length broadcast dimensions. `TopK` keeps values and indices in tensor order along any axis. `ArgMax` and `ArgMin` honor `select_last_index` when extrema tie.
+- MPSGraph requires static `Slice` and `Expand` arguments and nonempty outputs for both operators. Use the CPU or wgpu runner for reverse slices or empty outputs.
   Signed INT8 `QuantizeLinear` rounds `x / scale` before adding the zero point.
 - **Inference API variants**:
   - `run_onnx_model` (owned `FxHashMap<String, Tensor>`)

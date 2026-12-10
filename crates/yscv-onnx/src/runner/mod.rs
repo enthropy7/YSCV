@@ -16,6 +16,14 @@ use crate::loader::{OnnxAttribute, OnnxNode};
 pub(crate) use crate::plan::OnnxExecutable;
 pub(crate) use crate::plan::{ConvWeightLayout, NodeKind};
 
+fn normalize_axis(axis: i64, rank: usize, op: &'static str) -> Result<usize, OnnxError> {
+    let normalized = if axis < 0 { rank as i64 + axis } else { axis };
+    if normalized < 0 || normalized >= rank as i64 {
+        return Err(OnnxError::AxisOutOfRange { op, axis, rank });
+    }
+    Ok(normalized as usize)
+}
+
 mod compare;
 pub(crate) mod conv;
 mod elementwise;

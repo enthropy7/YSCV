@@ -2584,12 +2584,9 @@ fn get_reshape_shape(
     gc: &mut GpuCache,
     in_shape: &[usize],
     total: usize,
-) -> Result<Vec<usize>, yscv_kernels::KernelError> {
+) -> Result<Vec<usize>, OnnxError> {
     if node.op_type == "Flatten" {
-        let axis = get_attr_int(node, Attr::Axis).unwrap_or(1) as usize;
-        let d0: usize = in_shape[..axis].iter().product();
-        let d1: usize = in_shape[axis..].iter().product();
-        return Ok(vec![d0, d1]);
+        return Ok(super::reshape::flatten_shape(node, in_shape)?.to_vec());
     }
 
     // Get shape tensor data — might need to download from GPU
@@ -2751,89 +2748,38 @@ fn exec_slice_gpu(
     gc: &mut GpuCache,
 ) -> Result<(), OnnxError> {
     let name = &node.inputs[0];
-    if !gc.contains_key(name.as_str()) {
-        return super::reshape::exec_slice(node, env);
-    }
-
-    // Read slice parameters from CPU env (starts, ends, axes, steps are small tensors)
-    let starts_t = get_small_i64_vec(gpu, &node.inputs[1], env, gc)?;
-    let ends_t = get_small_i64_vec(gpu, &node.inputs[2], env, gc)?;
-    let axes_v = if node.inputs.len() > 3 && !node.inputs[3].is_empty() {
-        Some(get_small_i64_vec(gpu, &node.inputs[3], env, gc)?)
-    } else {
-        None
-    };
-    let steps_v = if node.inputs.len() > 4 && !node.inputs[4].is_empty() {
-        Some(get_small_i64_vec(gpu, &node.inputs[4], env, gc)?)
-    } else {
-        None
-    };
-
-    // Check all steps are 1 (we only handle step=1 on GPU)
-    if let Some(ref sv) = steps_v
-        && sv.iter().any(|&s| s != 1)
+    if !gc
+        .get(name.as_str())
+        .is_some_and(|gt| (1..=6).contains(&gt.buf.shape().len()))
     {
         inputs_to_cpu(gpu, node, env, gc)?;
         return super::reshape::exec_slice(node, env);
     }
 
+    for param in node.inputs.iter().skip(1).filter(|name| !name.is_empty()) {
+        to_cpu(gpu, param, env, gc)?;
+    }
+
     let gt = gc.get(name.as_str()).unwrap();
     let shape = gt.buf.shape();
-    let rank = shape.len();
-    let is_nhwc = gt.nhwc && rank == 4;
-
-    let mut starts = vec![0i64; rank];
-    let mut ends: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-
-    let axes: Vec<usize> = if let Some(av) = axes_v {
-        av.iter()
-            .map(|&v| {
-                if v < 0 {
-                    (rank as i64 + v) as usize
-                } else {
-                    v as usize
-                }
-            })
-            .collect()
-    } else {
-        (0..starts_t.len()).collect()
-    };
-
-    for (i, &ax) in axes.iter().enumerate() {
-        // For NHWC 4D, remap axis from NCHW space
-        let actual_ax = if is_nhwc {
-            match ax {
-                0 => 0,
-                1 => 3,
-                2 => 1,
-                3 => 2,
-                a => a,
-            }
-        } else {
-            ax
-        };
-        starts[actual_ax] = starts_t[i];
-        ends[actual_ax] = ends_t[i];
+    let is_nhwc = gt.nhwc && shape.len() == 4;
+    let logical_shape = is_nhwc.then(|| [shape[0], shape[3], shape[1], shape[2]]);
+    let bounds = super::reshape::slice_bounds_for_node(
+        node,
+        env,
+        logical_shape.as_ref().map_or(shape, |s| s.as_slice()),
+    )?;
+    if bounds.shape.contains(&0) || bounds.steps.iter().any(|&s| s != 1) || gt.f16_io {
+        inputs_to_cpu(gpu, node, env, gc)?;
+        return super::reshape::exec_slice(node, env);
     }
 
-    // Normalize and clamp
-    let actual_shape = gt.buf.shape();
-    for d in 0..rank {
-        let dim = actual_shape[d] as i64;
-        if starts[d] < 0 {
-            starts[d] += dim;
-        }
-        if ends[d] < 0 {
-            ends[d] += dim;
-        }
-        starts[d] = starts[d].max(0).min(dim);
-        ends[d] = ends[d].max(0).min(dim);
+    let mut starts_usize: Vec<usize> = bounds.starts.into_iter().map(|s| s as usize).collect();
+    let mut out_shape = bounds.shape;
+    if is_nhwc {
+        starts_usize[1..].rotate_left(1);
+        out_shape[1..].rotate_left(1);
     }
-
-    let out_shape: Vec<usize> = (0..rank)
-        .map(|d| (ends[d] - starts[d]).max(0) as usize)
-        .collect();
-    let starts_usize: Vec<usize> = starts.iter().map(|&s| s as usize).collect();
 
     let out = gpu.slice_on_device(&gt.buf, &starts_usize, &out_shape);
     gc.insert(
@@ -2845,23 +2791,6 @@ fn exec_slice_gpu(
         },
     );
     Ok(())
-}
-
-/// Read a small tensor as Vec<i64> — from env or by downloading from GPU.
-fn get_small_i64_vec(
-    gpu: &GpuBackend,
-    name: &str,
-    env: &TensorEnv,
-    gc: &GpuCache,
-) -> Result<Vec<i64>, yscv_kernels::KernelError> {
-    if let Some(t) = env.get(name) {
-        return Ok(t.data().iter().map(|&v| v as i64).collect());
-    }
-    if let Some(gt) = gc.get(name) {
-        let t = gpu.download(&gt.buf)?;
-        return Ok(t.data().iter().map(|&v| v as i64).collect());
-    }
-    Ok(vec![])
 }
 
 // ── GPU-aware ConstantOfShape ────────────────────────────────────
@@ -2907,32 +2836,33 @@ fn exec_expand_gpu(
     let data_name = &node.inputs[0];
     let shape_name = &node.inputs[1];
 
-    // If data is on GPU, use broadcast_binary (multiply by 1) to expand
-    if gc.contains_key(data_name.as_str()) {
-        let target_shape: Vec<usize> = if let Some(t) = env.get(shape_name) {
-            t.data().iter().map(|&v| v as usize).collect()
+    if let Some(gt) = gc
+        .get(data_name.as_str())
+        .filter(|gt| !gt.nhwc && !gt.f16_io)
+    {
+        let target = if let Some(t) = env.get(shape_name) {
+            t.clone()
         } else if let Some(gt) = gc.get(shape_name) {
-            let t = gpu.download(&gt.buf)?;
-            t.data().iter().map(|&v| v as usize).collect()
+            gpu.download(&gt.buf)?
         } else {
             inputs_to_cpu(gpu, node, env, gc)?;
             return super::reshape::exec_expand(node, env);
         };
 
-        // Create a scalar 1.0 buffer and use broadcast_binary mul
-        let ones_t = Tensor::from_vec(
-            target_shape.clone(),
-            vec![1.0f32; target_shape.iter().product()],
-        )?;
-        let ones_buf = gpu.upload(&ones_t);
-        let data_buf = &gc.get(data_name.as_str()).unwrap().buf;
-        let nhwc = gc.get(data_name.as_str()).unwrap().nhwc;
-        let out = gpu.broadcast_binary_on_device(data_buf, &ones_buf, 2); // mul by 1
+        let target = target.try_data()?;
+        let out_shape = super::reshape::expand_shape(gt.buf.shape(), target)?;
+        if !(1..=6).contains(&out_shape.len()) || out_shape.contains(&0) {
+            inputs_to_cpu(gpu, node, env, gc)?;
+            return super::reshape::exec_expand(node, env);
+        }
+        let broadcast_shape = target.iter().map(|&v| v as usize).collect::<Vec<_>>();
+        let ones_buf = gpu.upload(&Tensor::filled(broadcast_shape, 1.0)?);
+        let out = gpu.broadcast_binary_on_device(&gt.buf, &ones_buf, 2); // mul by 1
         gc.insert(
             node.outputs[0].clone(),
             GpuTensor {
                 buf: out,
-                nhwc,
+                nhwc: false,
                 f16_io: false,
             },
         );
@@ -2940,5 +2870,56 @@ fn exec_expand_gpu(
     } else {
         inputs_to_cpu(gpu, node, env, gc)?;
         super::reshape::exec_expand(node, env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::tensor_env::ConstEvalTables;
+
+    #[test]
+    #[ignore = "requires a wgpu device"]
+    fn gpu_slice_and_expand_preserve_logical_axes() {
+        let gpu = GpuBackend::new().unwrap();
+        eprintln!("wgpu adapter: {}", gpu.adapter_name());
+        let tables = ConstEvalTables::default();
+        let mut env = TensorEnv::for_const_eval(&tables);
+        let mut gc = GpuCache::default();
+        let input = Tensor::from_vec(vec![1, 1, 3, 2], vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]).unwrap();
+        gc.insert(
+            "x".into(),
+            GpuTensor {
+                buf: gpu.upload(&input),
+                nhwc: true,
+                f16_io: false,
+            },
+        );
+        env.insert("starts".into(), Tensor::from_slice(&[1.0]));
+        env.insert("ends".into(), Tensor::from_slice(&[3.0]));
+        env.insert("axes".into(), Tensor::from_slice(&[-1.0]));
+        let slice = OnnxNode {
+            op_type: crate::OnnxOp::Slice,
+            name: "slice".into(),
+            inputs: ["x", "starts", "ends", "axes"].map(String::from).to_vec(),
+            outputs: vec!["sliced".into()],
+            attributes: FxHashMap::default(),
+        };
+        exec_slice_gpu(&gpu, &slice, &mut env, &mut gc).unwrap();
+        assert!(gc["sliced"].nhwc);
+        assert_eq!(gc["sliced"].buf.shape(), &[1, 1, 2, 2]);
+
+        env.insert("shape".into(), Tensor::from_slice(&[1.0, 2.0, 2.0, 2.0]));
+        let expand = OnnxNode {
+            op_type: crate::OnnxOp::Expand,
+            name: "expand".into(),
+            inputs: vec!["sliced".into(), "shape".into()],
+            outputs: vec!["y".into()],
+            attributes: FxHashMap::default(),
+        };
+        exec_expand_gpu(&gpu, &expand, &mut env, &mut gc).unwrap();
+        let out = env.get("y").unwrap();
+        assert_eq!(out.shape(), &[1, 2, 2, 2]);
+        assert_eq!(out.data(), &[2.0, 3.0, 2.0, 3.0, 5.0, 6.0, 5.0, 6.0]);
     }
 }

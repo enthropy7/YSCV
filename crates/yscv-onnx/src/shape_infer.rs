@@ -542,7 +542,12 @@ fn infer_flatten(shapes: &ShapeMap, node: &OnnxNode) -> Result<Vec<TensorShape>,
         .ok_or_else(|| ShapeError::MissingInputShape {
             name: input_name.clone(),
         })?;
-    let axis = normalize_axis(int_attr(node, Attr::Axis).unwrap_or(1), input.rank())?;
+    let axis = int_attr(node, Attr::Axis).unwrap_or(1);
+    let axis = if axis == input.rank() as i64 {
+        input.rank()
+    } else {
+        normalize_axis(axis, input.rank())?
+    };
     let left = product_dims(&input.dims[..axis]);
     let right = product_dims(&input.dims[axis..]);
     Ok(vec![TensorShape {

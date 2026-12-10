@@ -208,74 +208,46 @@ pub(super) fn compute_strides(shape: &[usize]) -> Vec<usize> {
 }
 
 pub(super) fn exec_argmax(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
-    let input = get_tensor(env, &node.name, &node.inputs[0])?;
-    let axis = get_attr_int(node, Attr::Axis).unwrap_or(0);
-    let keepdims = get_attr_int(node, Attr::KeepDims).unwrap_or(1) != 0;
-    let shape = input.shape();
-    let rank = shape.len() as i64;
-    let ax = if axis < 0 {
-        (rank + axis) as usize
-    } else {
-        axis as usize
-    };
-    let data = input.data();
-
-    let outer: usize = shape[..ax].iter().product();
-    let dim = shape[ax];
-    let inner: usize = shape[ax + 1..].iter().product();
-
-    let mut result = Vec::with_capacity(outer * inner);
-    for o in 0..outer {
-        for i in 0..inner {
-            let mut best_idx = 0usize;
-            let mut best_val = f32::NEG_INFINITY;
-            for d in 0..dim {
-                let v = data[(o * dim + d) * inner + i];
-                if v > best_val {
-                    best_val = v;
-                    best_idx = d;
-                }
-            }
-            result.push(best_idx as f32);
-        }
-    }
-
-    let mut out_shape: Vec<usize> = shape.to_vec();
-    if keepdims {
-        out_shape[ax] = 1;
-    } else {
-        out_shape.remove(ax);
-    }
-    let t = Tensor::from_vec(out_shape, result)?;
-    env.insert(node.outputs[0].clone(), t);
-    Ok(())
+    exec_arg_extreme(node, env, "ArgMax", f32::NEG_INFINITY, |v, best| v > best)
 }
 
 pub(super) fn exec_argmin(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
+    exec_arg_extreme(node, env, "ArgMin", f32::INFINITY, |v, best| v < best)
+}
+
+fn exec_arg_extreme(
+    node: &OnnxNode,
+    env: &mut TensorEnv,
+    op: &'static str,
+    initial: f32,
+    better: impl Fn(f32, f32) -> bool,
+) -> Result<(), OnnxError> {
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
     let axis = get_attr_int(node, Attr::Axis).unwrap_or(0);
     let keepdims = get_attr_int(node, Attr::KeepDims).unwrap_or(1) != 0;
+    let select_last = get_attr_int(node, Attr::SelectLastIndex).unwrap_or(0) != 0;
     let shape = input.shape();
-    let rank = shape.len() as i64;
-    let ax = if axis < 0 {
-        (rank + axis) as usize
-    } else {
-        axis as usize
-    };
-    let data = input.data();
-
-    let outer: usize = shape[..ax].iter().product();
+    let ax = normalize_axis(axis, shape.len(), op)?;
     let dim = shape[ax];
+    if dim == 0 {
+        return Err(OnnxError::InvalidOpInput {
+            op,
+            input: "data",
+            reason: "has no elements on the reduction axis",
+        });
+    }
+    let data = input.try_data()?;
+    let outer: usize = shape[..ax].iter().product();
     let inner: usize = shape[ax + 1..].iter().product();
 
     let mut result = Vec::with_capacity(outer * inner);
     for o in 0..outer {
         for i in 0..inner {
             let mut best_idx = 0usize;
-            let mut best_val = f32::INFINITY;
+            let mut best_val = initial;
             for d in 0..dim {
                 let v = data[(o * dim + d) * inner + i];
-                if v < best_val {
+                if better(v, best_val) || (select_last && v == best_val) {
                     best_val = v;
                     best_idx = d;
                 }
@@ -298,38 +270,48 @@ pub(super) fn exec_argmin(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), On
 pub(super) fn exec_topk(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
     let k_tensor = get_tensor(env, &node.name, &node.inputs[1])?;
-    let k = k_tensor.data()[0] as usize;
     let axis = get_attr_int(node, Attr::Axis).unwrap_or(-1);
     let largest = get_attr_int(node, Attr::Largest).unwrap_or(1) != 0;
     let shape = input.shape();
-    let rank = shape.len() as i64;
-    let ax = if axis < 0 {
-        (rank + axis) as usize
-    } else {
-        axis as usize
-    };
-    let data = input.data();
-
-    let outer: usize = shape[..ax].iter().product();
+    let ax = normalize_axis(axis, shape.len(), "TopK")?;
     let dim = shape[ax];
+    let invalid_k = || OnnxError::InvalidOpInput {
+        op: "TopK",
+        input: "k",
+        reason: "must contain one positive integer no larger than the axis dimension",
+    };
+    let &[k_raw] = k_tensor.try_data()? else {
+        return Err(invalid_k());
+    };
+    let k = k_raw as usize;
+    if k_raw.fract() != 0.0 || k == 0 || k > dim {
+        return Err(invalid_k());
+    }
+    let data = input.try_data()?;
+    let outer: usize = shape[..ax].iter().product();
     let inner: usize = shape[ax + 1..].iter().product();
 
-    let mut values = Vec::with_capacity(outer * k * inner);
-    let mut indices = Vec::with_capacity(outer * k * inner);
+    let mut values = vec![0.0; outer * k * inner];
+    let mut indices = vec![0.0; values.len()];
 
     for o in 0..outer {
         for i in 0..inner {
             let mut pairs: Vec<(f32, usize)> = (0..dim)
                 .map(|d| (data[(o * dim + d) * inner + i], d))
                 .collect();
-            if largest {
-                pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            } else {
-                pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            }
-            for pair in pairs.iter().take(k) {
-                values.push(pair.0);
-                indices.push(pair.1 as f32);
+            pairs.sort_by(|a, b| {
+                if a.0 == b.0 {
+                    std::cmp::Ordering::Equal // Stable sort preserves the lower index.
+                } else if largest {
+                    b.0.total_cmp(&a.0)
+                } else {
+                    a.0.total_cmp(&b.0)
+                }
+            });
+            for (position, &(value, index)) in pairs.iter().take(k).enumerate() {
+                let offset = (o * k + position) * inner + i;
+                values[offset] = value;
+                indices[offset] = index as f32;
             }
         }
     }

@@ -195,6 +195,64 @@ fn onnx_topk_basic() {
 }
 
 #[test]
+fn onnx_topk_interleaves_values_and_indices_along_axis_zero() {
+    let node = onnx::NodeProto {
+        op_type: Some("TopK".into()),
+        name: Some("topk".into()),
+        input: vec!["x".into(), "k".into()],
+        output: vec!["values".into(), "indices".into()],
+        attribute: vec![make_int_attr("axis", 0)],
+        ..Default::default()
+    };
+    let bytes = build_minimal_onnx_model(
+        vec![node],
+        vec![],
+        vec!["x", "k"],
+        vec!["values", "indices"],
+    );
+    let model = OnnxLoader::from_bytes(&bytes).build().unwrap();
+    let result = run_onnx_model(
+        &model,
+        [
+            (
+                "x".to_string(),
+                Tensor::from_vec(vec![3, 2], vec![5.0, 1.0, 4.0, 9.0, 4.0, 8.0]).unwrap(),
+            ),
+            (
+                "k".to_string(),
+                Tensor::from_vec(vec![1], vec![2.0]).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .unwrap();
+    assert_eq!(result["values"].shape(), &[2, 2]);
+    assert_eq!(result["indices"].shape(), &[2, 2]);
+    assert_eq!(result["values"].data(), &[5.0, 9.0, 4.0, 8.0]);
+    assert_eq!(result["indices"].data(), &[0.0, 1.0, 1.0, 2.0]);
+}
+
+#[test]
+fn onnx_arg_extrema_select_last_index() {
+    for (op, sign) in [("ArgMax", 1.0), ("ArgMin", -1.0)] {
+        let input = Tensor::from_vec(vec![1, 3], vec![3.0 * sign, 0.0, 3.0 * sign]).unwrap();
+        let out = run_single_op(
+            op,
+            vec![("x", input)],
+            vec![],
+            vec![
+                make_int_attr("axis", -1),
+                make_int_attr("select_last_index", 1),
+            ],
+            vec!["x"],
+            "y",
+        );
+        assert_eq!(out.data(), &[2.0]);
+    }
+}
+
+#[test]
 fn onnx_range() {
     let out = run_single_op(
         "Range",
