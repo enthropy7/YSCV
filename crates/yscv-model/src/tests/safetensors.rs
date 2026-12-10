@@ -73,6 +73,21 @@ fn test_parse_safetensors_header() {
 }
 
 #[test]
+fn load_rejects_overflowing_tensor_sizes() -> Result<(), ModelError> {
+    for shape in [&[usize::MAX, 2][..], &[usize::MAX / 4 + 1][..]] {
+        let bytes = build_safetensors(&[("w", "F32", shape, &[])]);
+        let file = SafeTensorFile::from_bytes(&bytes)?;
+        assert!(matches!(
+            file.load_tensor("w"),
+            Err(ModelError::Tensor(
+                yscv_tensor::TensorError::SizeOverflow { .. }
+            ))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn test_load_f32_tensor() {
     let expected: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     let raw: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();

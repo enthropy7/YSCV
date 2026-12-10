@@ -52,6 +52,9 @@ ResNet18 / ResNet34 / ResNet50 / ResNet101, VGG16 / VGG19, MobileNetV2, Efficien
 - Built-in: CIFAR-10, ImageNet, COCO
 - Augmentation: random crop, flip, color jitter, normalize
 
+The SafeTensors loader checks header lengths, tensor dimensions, and data
+offsets against the platform's addressable size.
+
 ## Tests
 
 365 tests covering layer correctness, training convergence, serialization.

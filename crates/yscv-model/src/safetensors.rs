@@ -11,7 +11,7 @@ use crate::ModelError;
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
-use yscv_tensor::Tensor;
+use yscv_tensor::{Tensor, TensorError};
 
 // ── Public types ────────────────────────────────────────────────────
 
@@ -95,11 +95,15 @@ impl SafeTensorFile {
 
         let header_len = u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]) as usize;
-
-        // Saturates past any real buffer length, so an overflowing header
-        // length is reported as truncation.
-        let header_end = 8usize.saturating_add(header_len);
+        ]);
+        let header_end = usize::try_from(header_len)
+            .ok()
+            .and_then(|len| len.checked_add(8))
+            .ok_or(ModelError::Truncated {
+                what: "safetensors header",
+                needed: usize::MAX,
+                len: bytes.len(),
+            })?;
 
         if bytes.len() < header_end {
             return Err(ModelError::Truncated {
@@ -149,7 +153,7 @@ impl SafeTensorFile {
                 .iter()
                 .map(|v| {
                     v.as_u64()
-                        .map(|n| n as usize)
+                        .and_then(|n| usize::try_from(n).ok())
                         .ok_or_else(|| ModelError::InvalidTensorHeader {
                             tensor: name.clone(),
                             field: "shape",
@@ -174,16 +178,18 @@ impl SafeTensorFile {
 
             let start = offsets_arr[0]
                 .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| ModelError::InvalidTensorHeader {
                     tensor: name.clone(),
                     field: "data_offsets",
-                })? as usize;
+                })?;
             let end = offsets_arr[1]
                 .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| ModelError::InvalidTensorHeader {
                     tensor: name.clone(),
                     field: "data_offsets",
-                })? as usize;
+                })?;
 
             tensors.insert(
                 name.clone(),
@@ -234,8 +240,15 @@ impl SafeTensorFile {
 
         let raw = &self.data[start..end];
         let elem_size = info.dtype.element_size();
-        let expected_elements: usize = info.shape.iter().copied().product();
-        let expected_bytes = expected_elements * elem_size;
+        let expected_bytes = info
+            .shape
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .and_then(|elements| elements.checked_mul(elem_size))
+            .ok_or_else(|| TensorError::SizeOverflow {
+                shape: info.shape.clone(),
+            })?;
 
         if raw.len() != expected_bytes {
             return Err(ModelError::TensorByteLenMismatch {
