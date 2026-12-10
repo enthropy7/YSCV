@@ -5,7 +5,7 @@
 //! prediction mode, intra modes, and transform coefficients.
 
 use super::hevc_cabac::{CabacDecoder, ContextModel};
-use super::hevc_decoder::{HevcPps, HevcPredMode, HevcSliceType, HevcSps};
+use super::hevc_decoder::{HevcPps, HevcPredMode, HevcSliceType, HevcSps, HevcTileRect};
 use super::hevc_filter::{SaoCtu, apply_picture_sao, deblock_intra_picture};
 use super::hevc_inter::{HevcMvField, MvFieldView, parse_inter_prediction_view};
 use std::ops::{Index, IndexMut};
@@ -292,9 +292,8 @@ impl<'a> HevcSliceCabacState<'a> {
 // Tile bounds (reference sample clipping at tile boundaries)
 // ---------------------------------------------------------------------------
 
-/// Bounding box of a tile in pixel coordinates, used to gate reference sample
-/// reads at tile boundaries so that intra prediction does not fetch samples
-/// across a tile edge when `loop_filter_across_tiles_enabled` is false.
+/// Bounding box of a tile in pixel coordinates, used to limit intra prediction
+/// to samples in the same tile.
 #[derive(Debug, Clone, Copy)]
 pub struct TileBounds {
     pub col_start: usize,
@@ -594,9 +593,11 @@ fn parse_cbf_chroma(state: &mut HevcSliceCabacState<'_>, trafo_depth: u32) -> bo
     state.cabac.decode_decision(&mut state.contexts[ctx_idx])
 }
 
-/// Decode one independent intra slice with no tiles or entropy synchronization.
+/// Decode one independent intra slice in tile scan order.
 pub(crate) fn decode_intra_ctus(
     data: &[u8],
+    subset_ends: &[usize],
+    tiles: &[HevcTileRect],
     sps: &HevcSps,
     pps: &HevcPps,
     slice_qp: i32,
@@ -610,14 +611,20 @@ pub(crate) fn decode_intra_ctus(
     let width = sps.pic_width as usize;
     let height = sps.pic_height as usize;
     let pixels = width * height;
+    let mut ends = subset_ends
+        .iter()
+        .copied()
+        .chain(std::iter::once(data.len()));
+    let mut end = ends.next()?;
     let mut picture = IntraPicture {
         sps,
         pps,
-        cabac: HevcSliceCabacState::new(data, slice_qp),
+        cabac: HevcSliceCabacState::new(&data[..end], slice_qp),
         planes: [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]],
         modes: vec![1; pixels / 16],
         coding_depths: vec![0; pixels / 16],
         ctu_log2,
+        tile: TileBounds::full(width, height),
         transform_edges: vec![
             0;
             if deblock_offsets.is_some() {
@@ -645,34 +652,84 @@ pub(crate) fn decode_intra_ctus(
     };
     let has_sao = sao_enabled.contains(&true);
     let cols = width.div_ceil(ctu);
-    let mut sao = Vec::with_capacity(if has_sao {
-        cols * height.div_ceil(ctu)
-    } else {
-        0
-    });
-    let mut sao_contexts = [153, 200].map(|init| {
+    let rows = height.div_ceil(ctu);
+    let mut sao = vec![SaoCtu::default(); if has_sao { cols * rows } else { 0 }];
+    let initial_sao_contexts = [153, 200].map(|init| {
         let mut context = ContextModel::new(init);
         context.init(slice_qp, init);
         context
     });
-    for y in (0..height).step_by(ctu) {
-        for x in (0..width).step_by(ctu) {
-            if has_sao {
-                let left = if x != 0 { sao.last() } else { None };
-                let above = y.checked_sub(ctu).and_then(|_| sao.get(sao.len() - cols));
-                let params = SaoCtu::read(
-                    &mut picture.cabac.cabac,
-                    &mut sao_contexts,
-                    sao_enabled,
-                    sps.bit_depth_luma,
-                    left,
-                    above,
-                );
-                sao.push(params);
+    let mut sao_contexts = initial_sao_contexts.clone();
+    let mut wpp_contexts = Vec::new();
+    let mut wpp_sao_contexts = initial_sao_contexts.clone();
+    let mut remaining = cols * rows;
+    let wpp = pps.entropy_coding_sync_enabled;
+    for (tile_index, tile) in tiles.iter().enumerate() {
+        let (left, right) = (tile.col_start as usize, tile.col_end as usize);
+        let (top, bottom) = (tile.row_start as usize, tile.row_end as usize);
+        picture.tile = TileBounds {
+            col_start: left * ctu,
+            col_end: (right * ctu).min(width),
+            row_start: top * ctu,
+            row_end: (bottom * ctu).min(height),
+        };
+        for row in top..bottom {
+            if (row == top && tile_index > 0) || (row > top && wpp) {
+                let start = end;
+                end = ends.next()?;
+                picture.cabac.cabac = CabacDecoder::new(&data[start..end]);
+                picture.luma_qp = slice_qp;
+                if row > top && right - left > 1 {
+                    picture.cabac.restore_contexts(&wpp_contexts);
+                    sao_contexts = wpp_sao_contexts.clone();
+                } else {
+                    picture.cabac.reinit_contexts(slice_qp);
+                    sao_contexts = initial_sao_contexts.clone();
+                }
             }
-            picture.coding_tree(x, y, ctu_log2)?;
-            if picture.cabac.cabac.decode_terminate() != (y + ctu >= height && x + ctu >= width) {
-                return None;
+            for col in left..right {
+                if has_sao {
+                    let index = row * cols + col;
+                    let left_ctu = if col > left { sao.get(index - 1) } else { None };
+                    let above_ctu = if row > top {
+                        sao.get(index - cols)
+                    } else {
+                        None
+                    };
+                    let mut params = SaoCtu::read(
+                        &mut picture.cabac.cabac,
+                        &mut sao_contexts,
+                        sao_enabled,
+                        sps.bit_depth_luma,
+                        left_ctu,
+                        above_ctu,
+                    );
+                    if !pps.loop_filter_across_tiles_enabled {
+                        params.exclude_borders(
+                            col == left,
+                            col + 1 == right,
+                            row == top,
+                            row + 1 == bottom,
+                        );
+                    }
+                    sao[index] = params;
+                }
+                picture.coding_tree(col * ctu, row * ctu, ctu_log2)?;
+                if wpp && col == left + 1 && row + 1 < bottom {
+                    picture.cabac.snapshot_contexts_into(&mut wpp_contexts);
+                    wpp_sao_contexts = sao_contexts.clone();
+                }
+                remaining -= 1;
+                if picture.cabac.cabac.decode_terminate() != (remaining == 0) {
+                    return None;
+                }
+                if remaining > 0
+                    && col + 1 == right
+                    && (wpp || row + 1 == bottom)
+                    && !picture.cabac.cabac.decode_terminate()
+                {
+                    return None;
+                }
             }
         }
     }
@@ -701,6 +758,7 @@ struct IntraPicture<'a> {
     modes: Vec<u8>,
     coding_depths: Vec<u8>,
     ctu_log2: u8,
+    tile: TileBounds,
     transform_edges: Vec<u8>,
     qp_group_log2: u8,
     block_qps: Vec<i8>,
@@ -726,8 +784,8 @@ impl IntraPicture<'_> {
             self.qp_delta_pending = true;
         }
         if log2_size > self.sps.log2_min_cb_size {
-            let left = x > 0 && self.coding_depths[block - 1] > depth;
-            let above = y > 0 && self.coding_depths[block - stride] > depth;
+            let left = x > self.tile.col_start && self.coding_depths[block - 1] > depth;
+            let above = y > self.tile.row_start && self.coding_depths[block - stride] > depth;
             let ctx = CTX_SPLIT_CU_FLAG + usize::from(left) + usize::from(above);
             if x + size > width
                 || y + size > height
@@ -770,7 +828,11 @@ impl IntraPicture<'_> {
             let x = x + index % 2 * step;
             let y = y + index / 2 * step;
             let start = y / 4 * stride + x / 4;
-            let left = if x != 0 { self.modes[start - 1] } else { 1 };
+            let left = if x > self.tile.col_start {
+                self.modes[start - 1]
+            } else {
+                1
+            };
             let above = if !y.is_multiple_of(1 << self.ctu_log2) {
                 self.modes[start - stride]
             } else {
@@ -870,15 +932,19 @@ impl IntraPicture<'_> {
             let size = 1 << (log2_size - 2);
             let start = y / 4 * stride + x / 4;
             // Intra prediction boundaries are also transform boundaries.
-            for block in &mut self.transform_edges[start..start + size] {
-                *block |= 2;
+            if y > self.tile.row_start || self.pps.loop_filter_across_tiles_enabled {
+                for block in &mut self.transform_edges[start..start + size] {
+                    *block |= 2;
+                }
             }
-            for block in self.transform_edges[start..]
-                .iter_mut()
-                .step_by(stride)
-                .take(size)
-            {
-                *block |= 1;
+            if x > self.tile.col_start || self.pps.loop_filter_across_tiles_enabled {
+                for block in self.transform_edges[start..]
+                    .iter_mut()
+                    .step_by(stride)
+                    .take(size)
+                {
+                    *block |= 1;
+                }
             }
         }
         let mode = self.modes[y / 4 * stride + x / 4];
@@ -971,6 +1037,12 @@ impl IntraPicture<'_> {
             mode,
             luma,
             depth,
+            TileBounds {
+                col_start: self.tile.col_start >> shift,
+                col_end: self.tile.col_end >> shift,
+                row_start: self.tile.row_start >> shift,
+                row_end: self.tile.row_end >> shift,
+            },
             self.ctu_log2 - shift as u8,
             self.sps.strong_intra_smoothing_enabled,
         );
@@ -1027,12 +1099,14 @@ fn intra_reference_samples(
     mode: u8,
     luma: bool,
     depth: u8,
+    tile: TileBounds,
     ctu_log2: u8,
     strong_smoothing: bool,
 ) -> IntraReferences {
     let count = size * 2;
-    let height = plane.len() / stride;
-    let corner = match (x != 0, y != 0) {
+    let has_left = x > tile.col_start;
+    let has_top = y > tile.row_start;
+    let corner = match (has_left, has_top) {
         (true, true) => i32::from(plane[(y - 1) * stride + x - 1]),
         (true, false) => i32::from(plane[y * stride + x - 1]),
         (false, true) => i32::from(plane[(y - 1) * stride + x]),
@@ -1040,25 +1114,25 @@ fn intra_reference_samples(
     };
     let mut left = [corner; 65];
     let mut top = [corner; 65];
-    if x > 0 {
+    if has_left {
         // Within a CTU, the most significant changed coordinate determines
         // transform order. A tie favors the vertical coordinate. Across CTUs,
         // left references stop at the current CTU row.
         let span = 1 << x.trailing_zeros().min(u32::from(ctu_log2));
-        let end = (y + count).min(height).min((y | (span - 1)) + 1);
+        let end = (y + count).min(tile.row_end).min((y | (span - 1)) + 1);
         for (sample, row) in left[1..].iter_mut().zip(y..end) {
             *sample = i32::from(plane[row * stride + x - 1]);
         }
         let last = left[end - y];
         left[end - y + 1..=count].fill(last);
     }
-    if y > 0 {
+    if has_top {
         let span = y.trailing_zeros() + 1;
         let end = if span <= u32::from(ctu_log2) {
-            stride.min((x | ((1 << span) - 1)) + 1)
+            tile.col_end.min((x | ((1 << span) - 1)) + 1)
         } else {
             // The previous CTU row is already reconstructed.
-            stride
+            tile.col_end
         };
         let row = (y - 1) * stride;
         let available = (end - x).min(count);

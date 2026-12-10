@@ -4,7 +4,7 @@ use super::super::h264_params::{
 };
 use super::super::hevc_decoder::{
     HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcSps, HevcSpsMetadata, HevcTileRect, HevcWindow,
-    align_hevc_slice_data, parse_hevc_annex_b, parse_hevc_sps_with_window, pps_tile_rects,
+    align_hevc_slice_data, checked_tile_rects, parse_hevc_annex_b, parse_hevc_sps_with_window,
     read_hevc_pps,
 };
 use super::vaapi::{
@@ -702,17 +702,7 @@ impl HevcVaapiDecoder {
         let ctb = 1 << (sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size);
         let (cols, rows) = (sps.pic_width.div_ceil(ctb), sps.pic_height.div_ceil(ctb));
         let tiles = if pps.tiles_enabled {
-            for (count, extent, sizes) in [
-                (pps.num_tile_columns, cols, &pps.tile_col_widths_ctu),
-                (pps.num_tile_rows, rows, &pps.tile_row_heights_ctu),
-            ] {
-                if count > extent
-                    || sizes.iter().copied().map(u64::from).sum::<u64>() >= u64::from(extent)
-                {
-                    return Err(UNSUPPORTED);
-                }
-            }
-            pps_tile_rects(pps, cols, rows)
+            checked_tile_rects(pps, cols, rows).ok_or(UNSUPPORTED)?
         } else {
             Vec::new()
         };

@@ -1146,10 +1146,14 @@ impl SaoOffset {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SaoCtu([SaoOffset; 3]);
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SaoCtu([SaoOffset; 3], [bool; 4]);
 
 impl SaoCtu {
+    pub(crate) fn exclude_borders(&mut self, left: bool, right: bool, top: bool, bottom: bool) {
+        self.1 = [left, right, top, bottom];
+    }
+
     /// Decode the luma and chroma offsets in H.265 7.3.8.3 syntax order.
     pub(crate) fn read(
         cabac: &mut CabacDecoder<'_>,
@@ -1179,7 +1183,7 @@ impl SaoCtu {
             result[1] = cb;
             result[2] = SaoOffset::read(cabac, bit_depth, kind, direction);
         }
-        Self(result)
+        Self(result, [false; 4])
     }
 }
 
@@ -1229,9 +1233,14 @@ pub(crate) fn apply_picture_sao(
                         }
                     }
                     SaoOffset::Edge { offsets, direction } => {
+                        let [left, right, top, bottom] = entry.1;
                         let (a, b): (&[u16], &[u16]) = if direction == 0 {
                             (&current, &current)
-                        } else if y > 0 && y + 1 < height {
+                        } else if y > 0
+                            && y + 1 < height
+                            && !(top && y.is_multiple_of(ctu))
+                            && !(bottom && (y + 1).is_multiple_of(ctu))
+                        {
                             let next = &below[..width];
                             if direction == 3 {
                                 (next, &previous)
@@ -1242,7 +1251,9 @@ pub(crate) fn apply_picture_sao(
                             continue;
                         };
                         let dx = usize::from(direction != 1);
-                        for i in x.max(dx)..end.min(width - dx) {
+                        let start = (x + dx * usize::from(left)).max(dx);
+                        let end = (end - dx * usize::from(right)).min(width - dx);
+                        for i in start..end {
                             let center = i32::from(current[i]);
                             let category =
                                 edge_category(center, i32::from(a[i - dx]), i32::from(b[i + dx]));

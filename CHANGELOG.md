@@ -76,7 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   quantization and reconstruction for 4:2:0 Main and Main 10. The software
   path supports split coding and transform trees, clipped CTUs, directional
   coefficient scans, adaptive quantization groups, and luma and chroma
-  deblocking and SAO. FFmpeg parity tests cover 16×16, 32×32 and 64×64 CTUs.
+  deblocking and SAO. It also handles WPP entry points and uniform or explicit
+  tile grids in single-slice pictures. FFmpeg parity tests cover 16×16, 32×32
+  and 64×64 CTUs.
 - **HEVC VA-API.** Main and Main 10 streams with independent slices and
   explicit short-term references use hardware decoding. The MP4 reader
   presents I/P/B pictures in timestamp order. Weighted prediction, temporal

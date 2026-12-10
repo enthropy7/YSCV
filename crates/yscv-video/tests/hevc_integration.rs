@@ -26,7 +26,7 @@ fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
     // uses CRF 20 with AQ mode 2, and truncates 10-bit YUV to 8 bits for RGB.
     // The variable-block clips use 8×8 minimum CUs and transform hierarchy
     // depth 2. The Main 10 clip also uses 32×32 quantization groups.
-    let cases: [(_, _, _, _, &[u64]); 8] = [
+    let cases: [(_, _, _, _, &[u64]); 10] = [
         ("main_idr_ctu16_62x46.mp4", 62, 46, 8, &[0x511cd7baaddaada3]),
         (
             "main10_idr_ctu16_aq_64x48.mp4",
@@ -80,6 +80,23 @@ fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
             238,
             10,
             &[0xd9f03eb1d73660ea, 0x12a38dff84605a6b, 0x097389c246b7ab6b],
+        ),
+        // libx265 at CRF 20 with three WPP entry points and both filters.
+        (
+            "main10_idr_wpp_318x238.mp4",
+            318,
+            238,
+            10,
+            &[0x8ec4f4591e43f8d5, 0xe471412d2453862f, 0x6f219a15baef40cf],
+        ),
+        // Kvazaar with a single slice, explicit splits at x=384 and y=128,
+        // and filtering disabled across the tile boundaries.
+        (
+            "main_idr_tiles_648x200.mp4",
+            648,
+            200,
+            8,
+            &[0xcb7ca8c946644ff6, 0x0176bdc1ab3611e3, 0xe63873927bda2901],
         ),
     ];
     for (name, width, height, bit_depth, digests) in cases {

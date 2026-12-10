@@ -900,6 +900,19 @@ pub fn pps_tile_rects(pps: &HevcPps, pic_w_ctb: u32, pic_h_ctb: u32) -> Vec<Hevc
     rects
 }
 
+pub(crate) fn checked_tile_rects(pps: &HevcPps, cols: u32, rows: u32) -> Option<Vec<HevcTileRect>> {
+    for (count, extent, sizes) in [
+        (pps.num_tile_columns, cols, &pps.tile_col_widths_ctu),
+        (pps.num_tile_rows, rows, &pps.tile_row_heights_ctu),
+    ] {
+        if count > extent || sizes.iter().copied().map(u64::from).sum::<u64>() >= u64::from(extent)
+        {
+            return None;
+        }
+    }
+    Some(pps_tile_rects(pps, cols, rows))
+}
+
 // ---------------------------------------------------------------------------
 // Full slice header parser
 // ---------------------------------------------------------------------------
@@ -2004,14 +2017,21 @@ impl HevcDecoder {
             || !self.intra_sps_supported
             || meta.transquant_bypass_enabled
             || meta.qp_delta_depth > u32::from(sps.log2_diff_max_min_cb_size)
-            || pps.tiles_enabled
-            || pps.entropy_coding_sync_enabled
+            || (pps.tiles_enabled && pps.entropy_coding_sync_enabled)
             || pps.transform_skip_enabled
         {
             return Ok(None);
         }
 
-        let rbsp = super::h264_params::remove_emulation_prevention(payload);
+        let has_entry_points = pps.tiles_enabled || pps.entropy_coding_sync_enabled;
+        let (rbsp, mapping) = if has_entry_points {
+            super::h264_params::remove_emulation_prevention_with_mapping(payload)
+        } else {
+            (
+                super::h264_params::remove_emulation_prevention(payload),
+                Vec::new(),
+            )
+        };
         let mut reader = BitstreamReader::new(&rbsp);
         if reader.read_bit()? == 0 {
             return Ok(None);
@@ -2063,6 +2083,27 @@ impl HevcDecoder {
         {
             return Ok(None);
         }
+        let ctu = 1 << log2_size;
+        let (cols, rows) = (sps.pic_width.div_ceil(ctu), sps.pic_height.div_ceil(ctu));
+        let mut subset_lengths = Vec::new();
+        if has_entry_points {
+            let count = reader.read_ue()?;
+            let expected = if pps.entropy_coding_sync_enabled {
+                rows
+            } else {
+                pps.num_tile_rows * pps.num_tile_columns
+            } - 1;
+            if count != expected {
+                return Ok(None);
+            }
+            if count != 0 {
+                let bits = read_ue_u8(&mut reader, "HEVC offset_len_minus1", 31)? + 1;
+                subset_lengths.reserve(count as usize);
+                for _ in 0..count {
+                    subset_lengths.push(u64::from(reader.read_bits(bits)?) + 1);
+                }
+            }
+        }
         if extension {
             let count = reader.read_ue()? as usize;
             if count > reader.bits_remaining() / 8 {
@@ -2078,8 +2119,27 @@ impl HevcDecoder {
         let Some(data) = rbsp.get(offset..).filter(|data| data.len() >= 2) else {
             return Ok(None);
         };
+        let mut subsets = Vec::new();
+        if !subset_lengths.is_empty() {
+            let mut raw = mapping[offset] as u64;
+            let mut start = 0;
+            for length in subset_lengths {
+                raw += length;
+                let end = mapping.partition_point(|&index| (index as u64) < raw) - offset;
+                if end - start < 2 || end + 2 > data.len() {
+                    return Ok(None);
+                }
+                subsets.push(end);
+                start = end;
+            }
+        }
+        let Some(tiles) = checked_tile_rects(pps, cols, rows) else {
+            return Ok(None);
+        };
         let Some([luma, cb, cr]) = super::hevc_syntax::decode_intra_ctus(
             data,
+            &subsets,
+            &tiles,
             sps,
             pps,
             qp as i32,
