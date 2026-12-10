@@ -676,6 +676,7 @@ pub(crate) struct HevcInterSlice<'a> {
     pub(crate) amp_enabled: bool,
     pub(crate) merge_region_log2: u8,
     pub(crate) poc: i32,
+    pub(crate) weights: Option<(&'a [super::hevc_decoder::HevcPredictionWeights; 2], [u8; 2])>,
 }
 
 type InterMotion = [Option<HevcMv>; 2];
@@ -1178,8 +1179,6 @@ impl<'a> BasePicture<'a> {
         let depth = self.sps.bit_depth_luma;
         let max_value = (1 << depth) - 1;
         let count = motion.into_iter().flatten().count() as u8;
-        let shift = 14 - depth + count - 1;
-        let rounding = 1 << (shift - 1);
         let mut prediction = [0; 4096];
         for (component, plane) in self.planes.iter_mut().enumerate() {
             let chroma = usize::from(component != 0);
@@ -1188,9 +1187,15 @@ impl<'a> BasePicture<'a> {
             let y = part.y >> chroma;
             let width = part.width >> chroma;
             let height = part.height >> chroma;
+            let denom = inter.weights.map_or(0, |(_, denom)| denom[chroma]);
+            let mut offset = 0i32;
             let prediction = &mut prediction[..width * height];
             prediction.fill(0);
-            for (reference, motion) in [Some(inter.list0), inter.list1].into_iter().zip(motion) {
+            for (list, (reference, motion)) in [Some(inter.list0), inter.list1]
+                .into_iter()
+                .zip(motion)
+                .enumerate()
+            {
                 let Some(motion) = motion else {
                     continue;
                 };
@@ -1200,17 +1205,53 @@ impl<'a> BasePicture<'a> {
                     1 => &reference.cb,
                     _ => &reference.cr,
                 };
-                interpolate_motion_block(
-                    src,
-                    stride,
-                    (x, y),
-                    (width, height),
-                    motion,
-                    component == 0,
-                    depth,
-                    prediction,
-                );
+                let (delta, bias) = inter.weights.map_or((0, 0), |(weights, _)| {
+                    let weights = &weights[list];
+                    if component == 0 {
+                        (weights.delta_luma[0], weights.luma_offset[0])
+                    } else {
+                        (
+                            weights.delta_chroma[0][component - 1],
+                            weights.chroma_offset[0][component - 1],
+                        )
+                    }
+                });
+                let weight = (1 << denom) + i32::from(delta);
+                offset += i32::from(bias);
+                if weight == 1 {
+                    interpolate_motion_block::<false>(
+                        src,
+                        stride,
+                        (x, y),
+                        (width, height),
+                        motion,
+                        component == 0,
+                        depth,
+                        prediction,
+                        weight,
+                    );
+                } else {
+                    interpolate_motion_block::<true>(
+                        src,
+                        stride,
+                        (x, y),
+                        (width, height),
+                        motion,
+                        component == 0,
+                        depth,
+                        prediction,
+                        weight,
+                    );
+                }
             }
+            let shift = 14 - depth + denom;
+            let offset = offset << (depth - 8);
+            let rounding = if count == 1 {
+                (1 << (shift - 1)) + (offset << shift)
+            } else {
+                (offset + 1) << shift
+            };
+            let shift = shift + count - 1;
             for (row, line) in prediction.chunks_exact(width).enumerate() {
                 let start = (y + row) * stride + x;
                 for (dst, &value) in plane[start..start + width].iter_mut().zip(line) {

@@ -45,12 +45,12 @@ adaptive quantization groups, and luma and chroma deblocking and SAO. The
 software decoder reads WPP rows and uniform or explicit tile grids in separate
 streams. The tested streams use flat scaling and have transform skip disabled.
 Software parity tests also cover single-slice P/B pictures with explicit
-short-term references, unweighted prediction, and full-size, rectangular
-and asymmetric inter prediction units. Motion compensation uses quarter-pel
-luma and eighth-pel chroma interpolation. This path accepts the first
-reference in each list and the first spatial merge candidate, with temporal
-MVP disabled. The decoder returns RGB8 with the source bit depth. Other HEVC
-streams still use experimental reconstruction.
+short-term references, weighted luma and chroma prediction, and full-size,
+rectangular and asymmetric inter prediction units. Motion compensation uses
+quarter-pel luma and eighth-pel chroma interpolation. This path accepts the
+first reference in each list and the first spatial merge candidate, with
+temporal MVP disabled. The decoder returns RGB8 with the source bit depth.
+Other HEVC streams still use experimental reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
 references and flat scaling matrices. HEVC Main and Main 10 support I/P/B

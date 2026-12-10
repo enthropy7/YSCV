@@ -305,7 +305,7 @@ const HEVC_LUMA_FILTER: [[i16; 8]; 4] = [
 ];
 
 /// Add one reference prediction at the internal 14-bit precision.
-pub(crate) fn interpolate_motion_block(
+pub(crate) fn interpolate_motion_block<const WEIGHTED: bool>(
     plane: &[u16],
     stride: usize,
     (x, y): (usize, usize),
@@ -314,7 +314,9 @@ pub(crate) fn interpolate_motion_block(
     luma: bool,
     bit_depth: u8,
     output: &mut [i32],
+    weight: i32,
 ) {
+    let weight = if WEIGHTED { weight } else { 1 };
     let bits = if luma { 2 } else { 3 };
     let mask = (1 << bits) - 1;
     let fx = (motion.x & mask) as usize;
@@ -336,14 +338,14 @@ pub(crate) fn interpolate_motion_block(
                 .zip(plane[start..].chunks(stride))
             {
                 for (value, &sample) in dst.iter_mut().zip(src) {
-                    *value += i32::from(sample) << shift;
+                    *value += (i32::from(sample) << shift) * weight;
                 }
             }
         } else {
             for (row, dst) in output.chunks_exact_mut(block_width).enumerate() {
                 let sy = y + row as i32;
                 for (col, value) in dst.iter_mut().enumerate() {
-                    *value += sample(x + col as i32, sy) << shift;
+                    *value += (sample(x + col as i32, sy) << shift) * weight;
                 }
             }
         }
@@ -369,7 +371,7 @@ pub(crate) fn interpolate_motion_block(
                 } else {
                     motion_filter_sum(horizontal, radius, |delta| sample(sx + delta, sy))
                 };
-                *value += sum >> shift;
+                *value += (sum >> shift) * weight;
             }
         }
         return;
@@ -391,7 +393,7 @@ pub(crate) fn interpolate_motion_block(
                 .enumerate()
                 .map(|(k, &weight)| i32::from(weight) * intermediate[(row + k) * block_width + col])
                 .sum();
-            *value += sum >> 6;
+            *value += (sum >> 6) * weight;
         }
     }
 }

@@ -3,9 +3,10 @@ use super::super::h264_params::{
     remove_emulation_prevention, remove_emulation_prevention_with_mapping,
 };
 use super::super::hevc_decoder::{
-    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcShortTermReference, HevcSps, HevcSpsMetadata,
-    HevcTileRect, HevcWindow, align_hevc_slice_data, checked_tile_rects, hevc_poc_for_lsb,
-    parse_hevc_annex_b, parse_hevc_sps_with_window, read_hevc_pps, read_hevc_short_term_refs,
+    HevcNalUnitType, HevcPps, HevcPpsMetadata, HevcPredictionWeights, HevcShortTermReference,
+    HevcSps, HevcSpsMetadata, HevcTileRect, HevcWindow, align_hevc_slice_data, checked_tile_rects,
+    hevc_poc_for_lsb, parse_hevc_annex_b, parse_hevc_sps_with_window, read_hevc_pps,
+    read_hevc_prediction_weights, read_hevc_short_term_refs,
 };
 use super::vaapi::{
     VA_INVALID_ID, VA_PICTURE_PARAMETER_BUFFER, VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10,
@@ -106,50 +107,6 @@ fn hevc_buffers_match_libva_layout() {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct VaPredictionWeights {
-    delta_luma: [i8; MAX_REFERENCES],
-    luma_offset: [i8; MAX_REFERENCES],
-    delta_chroma: [[i8; 2]; MAX_REFERENCES],
-    chroma_offset: [[i8; 2]; MAX_REFERENCES],
-}
-
-impl VaPredictionWeights {
-    fn read(
-        &mut self,
-        reader: &mut BitstreamReader<'_>,
-        count: u8,
-        chroma_denom: u8,
-    ) -> Result<(), VideoError> {
-        let luma_flags = reader.read_bits(count)?;
-        let chroma_flags = reader.read_bits(count)?;
-        for index in 0..usize::from(count) {
-            let mask = 1 << (usize::from(count) - index - 1);
-            if luma_flags & mask != 0 {
-                self.delta_luma[index] =
-                    i8::try_from(reader.read_se()?).map_err(|_| UNSUPPORTED)?;
-                self.luma_offset[index] =
-                    i8::try_from(reader.read_se()?).map_err(|_| UNSUPPORTED)?;
-            }
-            if chroma_flags & mask != 0 {
-                for plane in 0..2 {
-                    let delta = i8::try_from(reader.read_se()?).map_err(|_| UNSUPPORTED)?;
-                    let offset = reader.read_se()?;
-                    if !(-512..=511).contains(&offset) {
-                        return Err(UNSUPPORTED);
-                    }
-                    let weight = (1 << chroma_denom) + i32::from(delta);
-                    self.delta_chroma[index][plane] = delta;
-                    self.chroma_offset[index][plane] =
-                        (offset + 128 - ((128 * weight) >> chroma_denom)).clamp(-128, 127) as i8;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 struct VaSliceParameters {
     size: u32,
     offset: u32,
@@ -168,7 +125,7 @@ struct VaSliceParameters {
     tc_offset_div2: i8,
     luma_weight_denom: u8,
     delta_chroma_weight_denom: i8,
-    weights: [VaPredictionWeights; 2],
+    weights: [HevcPredictionWeights; 2],
     five_minus_max_merge_candidates: u8,
     num_entry_points: u16,
     entry_offset_to_subset: u16,
@@ -435,18 +392,13 @@ fn parse_slice(
         if (slice_type == 1 && pps.weighted_pred_flag)
             || (slice_type == 0 && pps.weighted_bipred_flag)
         {
-            let luma = reader.read_ue()?;
-            let delta = reader.read_se()?;
-            let chroma = i64::from(luma) + i64::from(delta);
-            if luma > 7 || !(0..=7).contains(&chroma) {
-                return Err(UNSUPPORTED);
-            }
-            params.luma_weight_denom = luma as u8;
-            params.delta_chroma_weight_denom = delta as i8;
-            params.weights[0].read(&mut reader, l0 + 1, chroma as u8)?;
-            if slice_type == 0 {
-                params.weights[1].read(&mut reader, l1 + 1, chroma as u8)?;
-            }
+            let (weights, [luma, chroma]) = read_hevc_prediction_weights(
+                &mut reader,
+                [l0 + 1, if slice_type == 0 { l1 + 1 } else { 0 }],
+            )?;
+            params.luma_weight_denom = luma;
+            params.delta_chroma_weight_denom = chroma as i8 - luma as i8;
+            params.weights = weights;
         }
         let merge_candidates = reader.read_ue()?;
         if merge_candidates > 4 {

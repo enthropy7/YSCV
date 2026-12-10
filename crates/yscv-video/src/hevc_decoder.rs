@@ -408,6 +408,65 @@ fn read_se_i8(
     Ok(value as i8)
 }
 
+// Layout shared with the Linux VA-API slice parameter buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HevcPredictionWeights {
+    pub(crate) delta_luma: [i8; 15],
+    pub(crate) luma_offset: [i8; 15],
+    pub(crate) delta_chroma: [[i8; 2]; 15],
+    pub(crate) chroma_offset: [[i8; 2]; 15],
+}
+
+pub(crate) fn read_hevc_prediction_weights(
+    reader: &mut BitstreamReader<'_>,
+    active: [u8; 2],
+) -> Result<([HevcPredictionWeights; 2], [u8; 2]), VideoError> {
+    let luma = read_ue_u8(reader, "HEVC luma weight denominator", 7)?;
+    let chroma = i64::from(luma) + i64::from(reader.read_se()?);
+    if !(0..=7).contains(&chroma) {
+        return Err(VideoError::FieldOutOfRange {
+            field: "HEVC chroma weight denominator",
+            value: chroma,
+        });
+    }
+    let chroma = chroma as u8;
+    let mut weights = [HevcPredictionWeights::default(); 2];
+    for (weights, count) in weights.iter_mut().zip(active) {
+        if count == 0 {
+            continue;
+        }
+        let luma_flags = reader.read_bits(count)?;
+        let chroma_flags = reader.read_bits(count)?;
+        for index in 0..usize::from(count) {
+            let mask = 1 << (usize::from(count) - index - 1);
+            if luma_flags & mask != 0 {
+                weights.delta_luma[index] =
+                    read_se_i8(reader, "HEVC delta luma weight", -128, 127)?;
+                weights.luma_offset[index] =
+                    read_se_i8(reader, "HEVC luma weight offset", -128, 127)?;
+            }
+            if chroma_flags & mask != 0 {
+                for plane in 0..2 {
+                    let delta = read_se_i8(reader, "HEVC delta chroma weight", -128, 127)?;
+                    let offset = reader.read_se()?;
+                    if !(-512..=511).contains(&offset) {
+                        return Err(VideoError::FieldOutOfRange {
+                            field: "HEVC delta chroma weight offset",
+                            value: offset.into(),
+                        });
+                    }
+                    let weight = (1 << chroma) + i32::from(delta);
+                    weights.delta_chroma[index][plane] = delta;
+                    weights.chroma_offset[index][plane] =
+                        (offset + 128 - ((128 * weight) >> chroma)).clamp(-128, 127) as i8;
+                }
+            }
+        }
+    }
+    Ok((weights, [luma, chroma]))
+}
+
 /// Parse HEVC SPS from NAL unit payload (after the 2-byte NAL header).
 pub fn parse_hevc_sps(data: &[u8]) -> Result<HevcSps, VideoError> {
     parse_hevc_sps_with_window(data).map(|(sps, _)| sps)
@@ -2139,11 +2198,9 @@ impl HevcDecoder {
         } else {
             0
         };
+        let weights;
         let inter = if slice_type < 2 {
-            if pps.constrained_intra_pred
-                || (slice_type == 1 && pps.weighted_pred_flag)
-                || (slice_type == 0 && pps.weighted_bipred_flag)
-            {
+            if pps.constrained_intra_pred {
                 return Ok(None);
             }
             let b_slice = slice_type == 0;
@@ -2181,6 +2238,18 @@ impl HevcDecoder {
                 (None, false)
             };
             let cabac_init = pps.cabac_init_present && reader.read_bit()? != 0;
+            let prediction_weights = if (slice_type == 1 && pps.weighted_pred_flag)
+                || (b_slice && pps.weighted_bipred_flag)
+            {
+                let (tables, denom) = read_hevc_prediction_weights(
+                    &mut reader,
+                    [active[0], if b_slice { active[1] } else { 0 }],
+                )?;
+                weights = tables;
+                Some((&weights, denom))
+            } else {
+                None
+            };
             let candidates = 5 - read_ue_u8(&mut reader, "HEVC five_minus_max_num_merge_cand", 4)?;
             Some(super::hevc_syntax::HevcInterSlice {
                 list0,
@@ -2190,6 +2259,7 @@ impl HevcDecoder {
                 active_refs: active,
                 mvd_l1_zero,
                 amp_enabled: self.base_amp_enabled,
+                weights: prediction_weights,
                 merge_region_log2,
                 poc,
             })

@@ -251,6 +251,43 @@ fn software_hevc_inter_gops_match_references() -> Result<(), Box<dyn std::error:
                 0x473c95aaec2879a0,
             ],
         ),
+        // libx265 at CRF 20, fading luma and independently changing chroma.
+        // Both streams use non-default luma and chroma weights. The Main 10
+        // stream has B slices with weights in both L0 and L1.
+        (
+            "main_p_weights_160x96.mp4",
+            160,
+            96,
+            8,
+            [
+                0xa9c3823d2064eb9c,
+                0x02a79d1062ebcb76,
+                0x2730edcf2c6f4f77,
+                0xbe8c079d63e17c67,
+                0x5541990cdd28b486,
+                0x40be19fa81b42692,
+                0x30a58d26216cb015,
+                0x0e353a44ed316401,
+                0x4a9f27ec6252b6e9,
+            ],
+        ),
+        (
+            "main10_pb_weights_160x96.mp4",
+            160,
+            96,
+            10,
+            [
+                0xf84529124d5d44d8,
+                0xb6d8d08520e81664,
+                0x166f1004121d0cd3,
+                0xab5f5ac72c9a307d,
+                0xc2783a038e0c5374,
+                0x35aaed78a381264d,
+                0xaddef4bd587c993a,
+                0x59083f313084228a,
+                0x4c4e18828693df4a,
+            ],
+        ),
     ];
     for (name, width, height, bit_depth, digests) in cases {
         let mut reader = Mp4VideoReader::open(&fixture(name))?;
