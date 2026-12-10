@@ -41,8 +41,8 @@ the MP4 sample entry.
 
 Software HEVC has pixel parity tests for 4:2:0 Main and Main 10 IDRs with one
 independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,
-adaptive quantization groups, and SAO for luma and chroma. The tested streams
-use flat scaling and have deblocking, transform skip, tiles and WPP disabled.
+adaptive quantization groups, and luma and chroma deblocking and SAO. The
+tested streams use flat scaling and have transform skip, tiles and WPP disabled.
 The decoder returns RGB8 with the source bit depth. General HEVC streams still
 use experimental reconstruction.
 

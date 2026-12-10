@@ -671,9 +671,7 @@ pub(crate) struct HevcPpsMetadata {
     pub(crate) qp_delta_depth: u32,
     pub(crate) slice_chroma_qp_offsets_present: bool,
     pub(crate) transquant_bypass_enabled: bool,
-    #[cfg(all(target_os = "linux", feature = "vaapi"))]
     pub(crate) beta_offset_div2: i32,
-    #[cfg(all(target_os = "linux", feature = "vaapi"))]
     pub(crate) tc_offset_div2: i32,
 }
 
@@ -793,9 +791,7 @@ pub(crate) fn read_hevc_pps(
             qp_delta_depth: _qp_delta_depth,
             slice_chroma_qp_offsets_present: _slice_chroma_qp_offsets_present != 0,
             transquant_bypass_enabled: _transquant_bypass_enabled != 0,
-            #[cfg(all(target_os = "linux", feature = "vaapi"))]
             beta_offset_div2: _beta_offset_div2,
-            #[cfg(all(target_os = "linux", feature = "vaapi"))]
             tc_offset_div2: _tc_offset_div2,
         },
     ))
@@ -2050,21 +2046,20 @@ impl HevcDecoder {
             }
         }
         let mut deblocking_disabled = pps.deblocking_filter_disabled;
+        let mut deblock_offsets = [meta.beta_offset_div2, meta.tc_offset_div2];
         if pps.deblocking_filter_override_enabled && reader.read_bit()? != 0 {
             deblocking_disabled = reader.read_bit()? != 0;
             if !deblocking_disabled {
-                reader.read_se()?;
-                reader.read_se()?;
+                deblock_offsets = [reader.read_se()?, reader.read_se()?];
             }
         }
         if pps.loop_filter_across_slices_enabled && (!deblocking_disabled || sao != 0) {
             reader.read_bit()?;
         }
         if !deblocking_disabled
-            && (log2_size != 4
-                || sps.log2_min_cb_size != log2_size
-                || sps.pic_width != 1 << log2_size
-                || sps.pic_height != 1 << log2_size)
+            && !deblock_offsets
+                .iter()
+                .all(|offset| (-6..=6).contains(offset))
         {
             return Ok(None);
         }
@@ -2090,7 +2085,7 @@ impl HevcDecoder {
             qp as i32,
             chroma_qp_offset,
             meta.qp_delta_depth as u8,
-            deblocking_disabled,
+            (!deblocking_disabled).then_some(deblock_offsets),
             [sao & 2 != 0, sao & 1 != 0],
         ) else {
             return Ok(None);

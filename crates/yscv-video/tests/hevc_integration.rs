@@ -26,7 +26,7 @@ fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
     // uses CRF 20 with AQ mode 2, and truncates 10-bit YUV to 8 bits for RGB.
     // The variable-block clips use 8×8 minimum CUs and transform hierarchy
     // depth 2. The Main 10 clip also uses 32×32 quantization groups.
-    let cases: [(_, _, _, _, &[u64]); 6] = [
+    let cases: [(_, _, _, _, &[u64]); 8] = [
         ("main_idr_ctu16_62x46.mp4", 62, 46, 8, &[0x511cd7baaddaada3]),
         (
             "main10_idr_ctu16_aq_64x48.mp4",
@@ -63,6 +63,23 @@ fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
             238,
             10,
             &[0xd3acb7af2d06d517, 0x3af9ccee7e85dc5c, 0x3101989b3f4d9833],
+        ),
+        // Main uses default deblocking offsets with SAO disabled. Main 10
+        // uses signaled beta_offset_div2 +3 and tc_offset_div2 -2, both
+        // filters, and 16×16 QP groups.
+        (
+            "main_idr_deblock_318x238.mp4",
+            318,
+            238,
+            8,
+            &[0x1e4e613fd841a3aa, 0x1dc45a56645ea5f0, 0xf06062c260ef24eb],
+        ),
+        (
+            "main10_idr_deblock_sao_318x238.mp4",
+            318,
+            238,
+            10,
+            &[0xd9f03eb1d73660ea, 0x12a38dff84605a6b, 0x097389c246b7ab6b],
         ),
     ];
     for (name, width, height, bit_depth, digests) in cases {

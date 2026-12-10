@@ -919,6 +919,156 @@ fn hevc_deblock_frame_impl(
 }
 
 // ---------------------------------------------------------------------------
+// Intra picture deblocking — ITU-T H.265, section 8.7.2
+// ---------------------------------------------------------------------------
+
+/// Deblock one 4:2:0 intra picture. All marked edges have boundary strength 2.
+/// The edge and QP maps use one entry per 4×4 block of luma samples.
+pub(crate) fn deblock_intra_picture(
+    planes: &mut [Vec<u16>; 3],
+    width: usize,
+    bit_depth: u8,
+    [beta_offset, tc_offset]: [i32; 2],
+    chroma_offsets: [i8; 2],
+    edges: &[u8],
+    qp: &[i8],
+) {
+    let height = planes[0].len() / width;
+    let block_stride = width / 4;
+    let shift = bit_depth - 8;
+    let max_value = (1 << bit_depth) - 1;
+    let [luma, cb, cr] = planes;
+    for vertical in [true, false] {
+        let (step_x, step_y, flag, prev_stride) = if vertical {
+            (8, 4, 1, 1)
+        } else {
+            (4, 8, 2, block_stride)
+        };
+        for y in (usize::from(!vertical) * 8..height).step_by(step_y) {
+            for x in (usize::from(vertical) * 8..width).step_by(step_x) {
+                let i = y / 4 * block_stride + x / 4;
+                if edges[i] & flag == 0 {
+                    continue;
+                }
+                let qp = (i32::from(qp[i]) + i32::from(qp[i - prev_stride]) + 1) >> 1;
+                let beta = BETA_TABLE[(qp + 2 * beta_offset).clamp(0, 51) as usize] << shift;
+                let tc_index = 2 + 2 * tc_offset;
+                let tc = TC_TABLE[(qp + tc_index).clamp(0, 53) as usize] << shift;
+                let (across, along) = if vertical { (1, width) } else { (width, 1) };
+                filter_luma_segment(luma, y * width + x, across, along, beta, tc, max_value);
+
+                let (boundary, segment) = if vertical { (x, y) } else { (y, x) };
+                if boundary.is_multiple_of(16) && segment.is_multiple_of(8) {
+                    let width = width / 2;
+                    let (across, along) = if vertical { (1, width) } else { (width, 1) };
+                    for (plane, offset) in [&mut *cb, &mut *cr].into_iter().zip(chroma_offsets) {
+                        let qp = qp + i32::from(offset);
+                        let qp = match qp {
+                            ..=29 => qp,
+                            30..=43 => i32::from(derive_chroma_qp(qp as u8)),
+                            _ => qp - 6,
+                        };
+                        let tc = TC_TABLE[(qp + tc_index).clamp(0, 53) as usize] << shift;
+                        if tc == 0 {
+                            continue;
+                        }
+                        let start = y / 2 * width + x / 2;
+                        for k in 0..4 {
+                            let i = start + k * along;
+                            let p0 = i32::from(plane[i - across]);
+                            let q0 = i32::from(plane[i]);
+                            let p1 = i32::from(plane[i - 2 * across]);
+                            let q1 = i32::from(plane[i + across]);
+                            let delta = ((4 * (q0 - p0) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
+                            plane[i - across] = (p0 + delta).clamp(0, max_value) as u16;
+                            plane[i] = (q0 - delta).clamp(0, max_value) as u16;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn filter_luma_segment(
+    plane: &mut [u16],
+    start: usize,
+    across: usize,
+    along: usize,
+    beta: i32,
+    tc: i32,
+    max_value: i32,
+) {
+    if beta == 0 || tc == 0 {
+        return;
+    }
+    let samples = |plane: &[u16], line: usize| {
+        let i = start + line * along;
+        let p: [i32; 4] = std::array::from_fn(|k| i32::from(plane[i - (k + 1) * across]));
+        let q: [i32; 4] = std::array::from_fn(|k| i32::from(plane[i + k * across]));
+        (p, q)
+    };
+    let curvature = |[a, b, c, _]: [i32; 4]| (a - 2 * b + c).abs();
+    let decide = |(p, q): ([i32; 4], [i32; 4])| {
+        let (dp, dq) = (curvature(p), curvature(q));
+        let strong = 2 * (dp + dq) < (beta >> 2)
+            && (p[3] - p[0]).abs() + (q[3] - q[0]).abs() < (beta >> 3)
+            && (p[0] - q[0]).abs() < ((5 * tc + 1) >> 1);
+        (dp, dq, strong)
+    };
+    let (dp0, dq0, strong0) = decide(samples(plane, 0));
+    let (dp3, dq3, strong3) = decide(samples(plane, 3));
+    let (dp, dq) = (dp0 + dp3, dq0 + dq3);
+    if dp + dq >= beta {
+        return;
+    }
+    let strong = strong0 && strong3;
+    let limit = (beta + (beta >> 1)) >> 3;
+    for line in 0..4 {
+        let i = start + line * along;
+        let (p, q) = samples(plane, line);
+        if strong {
+            let p_out = strong_luma_samples(p, q, tc);
+            let q_out = strong_luma_samples(q, p, tc);
+            for k in 0..3 {
+                plane[i - (k + 1) * across] = p_out[k];
+                plane[i + k * across] = q_out[k];
+            }
+        } else {
+            let delta = (9 * (q[0] - p[0]) - 3 * (q[1] - p[1]) + 8) >> 4;
+            if delta.abs() < 10 * tc {
+                let delta = delta.clamp(-tc, tc);
+                plane[i - across] = (p[0] + delta).clamp(0, max_value) as u16;
+                plane[i] = (q[0] - delta).clamp(0, max_value) as u16;
+                let tc_half = tc >> 1;
+                if dp < limit {
+                    let adjust =
+                        ((((p[0] + p[2] + 1) >> 1) - p[1] + delta) >> 1).clamp(-tc_half, tc_half);
+                    plane[i - 2 * across] = (p[1] + adjust).clamp(0, max_value) as u16;
+                }
+                if dq < limit {
+                    let adjust =
+                        ((((q[0] + q[2] + 1) >> 1) - q[1] - delta) >> 1).clamp(-tc_half, tc_half);
+                    plane[i + across] = (q[1] + adjust).clamp(0, max_value) as u16;
+                }
+            }
+        }
+    }
+}
+
+fn strong_luma_samples([p0, p1, p2, p3]: [i32; 4], [q0, q1, ..]: [i32; 4], tc: i32) -> [u16; 3] {
+    let candidates = [
+        (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3,
+        (p2 + p1 + p0 + q0 + 2) >> 2,
+        (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3,
+    ];
+    std::array::from_fn(|k| {
+        let original = [p0, p1, p2][k];
+        candidates[k].clamp(original - 2 * tc, original + 2 * tc) as u16
+    })
+}
+
+// ---------------------------------------------------------------------------
 // SAO (Sample Adaptive Offset) — ITU-T H.265, section 8.7.3
 // ---------------------------------------------------------------------------
 

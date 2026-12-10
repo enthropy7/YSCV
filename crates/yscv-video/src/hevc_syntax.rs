@@ -6,7 +6,7 @@
 
 use super::hevc_cabac::{CabacDecoder, ContextModel};
 use super::hevc_decoder::{HevcPps, HevcPredMode, HevcSliceType, HevcSps};
-use super::hevc_filter::{SaoCtu, apply_picture_sao};
+use super::hevc_filter::{SaoCtu, apply_picture_sao, deblock_intra_picture};
 use super::hevc_inter::{HevcMvField, MvFieldView, parse_inter_prediction_view};
 use std::ops::{Index, IndexMut};
 
@@ -602,7 +602,7 @@ pub(crate) fn decode_intra_ctus(
     slice_qp: i32,
     chroma_qp_offset: [i32; 2],
     qp_delta_depth: u8,
-    allow_transform_split: bool,
+    deblock_offsets: Option<[i32; 2]>,
     sao_enabled: [bool; 2],
 ) -> Option<[Vec<u16>; 3]> {
     let ctu_log2 = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
@@ -618,9 +618,23 @@ pub(crate) fn decode_intra_ctus(
         modes: vec![1; pixels / 16],
         coding_depths: vec![0; pixels / 16],
         ctu_log2,
-        allow_transform_split,
+        transform_edges: vec![
+            0;
+            if deblock_offsets.is_some() {
+                pixels / 16
+            } else {
+                0
+            }
+        ],
         qp_group_log2: ctu_log2 - qp_delta_depth,
-        block_qps: vec![0; if qp_delta_depth != 0 { pixels / 16 } else { 0 }],
+        block_qps: vec![
+            0;
+            if qp_delta_depth != 0 || deblock_offsets.is_some() {
+                pixels / 16
+            } else {
+                0
+            }
+        ],
         chroma_qp_offset,
         luma_qp: slice_qp,
         new_qp_group: false,
@@ -662,6 +676,17 @@ pub(crate) fn decode_intra_ctus(
             }
         }
     }
+    if let Some(offsets) = deblock_offsets {
+        deblock_intra_picture(
+            &mut picture.planes,
+            width,
+            sps.bit_depth_luma,
+            offsets,
+            [pps.cb_qp_offset, pps.cr_qp_offset],
+            &picture.transform_edges,
+            &picture.block_qps,
+        );
+    }
     if has_sao {
         apply_picture_sao(&mut picture.planes, width, ctu, sps.bit_depth_luma, &sao);
     }
@@ -676,7 +701,7 @@ struct IntraPicture<'a> {
     modes: Vec<u8>,
     coding_depths: Vec<u8>,
     ctu_log2: u8,
-    allow_transform_split: bool,
+    transform_edges: Vec<u8>,
     qp_group_log2: u8,
     block_qps: Vec<i8>,
     chroma_qp_offset: [i32; 2],
@@ -815,9 +840,6 @@ impl IntraPicture<'_> {
             }
         }
         if split {
-            if !self.allow_transform_split {
-                return None;
-            }
             let half = 1 << (log2_size - 1);
             for (index, position) in [(x, y), (x + half, y), (x, y + half), (x + half, y + half)]
                 .into_iter()
@@ -844,6 +866,21 @@ impl IntraPicture<'_> {
             self.qp_delta_pending = false;
         }
         let stride = self.sps.pic_width as usize / 4;
+        if !self.transform_edges.is_empty() {
+            let size = 1 << (log2_size - 2);
+            let start = y / 4 * stride + x / 4;
+            // Intra prediction boundaries are also transform boundaries.
+            for block in &mut self.transform_edges[start..start + size] {
+                *block |= 2;
+            }
+            for block in self.transform_edges[start..]
+                .iter_mut()
+                .step_by(stride)
+                .take(size)
+            {
+                *block |= 1;
+            }
+        }
         let mode = self.modes[y / 4 * stride + x / 4];
         self.reconstruct(
             0,
