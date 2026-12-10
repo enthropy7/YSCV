@@ -55,9 +55,11 @@ Software parity tests also cover single-slice P/B pictures with short-term
 reference sets from the SPS or slice header, weighted luma and chroma
 prediction, and full-size, rectangular and asymmetric inter prediction units.
 The MP4 reader and Annex B decoder support independent slices starting on CTU
-rows with shared reference lists and deblocking offsets. Deblocking and SAO
-honor cross-slice filtering flags at row boundaries. These pictures use a
-single tile. Motion compensation uses
+rows with shared reference lists and deblocking offsets. Dependent segments
+can start at any CTU and inherit the enclosing slice header. Deblocking and
+SAO honor cross-slice filtering flags at row boundaries. These pictures use
+one tile. Pictures signaled as sub-layer non-reference can be used by higher
+temporal sublayers. Motion compensation uses
 quarter-pel luma and eighth-pel chroma interpolation. This path supports
 multiple short-term references and spatial, temporal, combined and zero-motion
 merge candidates. Open GOPs can retain references across CRA pictures. When

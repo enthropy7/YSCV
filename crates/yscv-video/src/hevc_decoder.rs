@@ -33,7 +33,7 @@
 //! - YCbCr to RGB8 conversion
 //!
 //! ## Limitations
-//! - No dependent slice segments
+//! - Software multi-slice pictures use one tile. Independent slices start on CTU rows.
 //!
 //! ## Error handling
 //! Malformed bitstreams return `VideoError` instead of panicking.
@@ -2209,12 +2209,15 @@ impl HevcDecoder {
         use HevcNalUnitType::*;
         let idr = nal_type.is_idr();
         let keyframe = idr || nal_type == CraNut;
-        let reference = keyframe || matches!(nal_type, TrailR | TsaR | StsaR | RadlR | RaslR);
+        let sublayer_reference =
+            keyframe || matches!(nal_type, TrailR | TsaR | StsaR | RadlR | RaslR);
         let leading = matches!(nal_type, RadlN | RadlR | RaslN | RaslR);
         let (Some(sps), Some(pps), Some((meta, ..))) = (&self.sps, &self.pps, self.base_settings)
         else {
             return Ok(None);
         };
+        // A sub-layer non-reference picture can still be used by a higher layer.
+        let reference = sublayer_reference || temporal_id + 1 < sps.max_sub_layers;
         let log2_size = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
         if !(4..=6).contains(&log2_size)
             || sps.log2_min_transform_size > 5
@@ -2245,6 +2248,9 @@ impl HevcDecoder {
         let Some(first) = self.read_base_slice(payload, nal_type, (cols, rows), true)? else {
             return Ok(None);
         };
+        let Some(first_header) = &first.header else {
+            return Ok(None);
+        };
         let mut slices = Vec::<super::hevc_syntax::HevcCtuSlice<'_>>::new();
         for nal in following
             .iter()
@@ -2262,22 +2268,28 @@ impl HevcDecoder {
             else {
                 return Ok(None);
             };
-            if slice.poc != first.poc
-                || slice.references != first.references
-                || slice.deblock_offsets != first.deblock_offsets
-                || slices
-                    .last()
-                    .is_some_and(|last| slice.row_start <= last.row_start)
-                || slice.inter.is_some() != first.inter.is_some()
-                || slice.inter.as_ref().zip(first.inter.as_ref()).is_some_and(
-                    |(current, initial)| {
-                        current
-                            .lists
-                            .iter()
-                            .zip(&initial.lists)
-                            .any(|(a, b)| a.iter().map(|p| p.poc).ne(b.iter().map(|p| p.poc)))
-                    },
-                )
+            if slices
+                .last()
+                .is_some_and(|last| slice.start_ctu <= last.start_ctu)
+            {
+                return Ok(None);
+            }
+            if let Some(header) = &slice.header
+                && (header.poc != first_header.poc
+                    || header.references != first_header.references
+                    || header.deblock_offsets != first_header.deblock_offsets
+                    || header.inter.is_some() != first_header.inter.is_some()
+                    || header
+                        .inter
+                        .as_ref()
+                        .zip(first_header.inter.as_ref())
+                        .is_some_and(|(current, initial)| {
+                            current
+                                .lists
+                                .iter()
+                                .zip(&initial.lists)
+                                .any(|(a, b)| a.iter().map(|p| p.poc).ne(b.iter().map(|p| p.poc)))
+                        }))
             {
                 return Ok(None);
             }
@@ -2294,7 +2306,7 @@ impl HevcDecoder {
         ) else {
             return Ok(None);
         };
-        let (poc, references) = (first.poc, first.references);
+        let (poc, references) = (first_header.poc, &first_header.references);
         drop(slices);
         let (width, height) = (sps.pic_width as usize, sps.pic_height as usize);
         let window = HevcWindow::new(sps, self.conformance_window)?;
@@ -2312,7 +2324,7 @@ impl HevcDecoder {
             window.crop_rgb(&mut rgb, width);
             rgb
         };
-        self.dpb.retain_short_term(&references);
+        self.dpb.retain_short_term(references);
         if reference {
             self.dpb.add_with_motion(
                 super::hevc_inter::HevcReferencePicture {
@@ -2326,7 +2338,7 @@ impl HevcDecoder {
                 },
                 motion,
             );
-            if temporal_id == 0 && !leading {
+            if sublayer_reference && temporal_id == 0 && !leading {
                 self.base_previous_poc = Some(poc);
             }
         }
@@ -2349,13 +2361,10 @@ impl HevcDecoder {
         (cols, rows): (u32, u32),
         first: bool,
     ) -> Result<Option<super::hevc_syntax::HevcCtuSlice<'_>>, VideoError> {
-        let (Some(sps), Some(pps), Some((meta, list_modification, merge_region_log2, extension))) =
-            (&self.sps, &self.pps, self.base_settings)
-        else {
+        let (Some(pps), Some((_, _, _, extension))) = (&self.pps, self.base_settings) else {
             return Ok(None);
         };
-        let idr = nal_type.is_idr();
-        let keyframe = idr || nal_type == HevcNalUnitType::CraNut;
+        let keyframe = nal_type.is_idr() || nal_type == HevcNalUnitType::CraNut;
         let has_entry_points = pps.tiles_enabled || pps.entropy_coding_sync_enabled;
         let (rbsp, mapping) = if has_entry_points {
             super::h264_params::remove_emulation_prevention_with_mapping(payload)
@@ -2375,173 +2384,28 @@ impl HevcDecoder {
         if reader.read_ue()? != u32::from(pps.pps_id) {
             return Ok(None);
         }
-        let row_start = if first {
-            0
+        let (start_ctu, dependent) = if first {
+            (0, false)
         } else {
-            if pps.dependent_slice_segments_enabled && reader.read_bit()? != 0 {
-                return Ok(None);
-            }
+            let dependent = pps.dependent_slice_segments_enabled && reader.read_bit()? != 0;
             let bits = u32::BITS - (cols * rows - 1).leading_zeros();
             let address = reader.read_bits(bits as u8)?;
-            if address == 0 || address >= cols * rows || !address.is_multiple_of(cols) {
-                return Ok(None);
-            }
-            address / cols
-        };
-        reader.read_bits(pps.num_extra_slice_header_bits)?;
-        let slice_type = reader.read_ue()?;
-        if slice_type > 2
-            || (keyframe && slice_type != 2)
-            || (pps.output_flag_present && reader.read_bit()? == 0)
-        {
-            return Ok(None);
-        }
-        let (poc, references, negative_count, temporal_mvp) = if idr {
-            (0, Vec::new(), 0, false)
-        } else {
-            if !self.base_inter_sps_supported {
-                return Ok(None);
-            }
-            let lsb = reader.read_bits(sps.log2_max_pic_order_cnt)? as i32;
-            let poc = if let Some(previous) = self.base_previous_poc {
-                hevc_poc_for_lsb(previous, lsb, 1 << sps.log2_max_pic_order_cnt)?
-            } else if keyframe {
-                lsb
-            } else {
-                return Ok(None);
-            };
-            let (references, negative_count) =
-                read_slice_reference_set(&mut reader, &self.base_short_term_sets, poc)?;
-            let temporal_mvp = self.base_temporal_mvp && reader.read_bit()? != 0;
-            (poc, references, negative_count, temporal_mvp)
-        };
-        let sao = if sps.sample_adaptive_offset_enabled {
-            reader.read_bits(2)?
-        } else {
-            0
-        };
-        let inter = if slice_type < 2 {
-            if pps.constrained_intra_pred {
-                return Ok(None);
-            }
-            let b_slice = slice_type == 0;
-            let mut active = [pps.num_ref_idx_l0_default, pps.num_ref_idx_l1_default];
-            if reader.read_bit()? != 0 {
-                for count in &mut active[..1 + usize::from(b_slice)] {
-                    *count =
-                        read_ue_u8(&mut reader, "HEVC active reference count minus 1", 14)? + 1;
-                }
-            }
-            let mut order: Vec<_> = references
-                .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| entry.used.then_some((i, entry.poc)))
-                .collect();
-            let split = order.partition_point(|(i, _)| *i < negative_count);
-            let Some(list0) =
-                self.read_base_reference_list(&mut reader, &order, active[0], list_modification)?
-            else {
-                return Ok(None);
-            };
-            let (list1, mvd_l1_zero) = if b_slice {
-                order.rotate_left(split);
-                let Some(list1) = self.read_base_reference_list(
-                    &mut reader,
-                    &order,
-                    active[1],
-                    list_modification,
-                )?
-                else {
-                    return Ok(None);
-                };
-                (list1, reader.read_bit()? != 0)
-            } else {
-                (Vec::new(), false)
-            };
-            let lists = [list0, list1];
-            let cabac_init = pps.cabac_init_present && reader.read_bit()? != 0;
-            let temporal = if temporal_mvp {
-                let col_list = usize::from(b_slice && reader.read_bit()? == 0);
-                let col_index = if active[col_list] > 1 {
-                    read_ue_u8(
-                        &mut reader,
-                        "HEVC collocated reference index",
-                        active[col_list] - 1,
-                    )?
-                } else {
-                    0
-                };
-                let col_poc = lists[col_list][usize::from(col_index)].poc;
-                let preferred_list = if lists.iter().flatten().any(|picture| picture.poc > poc) {
-                    Some(1 - col_list)
-                } else {
-                    None
-                };
-                self.dpb
-                    .collocated_motion(col_poc)
-                    .map(|motion| (motion, preferred_list))
-            } else {
-                None
-            };
-            let prediction_weights = if (slice_type == 1 && pps.weighted_pred_flag)
-                || (b_slice && pps.weighted_bipred_flag)
+            if address == 0
+                || address >= cols * rows
+                || (!dependent && !address.is_multiple_of(cols))
             {
-                let (tables, denom) = read_hevc_prediction_weights(
-                    &mut reader,
-                    [active[0], if b_slice { active[1] } else { 0 }],
-                )?;
-                Some((tables, denom))
-            } else {
-                None
-            };
-            let candidates = 5 - read_ue_u8(&mut reader, "HEVC five_minus_max_num_merge_cand", 4)?;
-            Some(super::hevc_syntax::HevcInterSlice {
-                lists,
-                candidates,
-                cabac_init,
-                mvd_l1_zero,
-                amp_enabled: self.base_amp_enabled,
-                weights: prediction_weights,
-                temporal,
-                merge_region_log2,
-                poc,
-            })
-        } else {
-            None
+                return Ok(None);
+            }
+            (address, dependent)
         };
-        let qp = i64::from(pps.init_qp) + i64::from(reader.read_se()?);
-        let min_qp = -6 * (i64::from(sps.bit_depth_luma) - 8);
-        if !(min_qp..=51).contains(&qp) {
-            return Ok(None);
-        }
-        let mut chroma_qp_offset = [i32::from(pps.cb_qp_offset), i32::from(pps.cr_qp_offset)];
-        if meta.slice_chroma_qp_offsets_present {
-            for offset in &mut chroma_qp_offset {
-                *offset += i32::from(read_se_i8(
-                    &mut reader,
-                    "HEVC slice chroma QP offset",
-                    -12,
-                    12,
-                )?);
-            }
-        }
-        let mut deblocking_disabled = pps.deblocking_filter_disabled;
-        let mut deblock_offsets = [meta.beta_offset_div2, meta.tc_offset_div2];
-        if pps.deblocking_filter_override_enabled && reader.read_bit()? != 0 {
-            deblocking_disabled = reader.read_bit()? != 0;
-            if !deblocking_disabled {
-                deblock_offsets = [reader.read_se()?, reader.read_se()?];
-            }
-        }
-        let filter_across_slices = pps.loop_filter_across_slices_enabled
-            && ((deblocking_disabled && sao == 0) || reader.read_bit()? != 0);
-        if !deblocking_disabled
-            && !deblock_offsets
-                .iter()
-                .all(|offset| (-6..=6).contains(offset))
-        {
-            return Ok(None);
-        }
+        let header = if dependent {
+            None
+        } else {
+            let Some(header) = self.read_base_slice_header(&mut reader, nal_type)? else {
+                return Ok(None);
+            };
+            Some(header)
+        };
         let mut subset_lengths = Vec::new();
         if has_entry_points {
             let count = reader.read_ue()?;
@@ -2591,10 +2455,171 @@ impl HevcDecoder {
             }
         }
         Ok(Some(super::hevc_syntax::HevcCtuSlice {
-            row_start,
+            start_ctu,
             data: rbsp,
             offset,
             subsets,
+            header,
+        }))
+    }
+
+    fn read_base_slice_header(
+        &self,
+        reader: &mut BitstreamReader<'_>,
+        nal_type: HevcNalUnitType,
+    ) -> Result<Option<super::hevc_syntax::HevcCtuSliceHeader<'_>>, VideoError> {
+        let (Some(sps), Some(pps), Some((meta, list_modification, merge_region_log2, _))) =
+            (&self.sps, &self.pps, self.base_settings)
+        else {
+            return Ok(None);
+        };
+        let idr = nal_type.is_idr();
+        let keyframe = idr || nal_type == HevcNalUnitType::CraNut;
+        reader.read_bits(pps.num_extra_slice_header_bits)?;
+        let slice_type = reader.read_ue()?;
+        if slice_type > 2
+            || (keyframe && slice_type != 2)
+            || (pps.output_flag_present && reader.read_bit()? == 0)
+        {
+            return Ok(None);
+        }
+        let (poc, references, negative_count, temporal_mvp) = if idr {
+            (0, Vec::new(), 0, false)
+        } else {
+            if !self.base_inter_sps_supported {
+                return Ok(None);
+            }
+            let lsb = reader.read_bits(sps.log2_max_pic_order_cnt)? as i32;
+            let poc = if let Some(previous) = self.base_previous_poc {
+                hevc_poc_for_lsb(previous, lsb, 1 << sps.log2_max_pic_order_cnt)?
+            } else if keyframe {
+                lsb
+            } else {
+                return Ok(None);
+            };
+            let (references, negative_count) =
+                read_slice_reference_set(reader, &self.base_short_term_sets, poc)?;
+            let temporal_mvp = self.base_temporal_mvp && reader.read_bit()? != 0;
+            (poc, references, negative_count, temporal_mvp)
+        };
+        let sao = if sps.sample_adaptive_offset_enabled {
+            reader.read_bits(2)?
+        } else {
+            0
+        };
+        let inter = if slice_type < 2 {
+            if pps.constrained_intra_pred {
+                return Ok(None);
+            }
+            let b_slice = slice_type == 0;
+            let mut active = [pps.num_ref_idx_l0_default, pps.num_ref_idx_l1_default];
+            if reader.read_bit()? != 0 {
+                for count in &mut active[..1 + usize::from(b_slice)] {
+                    *count = read_ue_u8(reader, "HEVC active reference count minus 1", 14)? + 1;
+                }
+            }
+            let mut order: Vec<_> = references
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| entry.used.then_some((i, entry.poc)))
+                .collect();
+            let split = order.partition_point(|(i, _)| *i < negative_count);
+            let Some(list0) =
+                self.read_base_reference_list(reader, &order, active[0], list_modification)?
+            else {
+                return Ok(None);
+            };
+            let (list1, mvd_l1_zero) = if b_slice {
+                order.rotate_left(split);
+                let Some(list1) =
+                    self.read_base_reference_list(reader, &order, active[1], list_modification)?
+                else {
+                    return Ok(None);
+                };
+                (list1, reader.read_bit()? != 0)
+            } else {
+                (Vec::new(), false)
+            };
+            let lists = [list0, list1];
+            let cabac_init = pps.cabac_init_present && reader.read_bit()? != 0;
+            let temporal = if temporal_mvp {
+                let col_list = usize::from(b_slice && reader.read_bit()? == 0);
+                let col_index = if active[col_list] > 1 {
+                    read_ue_u8(
+                        reader,
+                        "HEVC collocated reference index",
+                        active[col_list] - 1,
+                    )?
+                } else {
+                    0
+                };
+                let col_poc = lists[col_list][usize::from(col_index)].poc;
+                let preferred_list = if lists.iter().flatten().any(|picture| picture.poc > poc) {
+                    Some(1 - col_list)
+                } else {
+                    None
+                };
+                self.dpb
+                    .collocated_motion(col_poc)
+                    .map(|motion| (motion, preferred_list))
+            } else {
+                None
+            };
+            let prediction_weights = if (slice_type == 1 && pps.weighted_pred_flag)
+                || (b_slice && pps.weighted_bipred_flag)
+            {
+                let (tables, denom) = read_hevc_prediction_weights(
+                    reader,
+                    [active[0], if b_slice { active[1] } else { 0 }],
+                )?;
+                Some((tables, denom))
+            } else {
+                None
+            };
+            let candidates = 5 - read_ue_u8(reader, "HEVC five_minus_max_num_merge_cand", 4)?;
+            Some(super::hevc_syntax::HevcInterSlice {
+                lists,
+                candidates,
+                cabac_init,
+                mvd_l1_zero,
+                amp_enabled: self.base_amp_enabled,
+                weights: prediction_weights,
+                temporal,
+                merge_region_log2,
+                poc,
+            })
+        } else {
+            None
+        };
+        let qp = i64::from(pps.init_qp) + i64::from(reader.read_se()?);
+        let min_qp = -6 * (i64::from(sps.bit_depth_luma) - 8);
+        if !(min_qp..=51).contains(&qp) {
+            return Ok(None);
+        }
+        let mut chroma_qp_offset = [i32::from(pps.cb_qp_offset), i32::from(pps.cr_qp_offset)];
+        if meta.slice_chroma_qp_offsets_present {
+            for offset in &mut chroma_qp_offset {
+                *offset += i32::from(read_se_i8(reader, "HEVC slice chroma QP offset", -12, 12)?);
+            }
+        }
+        let mut deblocking_disabled = pps.deblocking_filter_disabled;
+        let mut deblock_offsets = [meta.beta_offset_div2, meta.tc_offset_div2];
+        if pps.deblocking_filter_override_enabled && reader.read_bit()? != 0 {
+            deblocking_disabled = reader.read_bit()? != 0;
+            if !deblocking_disabled {
+                deblock_offsets = [reader.read_se()?, reader.read_se()?];
+            }
+        }
+        let filter_across_slices = pps.loop_filter_across_slices_enabled
+            && ((deblocking_disabled && sao == 0) || reader.read_bit()? != 0);
+        if !deblocking_disabled
+            && !deblock_offsets
+                .iter()
+                .all(|offset| (-6..=6).contains(offset))
+        {
+            return Ok(None);
+        }
+        Ok(Some(super::hevc_syntax::HevcCtuSliceHeader {
             qp: qp as i32,
             chroma_qp_offset,
             deblock_offsets: (!deblocking_disabled).then_some(deblock_offsets),

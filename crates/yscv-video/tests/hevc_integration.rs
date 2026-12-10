@@ -503,6 +503,58 @@ fn software_hevc_slice_boundary_filters_match_hm() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[test]
+fn software_hevc_dependent_segments_match_hm() -> Result<(), Box<dyn std::error::Error>> {
+    // HM 16.20 divides Main pictures into segments of two CTUs without WPP.
+    // The Main 10 stream uses two rows per segment with WPP and five temporal
+    // sublayers. Higher sublayers reference pictures signaled as TSA_N.
+    let cases: [(_, _, _, &[u64]); 2] = [
+        (
+            "main_dependent_segment_ctus_176x144.mp4",
+            144,
+            8,
+            &[
+                0x9fe0b52654c2705f,
+                0x58f75b579728f38f,
+                0xb53651fd2f79ea87,
+                0xc18ce85dee1c8116,
+                0xe7104d91aaff766f,
+            ],
+        ),
+        (
+            "main10_dependent_wpp_sublayers_176x200.mp4",
+            200,
+            10,
+            &[
+                0x14511749bdcfb31c,
+                0xb63019ddfeb65f00,
+                0x8d0a9ce2d6bfe277,
+                0x14aafd0d1c849e97,
+                0x617da605725c53a0,
+                0xa341f5be074d8fc6,
+                0x31d532a610d5c48e,
+                0xc8b7c47c6e7bc9d7,
+                0xdfe20e63876c6a4b,
+            ],
+        ),
+    ];
+    for (name, height, depth, expected) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, &digest) in expected.iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(
+                (frame.width, frame.height, frame.bit_depth),
+                (176, height, depth)
+            );
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(frame.keyframe, index == 0);
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]
