@@ -3134,14 +3134,26 @@ impl crate::VideoDecoder for HevcDecoder {
         data: &[u8],
         timestamp_us: u64,
     ) -> Result<Option<crate::DecodedFrame>, crate::VideoError> {
-        // HEVC NAL units from Annex B stream
+        // A caller can pass one access unit or a sequence of access units.
+        // Preserve the last-picture return value when several are supplied.
         let nals = parse_hevc_annex_b(data);
         let mut last_frame = None;
-        for nal_data in &nals {
-            if let Some(mut frame) = self.decode_nal(nal_data)? {
+        let mut start = 0;
+        while let Some(nal) = nals.get(start) {
+            let mut end = start + 1;
+            if HevcNalUnitType::from_header(nal).is_vcl() {
+                while nals.get(end).is_some_and(|next| {
+                    HevcNalUnitType::from_header(next).is_vcl()
+                        && next.get(2).is_some_and(|&byte| byte & 0x80 == 0)
+                }) {
+                    end += 1;
+                }
+            }
+            if let Some(mut frame) = self.decode_nal_with_slices(nal, &nals[start + 1..end])? {
                 frame.timestamp_us = timestamp_us;
                 last_frame = Some(frame);
             }
+            start = end;
         }
         Ok(last_frame)
     }

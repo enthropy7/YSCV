@@ -1281,6 +1281,54 @@ fn parse_length_prefixed_nals(sample: &[u8], nal_length_size: usize) -> Vec<Vec<
     nals
 }
 
+#[cfg(test)]
+#[test]
+fn hevc_annex_b_keeps_independent_slices_together() -> Result<(), VideoError> {
+    use super::codec::VideoDecoder;
+    use super::hevc_decoder::HevcDecoder;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/hevc/main10_pb_three_slices_wpp_320x238.mp4");
+    let mut mp4 = Mp4VideoReader::open(&path)?;
+    let mut expected = std::collections::BTreeMap::new();
+    while let Some(frame) = mp4.next_frame()? {
+        expected.insert(frame.timestamp_us, frame.rgb8_data);
+    }
+
+    let mut stream = Vec::new();
+    for nal in &mp4.param_nals_hevc {
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        stream.extend_from_slice(nal);
+    }
+    let mut start = 0;
+    let mut decoder = HevcDecoder::new();
+    let mut last_rgb = Vec::new();
+    for index in 0..mp4.sample_table.len() {
+        let sample = mp4.read_sample(index)?;
+        for nal in parse_length_prefixed_nals(&sample, mp4.nal_length_size) {
+            stream.extend_from_slice(&[0, 0, 0, 1]);
+            stream.extend_from_slice(&nal);
+        }
+        let timestamp = mp4.sample_timestamps[index];
+        let frame = decoder
+            .decode(&stream[start..], timestamp)?
+            .ok_or(VideoError::Missing {
+                what: "HEVC Annex B picture",
+            })?;
+        assert_eq!(frame.timestamp_us, timestamp);
+        assert_eq!(
+            expected.remove(&timestamp).as_deref(),
+            Some(frame.rgb8_data.as_slice())
+        );
+        last_rgb = frame.rgb8_data;
+        start = stream.len();
+    }
+    assert!(expected.is_empty());
+    let last = HevcDecoder::new().decode(&stream, 0)?;
+    assert_eq!(last.map(|frame| frame.rgb8_data), Some(last_rgb));
+    Ok(())
+}
+
 fn read_config_nal<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (len, rest) = input.split_first_chunk::<2>()?;
     let (nal, tail) = rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
