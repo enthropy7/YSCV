@@ -89,7 +89,9 @@ impl DeepSortTracker {
     ///
     /// `detections` — the current frame's detections.
     /// `features` — optional appearance feature vectors, one per detection.
+    /// An incomplete feature batch falls back to geometry matching.
     pub fn update(&mut self, detections: &[Detection], features: Option<&[Vec<f32>]>) {
+        let features = features.filter(|batch| batch.len() == detections.len());
         // Split track indices into confirmed and unconfirmed.
         let mut confirmed_indices: Vec<usize> = Vec::new();
         let mut unconfirmed_indices: Vec<usize> = Vec::new();
@@ -115,23 +117,21 @@ impl DeepSortTracker {
             for (ti, &track_idx) in confirmed_indices.iter().enumerate() {
                 let track = &self.tracks[track_idx];
                 for dj in 0..n_dets {
-                    if track.features.is_empty() {
-                        // No features yet — use a high cost so IoU matching picks it up.
-                        cost_matrix[ti][dj] = self.config.max_cosine_distance + 1.0;
+                    let distance = min_cosine_distance(&feats[dj], &track.features);
+                    cost_matrix[ti][dj] = if distance <= self.config.max_cosine_distance {
+                        distance
                     } else {
-                        cost_matrix[ti][dj] = min_cosine_distance(&feats[dj], &track.features);
-                    }
+                        f32::INFINITY
+                    };
                 }
             }
 
             let assignments = hungarian_assignment(&cost_matrix);
             for (ti, dj) in assignments {
-                if cost_matrix[ti][dj] <= self.config.max_cosine_distance {
-                    let track_idx = confirmed_indices[ti];
-                    matched_tracks[track_idx] = true;
-                    matched_dets[dj] = true;
-                    self.update_track(track_idx, &detections[dj], Some(&feats[dj]));
-                }
+                let track_idx = confirmed_indices[ti];
+                matched_tracks[track_idx] = true;
+                matched_dets[dj] = true;
+                self.update_track(track_idx, &detections[dj], Some(&feats[dj]));
             }
         }
 
@@ -155,20 +155,23 @@ impl DeepSortTracker {
                 let predicted = self.tracks[track_idx].kalman.bbox();
                 for (dj, &det_idx) in unmatched_det_indices.iter().enumerate() {
                     let iou_val = iou(predicted, detections[det_idx].bbox);
-                    cost_matrix[ti][dj] = 1.0 - iou_val; // IoU distance
+                    let distance = 1.0 - iou_val;
+                    cost_matrix[ti][dj] = if distance <= self.config.max_iou_distance {
+                        distance
+                    } else {
+                        f32::INFINITY
+                    };
                 }
             }
 
             let assignments = hungarian_assignment(&cost_matrix);
             for (ti, dj) in assignments {
-                if cost_matrix[ti][dj] <= self.config.max_iou_distance {
-                    let track_idx = iou_track_indices[ti];
-                    let det_idx = unmatched_det_indices[dj];
-                    matched_tracks[track_idx] = true;
-                    matched_dets[det_idx] = true;
-                    let feat = features.map(|f| &f[det_idx] as &[f32]);
-                    self.update_track(track_idx, &detections[det_idx], feat);
-                }
+                let track_idx = iou_track_indices[ti];
+                let det_idx = unmatched_det_indices[dj];
+                matched_tracks[track_idx] = true;
+                matched_dets[det_idx] = true;
+                let feat = features.map(|f| &f[det_idx] as &[f32]);
+                self.update_track(track_idx, &detections[det_idx], feat);
             }
         }
 
@@ -295,6 +298,46 @@ mod tests {
             score: 0.9,
             class_id: 0,
         }
+    }
+
+    #[test]
+    fn appearance_gate_preserves_both_valid_matches() {
+        let config = DeepSortConfig {
+            max_cosine_distance: 0.25,
+            ..Default::default()
+        };
+        let mut tracker = DeepSortTracker::new(config);
+        let old = [
+            make_detection(0.0, 0.0, 20.0, 20.0),
+            make_detection(30.0, 0.0, 50.0, 20.0),
+        ];
+        tracker.create_track(&old[0], Some(vec![1.0, 0.0, 0.0]));
+        tracker.create_track(&old[1], Some(vec![0.8, 0.1, 0.35_f32.sqrt()]));
+        for track in &mut tracker.tracks {
+            track.state = TrackState::Confirmed;
+        }
+        tracker.predict();
+        let moved = [
+            make_detection(100.0, 100.0, 120.0, 120.0),
+            make_detection(130.0, 100.0, 150.0, 120.0),
+        ];
+        tracker.update(&moved, Some(&[vec![1.0, 0.0, 0.0], vec![0.8, 0.6, 0.0]]));
+        assert_eq!(tracker.tracks.len(), 2);
+        assert!(
+            tracker
+                .tracks
+                .iter()
+                .all(|track| track.time_since_update == 0)
+        );
+    }
+
+    #[test]
+    fn incomplete_features_use_iou() {
+        let mut tracker = DeepSortTracker::new(DeepSortConfig::default());
+        let detections = [make_detection(0.0, 0.0, 20.0, 20.0)];
+        tracker.update(&detections, Some(&[]));
+        assert_eq!(tracker.tracks.len(), 1);
+        assert!(tracker.tracks[0].features.is_empty());
     }
 
     #[test]

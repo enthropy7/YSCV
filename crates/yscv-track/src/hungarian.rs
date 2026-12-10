@@ -6,55 +6,64 @@
 ///
 /// `cost_matrix` is NxM where `cost_matrix[i][j]` is the cost of assigning row i to column j.
 /// Returns a list of `(row, col)` pairs representing the optimal assignment.
-/// The number of pairs equals `min(N, M)`.
+/// Non-finite costs forbid an assignment. The solver maximizes the number of
+/// allowed pairs, then minimizes their total cost. A ragged matrix returns
+/// an empty assignment.
 pub fn hungarian_assignment(cost_matrix: &[Vec<f32>]) -> Vec<(usize, usize)> {
     let n_rows = cost_matrix.len();
     if n_rows == 0 {
         return Vec::new();
     }
     let n_cols = cost_matrix[0].len();
-    if n_cols == 0 {
+    if n_cols == 0 || cost_matrix.iter().any(|row| row.len() != n_cols) {
         return Vec::new();
     }
 
     // We solve using the classic O(n^3) Hungarian algorithm with potentials.
-    // We pad the matrix to be square with a large value.
     let n = n_rows.max(n_cols);
-    let big = 1e9_f32;
+    let largest_cost = cost_matrix
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|cost| cost.is_finite())
+        .map(|cost| f64::from(cost).abs())
+        .fold(1.0, f64::max);
+    // One forbidden pair costs more than any difference between finite sums.
+    let forbidden = (2.0 * n as f64 + 1.0) * largest_cost;
 
-    // Build square cost matrix (1-indexed internally for algorithm convenience).
-    let mut cost = vec![vec![0.0_f32; n + 1]; n + 1];
-    for i in 0..n {
-        for j in 0..n {
-            if i < n_rows && j < n_cols {
-                cost[i + 1][j + 1] = cost_matrix[i][j];
+    // Pad the rectangular problem with free dummy rows or columns.
+    let mut cost = vec![vec![0.0_f64; n + 1]; n + 1];
+    for (i, row) in cost_matrix.iter().enumerate() {
+        for (j, &value) in row.iter().enumerate() {
+            cost[i + 1][j + 1] = if value.is_finite() {
+                f64::from(value)
             } else {
-                cost[i + 1][j + 1] = big;
-            }
+                forbidden
+            };
         }
     }
 
     // u[i] = potential for row i, v[j] = potential for column j
-    let mut u = vec![0.0_f32; n + 1];
-    let mut v = vec![0.0_f32; n + 1];
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
     // p[j] = row assigned to column j (0 = unassigned)
     let mut p = vec![0_usize; n + 1];
     // way[j] = column preceding j in the augmenting path
     let mut way = vec![0_usize; n + 1];
 
-    let mut min_v = vec![f32::INFINITY; n + 1];
+    let mut min_v = vec![f64::INFINITY; n + 1];
     let mut used = vec![false; n + 1];
     for i in 1..=n {
         // Try to assign row i.
         p[0] = i;
         let mut j0 = 0_usize; // virtual column
-        min_v.fill(f32::INFINITY);
+        min_v.fill(f64::INFINITY);
         used.fill(false);
 
         loop {
             used[j0] = true;
             let i0 = p[j0];
-            let mut delta = f32::INFINITY;
+            let mut delta = f64::INFINITY;
             let mut j1 = 0_usize;
 
             for j in 1..=n {
@@ -103,7 +112,7 @@ pub fn hungarian_assignment(cost_matrix: &[Vec<f32>]) -> Vec<(usize, usize)> {
     for j in 1..=n {
         let row = p[j] - 1;
         let col = j - 1;
-        if row < n_rows && col < n_cols {
+        if row < n_rows && col < n_cols && cost_matrix[row][col].is_finite() {
             result.push((row, col));
         }
     }
@@ -113,6 +122,18 @@ pub fn hungarian_assignment(cost_matrix: &[Vec<f32>]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forbidden_assignments_leave_only_feasible_matches() {
+        let cost = vec![
+            vec![0.0, 0.3, f32::INFINITY],
+            vec![0.3, f32::INFINITY, f32::INFINITY],
+            vec![f32::INFINITY, f32::INFINITY, f32::INFINITY],
+        ];
+        assert_eq!(hungarian_assignment(&cost), [(1, 0), (0, 1)]);
+        assert!(hungarian_assignment(&[vec![1.0], vec![]]).is_empty());
+        assert!(hungarian_assignment(&[vec![f32::NAN]]).is_empty());
+    }
 
     #[test]
     fn test_hungarian_2x2() {

@@ -24,6 +24,9 @@ loop {
 | **Kalman Filter** | Motion prediction with constant velocity model |
 | **Hungarian** | Optimal assignment between tracks and detections |
 
+DeepSORT applies appearance and IoU thresholds before matching to preserve
+feasible assignments. The Hungarian solver skips non-finite costs.
+
 ## Re-ID
 
 - Color histogram features (no model needed)
