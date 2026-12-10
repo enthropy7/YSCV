@@ -720,7 +720,8 @@ pub(crate) fn decode_base_ctus<'a>(
     let pixels = width * height;
     let inter = first.inter.as_ref();
     let deblock_offsets = first.deblock_offsets;
-    let across_regions = slices.is_empty() && pps.loop_filter_across_tiles_enabled;
+    let multiple_slices = !slices.is_empty();
+    let across_tiles = !multiple_slices && pps.loop_filter_across_tiles_enabled;
     let first_data = &first.data[first.offset..];
     let first_end = first.subsets.first().copied().unwrap_or(first_data.len());
     let mut picture = BasePicture {
@@ -732,7 +733,7 @@ pub(crate) fn decode_base_ctus<'a>(
         coding_depths: vec![0; pixels / 16],
         ctu_log2,
         tile: TileBounds::full(width, height),
-        across_regions,
+        across_regions: across_tiles,
         inter,
         motion_field: vec![[None; 2]; if inter.is_some() { pixels / 16 } else { 0 }],
         luma_coded: vec![
@@ -823,6 +824,12 @@ pub(crate) fn decode_base_ctus<'a>(
         picture.luma_qp = slice_qp;
         picture.chroma_qp_offset = slice.chroma_qp_offset;
         picture.inter = slice_inter;
+        // The lower slice controls filtering across its upper boundary.
+        picture.across_regions = across_tiles || (multiple_slices && slice.filter_across_slices);
+        let across_bottom = across_tiles
+            || slices
+                .get(index)
+                .is_some_and(|next| next.filter_across_slices);
         let initial_sao_contexts = [153, sao_type_context].map(|init| {
             let mut context = ContextModel::new(init);
             context.init(slice_qp, init);
@@ -876,14 +883,12 @@ pub(crate) fn decode_base_ctus<'a>(
                             left_ctu,
                             above_ctu,
                         );
-                        if !across_regions {
-                            params.exclude_borders(
-                                col == left,
-                                col + 1 == right,
-                                row == top,
-                                row + 1 == bottom,
-                            );
-                        }
+                        params.exclude_borders(
+                            !across_tiles && col == left,
+                            !across_tiles && col + 1 == right,
+                            !picture.across_regions && row == top,
+                            !across_bottom && row + 1 == bottom,
+                        );
                         sao[index] = params;
                     }
                     picture.coding_tree(col * ctu, row * ctu, ctu_log2)?;

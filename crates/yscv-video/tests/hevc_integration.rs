@@ -475,6 +475,34 @@ fn software_hevc_independent_slices_match_ffmpeg() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[test]
+fn software_hevc_slice_boundary_filters_match_hm() -> Result<(), Box<dyn std::error::Error>> {
+    // Main 10 testsrc2 with two independent WPP slices. The lower slice
+    // enables cross-slice filtering. Both slices use deblocking and SAO.
+    // Golden RGB digests use YUV decoded by HM 16.20.
+    let expected = [
+        0xd3a8ec248a1b7407,
+        0xee85ca653f15f3e0,
+        0x5fd3ebfb253ec831,
+        0x6160b59713b49dbf,
+        0x9dbae7f8f1b9abc1,
+        0xe3ed848af21ff2b2,
+        0xc1c8fe38f29178dd,
+        0xa495bdf7d2978794,
+        0xa8e95c708e2bf3c7,
+    ];
+    let mut reader =
+        Mp4VideoReader::open(&fixture("main10_pb_slice_boundary_filters_328x200.mp4"))?;
+    for (index, digest) in expected.into_iter().enumerate() {
+        let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+        assert_eq!((frame.width, frame.height, frame.bit_depth), (328, 200, 10));
+        assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+        assert_eq!(rgb_digest(&frame.rgb8_data), digest, "frame {index}");
+    }
+    assert!(reader.next_frame()?.is_none());
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]

@@ -2265,8 +2265,6 @@ impl HevcDecoder {
             if slice.poc != first.poc
                 || slice.references != first.references
                 || slice.deblock_offsets != first.deblock_offsets
-                || first.filter_across_slices
-                || slice.filter_across_slices
                 || slices
                     .last()
                     .is_some_and(|last| slice.row_start <= last.row_start)
@@ -2536,8 +2534,7 @@ impl HevcDecoder {
             }
         }
         let filter_across_slices = pps.loop_filter_across_slices_enabled
-            && (!deblocking_disabled || sao != 0)
-            && reader.read_bit()? != 0;
+            && ((deblocking_disabled && sao == 0) || reader.read_bit()? != 0);
         if !deblocking_disabled
             && !deblock_offsets
                 .iter()

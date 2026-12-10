@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **H.264 High 10 software decoding.** Decode progressive 4:2:0 I/P/B
   pictures with flat scaling, CABAC or CAVLC, multiple slices and 10-bit
   deblocking. Return RGB8 and RGB16.
+- **Software HEVC.** Apply deblocking and SAO across independent slice
+  boundaries on CTU rows according to the slice flags.
 
 ### Changed
 
