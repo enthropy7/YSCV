@@ -607,3 +607,49 @@ fn gather_out_of_bounds_returns_zero() {
     let result = src.gather(0, &idx).unwrap();
     assert_eq!(result.data()[0], 0.0);
 }
+
+#[test]
+fn axis_indexing_uses_tensor_coordinates_for_partial_dimensions() -> Result<(), TensorError> {
+    let data = Tensor::from_vec(vec![2, 3, 2], (0..12).map(|i| i as f32).collect())?;
+    let index = Tensor::from_vec(vec![1, 2, 1], vec![1.0, 1.0])?;
+    assert_eq!(data.gather(0, &index)?.data(), &[6.0, 8.0]);
+
+    let src = Tensor::from_vec(vec![1, 2, 1], vec![50.0, 90.0])?;
+    assert_eq!(
+        data.scatter(0, &index, &src)?.data(),
+        &[
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 50.0, 7.0, 90.0, 9.0, 10.0, 11.0
+        ],
+    );
+    assert_eq!(
+        data.scatter_add(0, &index, &src)?.data(),
+        &[
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 56.0, 7.0, 98.0, 9.0, 10.0, 11.0
+        ],
+    );
+    Ok(())
+}
+
+#[test]
+fn axis_indexing_checks_invalid_ranks_and_index_values() -> Result<(), TensorError> {
+    let data = Tensor::from_vec(vec![2, 2], vec![3.0, 4.0, 5.0, 6.0])?;
+    let wrong_rank = Tensor::zeros(vec![2])?;
+    assert!(matches!(
+        data.gather(1, &wrong_rank),
+        Err(TensorError::InvalidIndexRank { .. })
+    ));
+    let invalid = Tensor::from_vec(vec![1, 2], vec![-1.0, f32::NAN])?;
+    assert_eq!(data.gather(1, &invalid)?.data(), &[0.0, 0.0]);
+    assert_eq!(data.scatter(1, &invalid, &invalid)?.data(), data.data());
+    assert!(data.scatter_add(1, &invalid, &invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn topk_accepts_an_empty_last_axis() -> Result<(), TensorError> {
+    let input = Tensor::zeros(vec![4, 0])?;
+    let (values, indices) = input.topk(3)?;
+    assert_eq!(values.shape(), &[4, 0]);
+    assert_eq!(indices.shape(), &[4, 0]);
+    Ok(())
+}

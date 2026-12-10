@@ -85,6 +85,19 @@ fn gather_backward() {
     assert!((gd[5] - 1.0).abs() < 1e-6); // [2,1]
 }
 
+#[test]
+fn gather_constant_zeroes_do_not_contribute_gradients() -> Result<(), crate::AutogradError> {
+    let mut graph = Graph::new();
+    let input = graph.variable(Tensor::from_vec(vec![2], vec![3.0, 4.0])?);
+    let index = graph.constant(Tensor::from_vec(vec![4], vec![1.0, 5.0, -1.0, f32::NAN])?);
+    let output = graph.gather(input, 0, index)?;
+    assert_eq!(graph.value(output)?.data(), &[4.0, 0.0, 0.0, 0.0]);
+    let loss = graph.sum(output)?;
+    graph.backward(loss)?;
+    assert_eq!(graph.grad(input)?.map(Tensor::data), Some(&[0.0, 1.0][..]));
+    Ok(())
+}
+
 /// Verify scatter_add gradient:
 /// - grad_input = grad_output (identity)
 /// - grad_src = grad_output.gather(axis, index)

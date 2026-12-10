@@ -19,6 +19,10 @@ let c = (&a + &b)?;
 - **Aligned memory**: 32-byte aligned allocations for AVX
 - **Operations**: arithmetic, matmul, transpose, reshape, slice, gather, scatter, reduce, clamp, pad, concat, split, topk, sort
 
+Gather and scatter use tensor coordinates for smaller index shapes. Index
+tensors must have the same rank as the indexed tensor. Gather returns zero
+for invalid index values, scatter skips them, and scatter-add reports an error.
+
 ## Optional Features
 
 ```toml

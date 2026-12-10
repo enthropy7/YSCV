@@ -1,6 +1,7 @@
 //! Advanced indexing/selection: where/masked_fill/scatter/gather/topk/tri/pad.
 
 use super::super::error::TensorError;
+use super::super::shape::increment_coords;
 use super::super::tensor::Tensor;
 
 impl Tensor {
@@ -43,7 +44,8 @@ impl Tensor {
     }
 
     /// Scatter values into self along `axis` at positions given by `index`.
-    /// `src` provides the values. `index` has same shape as `src`.
+    /// `src` and `index` have the same shape. Their non-axis dimensions
+    /// must fit within this tensor. Invalid index values are skipped.
     pub fn scatter(&self, axis: usize, index: &Self, src: &Self) -> Result<Self, TensorError> {
         if index.shape() != src.shape() {
             return Err(TensorError::ShapeMismatch {
@@ -51,68 +53,101 @@ impl Tensor {
                 right: src.shape().to_vec(),
             });
         }
-        if axis >= self.rank() {
-            return Err(TensorError::InvalidAxis {
-                axis,
-                rank: self.rank(),
-            });
-        }
-        let mut out = self.data().to_vec();
-        let shape = index.shape();
-        let outer: usize = shape[..axis].iter().product();
-        let dim = shape[axis];
-        let inner: usize = shape[axis + 1..].iter().product();
-        let self_dim = self.shape()[axis];
-        let self_inner: usize = self.shape()[axis + 1..].iter().product();
-
-        for o in 0..outer {
-            for d in 0..dim {
-                for i in 0..inner {
-                    let src_idx = (o * dim + d) * inner + i;
-                    let target_d = index.data()[src_idx] as usize;
-                    if target_d < self_dim {
-                        let out_idx = (o * self_dim + target_d) * self_inner + i;
-                        if out_idx < out.len() {
-                            out[out_idx] = src.data()[src_idx];
-                        }
-                    }
-                }
+        let offsets = self.axis_index_offsets(axis, index)?;
+        let mut out = self.try_data()?.to_vec();
+        for (offset, &value) in offsets.zip(src.try_data()?) {
+            if let Ok(offset) = offset {
+                out[offset] = value;
             }
         }
         Tensor::from_vec(self.shape().to_vec(), out)
     }
 
     /// Gather elements along `axis` at positions given by `index`.
+    /// Non-axis index dimensions must fit within this tensor. Invalid index
+    /// values produce zeroes in the output.
     pub fn gather(&self, axis: usize, index: &Self) -> Result<Self, TensorError> {
+        let offsets = self.axis_index_offsets(axis, index)?;
+        let source = self.try_data()?;
+        let out = offsets
+            .map(|offset| offset.map_or(0.0, |i| source[i]))
+            .collect();
+        Tensor::from_vec(index.shape().to_vec(), out)
+    }
+
+    pub(super) fn axis_index_offsets<'a>(
+        &'a self,
+        axis: usize,
+        index: &'a Self,
+    ) -> Result<impl Iterator<Item = Result<usize, TensorError>> + 'a, TensorError> {
         if axis >= self.rank() {
             return Err(TensorError::InvalidAxis {
                 axis,
                 rank: self.rank(),
             });
         }
-        let shape = index.shape();
-        let outer: usize = shape[..axis].iter().product();
-        let dim = shape[axis];
-        let inner: usize = shape[axis + 1..].iter().product();
-        let self_dim = self.shape()[axis];
-        let self_inner: usize = self.shape()[axis + 1..].iter().product();
-
-        let mut out = vec![0.0f32; index.len()];
-        for o in 0..outer {
-            for d in 0..dim {
-                for i in 0..inner {
-                    let idx_pos = (o * dim + d) * inner + i;
-                    let src_d = index.data()[idx_pos] as usize;
-                    if src_d < self_dim {
-                        let src_pos = (o * self_dim + src_d) * self_inner + i;
-                        if src_pos < self.len() {
-                            out[idx_pos] = self.data()[src_pos];
-                        }
-                    }
-                }
-            }
+        if index.rank() != self.rank() {
+            return Err(TensorError::InvalidIndexRank {
+                expected: self.rank(),
+                got: index.rank(),
+            });
         }
-        Tensor::from_vec(shape.to_vec(), out)
+        let shape = index.shape();
+        let other_dims = shape
+            .iter()
+            .zip(self.shape())
+            .enumerate()
+            .filter(|(d, _)| *d != axis);
+        if other_dims.clone().any(|(_, (idx, source))| idx > source) {
+            return Err(TensorError::ShapeMismatch {
+                left: index.shape().to_vec(),
+                right: self.shape().to_vec(),
+            });
+        }
+        let full_shape = other_dims.clone().all(|(_, (idx, source))| idx == source);
+        let mut coords = if full_shape {
+            Vec::new()
+        } else {
+            vec![0; self.rank()]
+        };
+        let self_dim = self.shape()[axis];
+        let stride = self.strides()[axis];
+        let block = index.strides()[axis] * shape[axis];
+        Ok(index
+            .try_data()?
+            .iter()
+            .copied()
+            .enumerate()
+            .map(move |(pos, value)| {
+                let base = if full_shape {
+                    (pos / block * self_dim) * stride + pos % stride
+                } else {
+                    let offset = coords
+                        .iter()
+                        .zip(self.strides())
+                        .enumerate()
+                        .filter(|(d, _)| *d != axis)
+                        .map(|(_, (&coord, &stride))| coord * stride)
+                        .sum::<usize>();
+                    increment_coords(&mut coords, shape);
+                    offset
+                };
+                if value < 0.0 || value.fract() != 0.0 {
+                    return Err(TensorError::InvalidIndexValue {
+                        axis,
+                        bits: value.to_bits(),
+                    });
+                }
+                let index = value as usize;
+                if index >= self_dim {
+                    return Err(TensorError::IndexOutOfBounds {
+                        axis,
+                        index,
+                        dim: self_dim,
+                    });
+                }
+                Ok(base + index * stride)
+            }))
     }
 
     /// Returns the top-k values and their indices along the last axis.
@@ -122,20 +157,18 @@ impl Tensor {
         }
         let last_dim = *self.shape().last().expect("non-empty shape");
         let k = k.min(last_dim);
-        let outer: usize = self.len() / last_dim;
+        let outer = self.len().checked_div(last_dim).unwrap_or(0);
+        let data = self.try_data()?;
 
         let mut values = Vec::with_capacity(outer * k);
         let mut indices = Vec::with_capacity(outer * k);
 
         for o in 0..outer {
             let start = o * last_dim;
-            let slice = &self.data()[start..start + last_dim];
+            let slice = &data[start..start + last_dim];
             let mut idx_vec: Vec<usize> = (0..last_dim).collect();
-            idx_vec.sort_unstable_by(|&a, &b| {
-                slice[b]
-                    .partial_cmp(&slice[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            idx_vec
+                .sort_unstable_by(|&a, &b| slice[b].total_cmp(&slice[a]).then_with(|| a.cmp(&b)));
             for &i in &idx_vec[..k] {
                 values.push(slice[i]);
                 indices.push(i as f32);

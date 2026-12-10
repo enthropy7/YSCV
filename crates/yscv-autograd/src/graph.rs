@@ -544,6 +544,7 @@ impl Graph {
     /// Gathers elements along `axis` using an index tensor (from another node).
     ///
     /// For each position in the index tensor, retrieves the value from `input` at the index along `axis`.
+    /// Invalid index values produce zero and contribute no input gradient.
     pub fn gather(
         &mut self,
         input: NodeId,

@@ -2,7 +2,6 @@
 //! chunking, scatter-add, and scalar extraction.
 
 use super::super::error::TensorError;
-use super::super::shape::increment_coords;
 use super::super::tensor::Tensor;
 
 // ── Advanced tensor operations ──────────────────────────────────────────
@@ -362,54 +361,18 @@ impl Tensor {
     ///
     /// For `dim=1`: `self[i][index[i][j][k]][k] += src[i][j][k]`
     pub fn scatter_add(&self, dim: usize, index: &Self, src: &Self) -> Result<Self, TensorError> {
-        if dim >= self.rank() {
-            return Err(TensorError::InvalidAxis {
-                axis: dim,
-                rank: self.rank(),
-            });
-        }
-        if index.rank() != self.rank() {
-            return Err(TensorError::InvalidIndexRank {
-                expected: self.rank(),
-                got: index.rank(),
-            });
-        }
+        let offsets = self.axis_index_offsets(dim, index)?;
         if src.shape() != index.shape() {
             return Err(TensorError::ShapeMismatch {
                 left: src.shape().to_vec(),
                 right: index.shape().to_vec(),
             });
         }
-
-        let self_shape = self.shape();
-        let idx_shape = index.shape();
-        let idx_data = index.data();
-        let src_data = src.data();
-        let ndim = self.rank();
-
-        let mut out = self.data().to_vec();
-        let mut coords = vec![0usize; ndim];
-
-        for pos in 0..index.len() {
-            let idx_val = idx_data[pos] as usize;
-            if idx_val >= self_shape[dim] {
-                return Err(TensorError::IndexOutOfBounds {
-                    axis: dim,
-                    index: idx_val,
-                    dim: self_shape[dim],
-                });
-            }
-
-            let mut dst_offset = 0;
-            for d in 0..ndim {
-                let c = if d == dim { idx_val } else { coords[d] };
-                dst_offset += c * self.strides()[d];
-            }
-            out[dst_offset] += src_data[pos];
-
-            increment_coords(&mut coords, idx_shape);
+        let mut out = self.try_data()?.to_vec();
+        for (offset, &value) in offsets.zip(src.try_data()?) {
+            out[offset?] += value;
         }
 
-        Tensor::from_vec(self_shape.to_vec(), out)
+        Tensor::from_vec(self.shape().to_vec(), out)
     }
 }

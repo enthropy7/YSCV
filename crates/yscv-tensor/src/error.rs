@@ -26,6 +26,8 @@ pub enum TensorError {
         index: usize,
         dim: usize,
     },
+    #[error("index at axis {axis} must be a non-negative integer, got {}", f32::from_bits(*bits))]
+    InvalidIndexValue { axis: usize, bits: u32 },
     #[error("dtype mismatch: expected {expected:?}, got {got:?}")]
     DTypeMismatch { expected: DType, got: DType },
     #[error("{op} requires a rank-{expected} tensor, got rank {got}")]

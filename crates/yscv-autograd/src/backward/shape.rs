@@ -137,8 +137,35 @@ pub(crate) fn gather_backward(
     let ax = axis as usize;
     let input_shape = graph.node(input)?.value.shape().to_vec();
     let idx_tensor = &graph.nodes[index.0].value;
+    let axis_size = input_shape[ax];
     let zeros = Tensor::zeros(input_shape)?;
-    let input_grad = zeros.scatter_add(ax, idx_tensor, &upstream)?;
+    let input_grad = if axis_size == 0 {
+        zeros
+    } else {
+        match zeros.scatter_add(ax, idx_tensor, &upstream) {
+            Ok(gradient) => gradient,
+            Err(
+                yscv_tensor::TensorError::IndexOutOfBounds { .. }
+                | yscv_tensor::TensorError::InvalidIndexValue { .. },
+            ) => {
+                // Invalid gathers return constant zero and contribute no gradient.
+                let mut valid = idx_tensor.clone();
+                let mut upstream = upstream;
+                for (value, gradient) in valid
+                    .try_data_mut()?
+                    .iter_mut()
+                    .zip(upstream.try_data_mut()?)
+                {
+                    if *value < 0.0 || value.fract() != 0.0 || *value as usize >= axis_size {
+                        *value = 0.0;
+                        *gradient = 0.0;
+                    }
+                }
+                zeros.scatter_add(ax, &valid, &upstream)?
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
     graph.accumulate_grad(input, input_grad)?;
     Ok(())
 }
