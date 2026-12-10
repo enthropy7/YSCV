@@ -44,13 +44,13 @@ independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,
 adaptive quantization groups, and luma and chroma deblocking and SAO. The
 software decoder reads WPP rows and uniform or explicit tile grids in separate
 streams. The tested streams use flat scaling and have transform skip disabled.
-The software decoder also handles single-slice P/B pictures with full-size
-inter prediction units, explicit short-term references and unweighted
-prediction. Motion compensation uses quarter-pel luma and eighth-pel chroma
-interpolation. This path accepts the first reference in each list and the first
-spatial merge candidate, with temporal MVP disabled. The decoder returns RGB8
-with the source bit depth. Other HEVC streams still use experimental
-reconstruction.
+Software parity tests also cover single-slice P/B pictures with explicit
+short-term references, unweighted prediction, and full-size, rectangular
+and asymmetric inter prediction units. Motion compensation uses quarter-pel
+luma and eighth-pel chroma interpolation. This path accepts the first
+reference in each list and the first spatial merge candidate, with temporal
+MVP disabled. The decoder returns RGB8 with the source bit depth. Other HEVC
+streams still use experimental reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
 references and flat scaling matrices. HEVC Main and Main 10 support I/P/B

@@ -221,11 +221,11 @@ const INIT_VALUES_B_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93,
     // coded sub-block flags
     121, 140, 61, 154,
-    // significance flags
-    139, 153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153,
-    154, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153,
-    154, 170, 153, 138, 138, 122, 121, 122, 121, 167, 151, 183,
-    140, 151, 183, 140, 141, 111, 140, 140,
+    // significance flags (H.265 Table 9-29, B slice, contexts 88–131)
+    170, 154, 139, 153, 139, 123, 123, 63, 124, 166, 183, 140,
+    136, 153, 154, 166, 183, 140, 136, 153, 154, 166, 183, 140,
+    136, 153, 154, 170, 153, 138, 138, 122, 121, 122, 121, 167,
+    151, 183, 140, 151, 183, 140, 141, 111,
     // level flags
     154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149, 136,
     153, 121, 136, 122, 169, 208, 166, 167, 154, 152, 167, 182,
@@ -673,11 +673,20 @@ pub(crate) struct HevcInterSlice<'a> {
     pub(crate) cabac_init: bool,
     pub(crate) active_refs: [u8; 2],
     pub(crate) mvd_l1_zero: bool,
+    pub(crate) amp_enabled: bool,
     pub(crate) merge_region_log2: u8,
     pub(crate) poc: i32,
 }
 
 type InterMotion = [Option<HevcMv>; 2];
+
+#[derive(Clone, Copy)]
+struct PredictionBlock {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
 
 /// Decode one independent slice in tile scan order.
 pub(crate) fn decode_base_ctus<'a>(
@@ -719,7 +728,6 @@ pub(crate) fn decode_base_ctus<'a>(
         tile: TileBounds::full(width, height),
         inter,
         motion_field: vec![[None; 2]; if inter.is_some() { pixels / 16 } else { 0 }],
-        motion: [None; 2],
         luma_coded: vec![
             false;
             if inter.is_some() && deblock_offsets.is_some() {
@@ -869,7 +877,6 @@ struct BasePicture<'a> {
     tile: TileBounds,
     inter: Option<HevcInterSlice<'a>>,
     motion_field: Vec<InterMotion>,
-    motion: InterMotion,
     luma_coded: Vec<bool>,
     skip_blocks: Vec<bool>,
     transform_edges: Vec<u8>,
@@ -941,7 +948,8 @@ impl<'a> BasePicture<'a> {
         let mut skip = false;
         let mut intra = true;
         let mut has_residual = true;
-        if let Some(prediction) = self.inter {
+        let mut split_prediction = false;
+        if let Some(inter) = self.inter {
             let left = x > self.tile.col_start && self.skip_blocks[block - 1];
             let above = y > self.tile.row_start && self.skip_blocks[block - stride];
             let ctx = CTX_CU_SKIP_FLAG + usize::from(left) + usize::from(above);
@@ -955,39 +963,85 @@ impl<'a> BasePicture<'a> {
                     .cabac
                     .decode_decision(&mut self.cabac.contexts[CTX_PRED_MODE_FLAG]);
             if !intra {
-                if !skip
-                    && !self
-                        .cabac
-                        .cabac
-                        .decode_decision(&mut self.cabac.contexts[CTX_PART_MODE])
-                {
-                    return None;
-                }
-                let merge = skip
-                    || self
-                        .cabac
-                        .cabac
-                        .decode_decision(&mut self.cabac.contexts[CTX_MERGE_FLAG]);
-                if merge {
-                    if prediction.candidates > 1
-                        && self
+                let whole = PredictionBlock {
+                    x,
+                    y,
+                    width: size,
+                    height: size,
+                };
+                let (parts, count) =
+                    self.inter_partitions(whole, log2_size, skip, inter.amp_enabled);
+                split_prediction = count != 1;
+                let mut whole_merge = false;
+                for (index, &part) in parts[..count].iter().enumerate() {
+                    let merge = skip
+                        || self
                             .cabac
                             .cabac
-                            .decode_decision(&mut self.cabac.contexts[CTX_FIRST_MERGE_INDEX])
+                            .decode_decision(&mut self.cabac.contexts[CTX_MERGE_FLAG]);
+                    let motion = if merge {
+                        if inter.candidates > 1
+                            && self
+                                .cabac
+                                .cabac
+                                .decode_decision(&mut self.cabac.contexts[CTX_FIRST_MERGE_INDEX])
+                        {
+                            return None;
+                        }
+                        whole_merge = !split_prediction;
+                        let single_list = inter.merge_region_log2 > 2 && size == 8;
+                        let (merge_block, skip_left, skip_above) = if single_list {
+                            (whole, false, false)
+                        } else {
+                            (
+                                part,
+                                count == 2 && index == 1 && part.x != x,
+                                count == 2 && index == 1 && part.y != y,
+                            )
+                        };
+                        let mut motion =
+                            self.first_merge_motion(merge_block, inter, skip_left, skip_above);
+                        if part.width + part.height == 12
+                            && motion[0].is_some()
+                            && motion[1].is_some()
+                        {
+                            motion[1] = None;
+                        }
+                        motion
+                    } else {
+                        self.read_motion(part, depth, inter)?
+                    };
+                    let start = part.y / 4 * stride + part.x / 4;
+                    for row in self.motion_field[start..]
+                        .chunks_mut(stride)
+                        .take(part.height / 4)
                     {
-                        return None;
+                        row[..part.width / 4].fill(motion);
                     }
-                    self.motion = self.first_merge_motion(x, y, size, prediction);
-                } else {
-                    self.motion = self.read_motion((x, y), size, depth, prediction)?;
-                    has_residual = self
-                        .cabac
-                        .cabac
-                        .decode_decision(&mut self.cabac.contexts[CTX_ROOT_CBF]);
+                    if count != 1 && !self.transform_edges.is_empty() {
+                        if part.y != y {
+                            for block in &mut self.transform_edges[start..start + part.width / 4] {
+                                *block |= 8;
+                            }
+                        }
+                        if part.x != x {
+                            for block in self.transform_edges[start..]
+                                .iter_mut()
+                                .step_by(stride)
+                                .take(part.height / 4)
+                            {
+                                *block |= 4;
+                            }
+                        }
+                    }
+                    self.predict_inter_block(part, inter, motion)?;
                 }
-                for row in self.motion_field[block..].chunks_mut(stride).take(size / 4) {
-                    row[..size / 4].fill(self.motion);
-                }
+                has_residual = !skip
+                    && (whole_merge
+                        || self
+                            .cabac
+                            .cabac
+                            .decode_decision(&mut self.cabac.contexts[CTX_ROOT_CBF]));
             }
         }
         if skip {
@@ -995,12 +1049,8 @@ impl<'a> BasePicture<'a> {
                 row[..size / 4].fill(true);
             }
         }
-        if !intra && (skip || !has_residual) {
+        if !intra && !has_residual {
             self.mark_transform_edges(x, y, log2_size);
-            self.reconstruct(0, (x, y), log2_size, None, false, 0)?;
-            for component in 1..=2 {
-                self.reconstruct(component, (x / 2, y / 2), log2_size - 1, None, false, 0)?;
-            }
         } else if intra {
             let nxn = log2_size == self.sps.log2_min_cb_size
                 && !self
@@ -1046,11 +1096,126 @@ impl<'a> BasePicture<'a> {
             };
             self.transform_tree((x, y), log2_size, 0, 0, [true; 2], Some(chroma_mode), nxn)?;
         } else {
-            self.transform_tree((x, y), log2_size, 0, 0, [true; 2], None, false)?;
+            self.transform_tree((x, y), log2_size, 0, 0, [true; 2], None, split_prediction)?;
         }
         if !self.block_qps.is_empty() {
             for row in self.block_qps[block..].chunks_mut(stride).take(size / 4) {
                 row[..size / 4].fill(self.luma_qp as i8);
+            }
+        }
+        Some(())
+    }
+
+    fn inter_partitions(
+        &mut self,
+        whole: PredictionBlock,
+        log2_size: u8,
+        skip: bool,
+        amp_enabled: bool,
+    ) -> ([PredictionBlock; 4], usize) {
+        let mut parts = [whole; 4];
+        let state = &mut self.cabac;
+        if skip
+            || state
+                .cabac
+                .decode_decision(&mut state.contexts[CTX_PART_MODE])
+        {
+            return (parts, 1);
+        }
+        let horizontal = state
+            .cabac
+            .decode_decision(&mut state.contexts[CTX_PART_MODE + 1]);
+        let at_minimum = log2_size == self.sps.log2_min_cb_size;
+        let size = whole.width;
+        let half = size / 2;
+        if !horizontal
+            && at_minimum
+            && log2_size > 3
+            && !state
+                .cabac
+                .decode_decision(&mut state.contexts[CTX_PART_MODE + 2])
+        {
+            for (index, part) in parts.iter_mut().enumerate() {
+                part.x += index % 2 * half;
+                part.y += index / 2 * half;
+                part.width = half;
+                part.height = half;
+            }
+            return (parts, 4);
+        }
+        let split = if !at_minimum
+            && amp_enabled
+            && !state
+                .cabac
+                .decode_decision(&mut state.contexts[CTX_PART_MODE + 3])
+        {
+            if state.cabac.decode_bypass() {
+                size * 3 / 4
+            } else {
+                size / 4
+            }
+        } else {
+            half
+        };
+        if horizontal {
+            parts[0].height = split;
+            parts[1].y += split;
+            parts[1].height = size - split;
+        } else {
+            parts[0].width = split;
+            parts[1].x += split;
+            parts[1].width = size - split;
+        }
+        (parts, 2)
+    }
+
+    fn predict_inter_block(
+        &mut self,
+        part: PredictionBlock,
+        inter: HevcInterSlice<'_>,
+        motion: InterMotion,
+    ) -> Option<()> {
+        let depth = self.sps.bit_depth_luma;
+        let max_value = (1 << depth) - 1;
+        let count = motion.into_iter().flatten().count() as u8;
+        let shift = 14 - depth + count - 1;
+        let rounding = 1 << (shift - 1);
+        let mut prediction = [0; 4096];
+        for (component, plane) in self.planes.iter_mut().enumerate() {
+            let chroma = usize::from(component != 0);
+            let stride = self.sps.pic_width as usize >> chroma;
+            let x = part.x >> chroma;
+            let y = part.y >> chroma;
+            let width = part.width >> chroma;
+            let height = part.height >> chroma;
+            let prediction = &mut prediction[..width * height];
+            prediction.fill(0);
+            for (reference, motion) in [Some(inter.list0), inter.list1].into_iter().zip(motion) {
+                let Some(motion) = motion else {
+                    continue;
+                };
+                let reference = reference?;
+                let src = match component {
+                    0 => &reference.luma,
+                    1 => &reference.cb,
+                    _ => &reference.cr,
+                };
+                interpolate_motion_block(
+                    src,
+                    stride,
+                    (x, y),
+                    (width, height),
+                    motion,
+                    component == 0,
+                    depth,
+                    prediction,
+                );
+            }
+            for (row, line) in prediction.chunks_exact(width).enumerate() {
+                let start = (y + row) * stride + x;
+                for (dst, &value) in plane[start..start + width].iter_mut().zip(line) {
+                    *dst = ((value + rounding) >> shift).clamp(0, max_value) as u16;
+                }
             }
         }
         Some(())
@@ -1072,7 +1237,7 @@ impl<'a> BasePicture<'a> {
                 (0, 1, !index.is_multiple_of(width)),
                 (1, width, index >= width),
             ] {
-                if tu & (1 << shift) == 0 || !inside {
+                if tu & (5 << shift) == 0 || !inside {
                     continue;
                 }
                 let prev_index = index - offset;
@@ -1080,7 +1245,8 @@ impl<'a> BasePicture<'a> {
                 let strength = if current == [None; 2] || previous == [None; 2] {
                     2
                 } else {
-                    let residual = self.luma_coded[index] || self.luma_coded[prev_index];
+                    let residual = tu & (1 << shift) != 0
+                        && (self.luma_coded[index] || self.luma_coded[prev_index]);
                     let close = |a: Option<HevcMv>, b: Option<HevcMv>| match (a, b) {
                         (None, None) => true,
                         (Some(a), Some(b)) => a.x.abs_diff(b.x) < 4 && a.y.abs_diff(b.y) < 4,
@@ -1113,22 +1279,30 @@ impl<'a> BasePicture<'a> {
 
     fn first_merge_motion(
         &self,
-        x: usize,
-        y: usize,
-        size: usize,
+        part: PredictionBlock,
         inter: HevcInterSlice<'_>,
+        skip_left: bool,
+        skip_above: bool,
     ) -> InterMotion {
         let region = inter.merge_region_log2;
-        let (x, y, size) = (x as isize, y as isize, size as isize);
+        let (x, y, w, h) = (
+            part.x as isize,
+            part.y as isize,
+            part.width as isize,
+            part.height as isize,
+        );
         // A1, B1, B0, A0, B2.
         let neighbors = [
-            (x - 1, y + size - 1),
-            (x + size - 1, y - 1),
-            (x + size, y - 1),
-            (x - 1, y + size),
+            (x - 1, y + h - 1),
+            (x + w - 1, y - 1),
+            (x + w, y - 1),
+            (x - 1, y + h),
             (x - 1, y - 1),
         ];
-        for (nx, ny) in neighbors {
+        for (i, (nx, ny)) in neighbors.into_iter().enumerate() {
+            if (i == 0 && skip_left) || (i == 1 && skip_above) {
+                continue;
+            }
             if (x >> region, y >> region) != (nx >> region, ny >> region)
                 && let Some(motion) = self.motion_at(nx, ny)
             {
@@ -1143,17 +1317,17 @@ impl<'a> BasePicture<'a> {
 
     fn read_motion(
         &mut self,
-        position: (usize, usize),
-        size: usize,
+        part: PredictionBlock,
         depth: u8,
         inter: HevcInterSlice<'_>,
     ) -> Option<InterMotion> {
         let state = &mut self.cabac;
         let (active, bi) = if inter.list1.is_none() {
             ([true, false], false)
-        } else if state
-            .cabac
-            .decode_decision(&mut state.contexts[CTX_INTER_PRED_IDC + usize::from(depth)])
+        } else if part.width + part.height != 12
+            && state
+                .cabac
+                .decode_decision(&mut state.contexts[CTX_INTER_PRED_IDC + usize::from(depth)])
         {
             ([true, true], true)
         } else {
@@ -1185,7 +1359,7 @@ impl<'a> BasePicture<'a> {
                     .cabac
                     .decode_decision(&mut state.contexts[CTX_MVP_FLAG]),
             );
-            let predictor = self.motion_predictors(position, size, list, inter)[index];
+            let predictor = self.motion_predictors(part, list, inter)[index];
             motion[list] = Some(HevcMv {
                 x: predictor.x.wrapping_add(difference.x),
                 y: predictor.y.wrapping_add(difference.y),
@@ -1196,19 +1370,23 @@ impl<'a> BasePicture<'a> {
 
     fn motion_predictors(
         &self,
-        (x, y): (usize, usize),
-        size: usize,
+        part: PredictionBlock,
         list: usize,
         inter: HevcInterSlice<'_>,
     ) -> [HevcMv; 2] {
-        let (x, y, size) = (x as isize, y as isize, size as isize);
+        let (x, y, w, h) = (
+            part.x as isize,
+            part.y as isize,
+            part.width as isize,
+            part.height as isize,
+        );
         let left = [
-            self.motion_at(x - 1, y + size),
-            self.motion_at(x - 1, y + size - 1),
+            self.motion_at(x - 1, y + h),
+            self.motion_at(x - 1, y + h - 1),
         ];
         let above = [
-            self.motion_at(x + size, y - 1),
-            self.motion_at(x + size - 1, y - 1),
+            self.motion_at(x + w, y - 1),
+            self.motion_at(x + w - 1, y - 1),
             self.motion_at(x - 1, y - 1),
         ];
         let refs = [
@@ -1270,16 +1448,16 @@ impl<'a> BasePicture<'a> {
         index: usize,
         mut chroma_coded: [bool; 2],
         chroma_mode: Option<u8>,
-        nxn: bool,
+        split_prediction: bool,
     ) -> Option<()> {
         let max_log2 = self.sps.log2_min_transform_size + self.sps.log2_diff_max_min_transform_size;
         let max_depth = if chroma_mode.is_some() {
-            self.sps.max_transform_hierarchy_depth_intra + u8::from(nxn)
+            self.sps.max_transform_hierarchy_depth_intra + u8::from(split_prediction)
         } else {
             self.sps.max_transform_hierarchy_depth_inter
         };
         let split = log2_size > max_log2
-            || (depth == 0 && nxn)
+            || (depth == 0 && split_prediction && (chroma_mode.is_some() || max_depth == 0))
             || (log2_size > self.sps.log2_min_transform_size
                 && depth < max_depth
                 && self.cabac.cabac.decode_decision(
@@ -1304,7 +1482,7 @@ impl<'a> BasePicture<'a> {
                     index,
                     chroma_coded,
                     chroma_mode,
-                    nxn,
+                    split_prediction,
                 )?;
             }
             return Some(());
@@ -1398,11 +1576,10 @@ impl<'a> BasePicture<'a> {
         let depth = self.sps.bit_depth_luma;
         let size = 1 << log2_size;
         let count = size * size;
-        let residual = if !coded && mode.is_none() {
-            &mut self.residual[..0]
-        } else {
-            &mut self.residual[..count]
-        };
+        if !coded && mode.is_none() {
+            return Some(());
+        }
+        let residual = &mut self.residual[..count];
         if coded {
             let scan = if log2_size == 2 || (log2_size == 3 && luma) {
                 match mode {
@@ -1441,44 +1618,13 @@ impl<'a> BasePicture<'a> {
         let stride = self.sps.pic_width as usize >> shift;
         let plane = &mut self.planes[component];
         let Some(mode) = mode else {
-            let inter = self.inter?;
-            let component_plane = |reference: &'a HevcReferencePicture| -> &'a [u16] {
-                match component {
-                    0 => &reference.luma,
-                    1 => &reference.cb,
-                    _ => &reference.cr,
-                }
-            };
-            let references = [Some(inter.list0), inter.list1];
-            let mut prediction = [0; 4096];
-            let mut count_refs = 0;
-            for (reference, motion) in references.into_iter().zip(self.motion) {
-                let Some(motion) = motion else {
-                    continue;
-                };
-                let reference = component_plane(reference?);
-                interpolate_motion_block(
-                    reference,
-                    stride,
-                    (x, y),
-                    size,
-                    motion,
-                    luma,
-                    depth,
-                    &mut prediction[..count],
-                );
-                count_refs += 1;
-            }
-            let shift = 14 - depth + count_refs - 1;
-            let rounding = 1 << (shift - 1);
             let max_value = (1 << depth) - 1;
-            for row in 0..size {
-                let start = (y + row) * stride + x;
-                for col in 0..size {
-                    let index = row * size + col;
-                    let value = residual.get(index).copied().unwrap_or(0);
-                    let pred = ((prediction[index] + rounding) >> shift).clamp(0, max_value);
-                    plane[start + col] = (pred + value).clamp(0, max_value) as u16;
+            for (line, dst) in residual
+                .chunks_exact(size)
+                .zip(plane[y * stride + x..].chunks_mut(stride))
+            {
+                for (&value, sample) in line.iter().zip(dst) {
+                    *sample = (i32::from(*sample) + value).clamp(0, max_value) as u16;
                 }
             }
             return Some(());

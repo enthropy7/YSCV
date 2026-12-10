@@ -193,6 +193,43 @@ fn software_hevc_inter_gops_match_ffmpeg() -> Result<(), Box<dyn std::error::Err
                 0x466a0d1758ac69b6,
             ],
         ),
+        // libx265 at CRF 20, testsrc2, rectangular and asymmetric prediction,
+        // fractional motion, unweighted P/B, one reference per list, no TMVP.
+        (
+            "main_pb_amp_160x96.mp4",
+            160,
+            96,
+            8,
+            [
+                0x92c86c96f4b7b121,
+                0x4c4a101f923a0760,
+                0x8658913690147ef7,
+                0xb29617c38a93add3,
+                0x28ce09d614f9288c,
+                0xdde146cf6e6ca087,
+                0x8694f583797c3d58,
+                0xe2e617341d0d2501,
+                0x2cc38515203d6f5f,
+            ],
+        ),
+        // Moving Main 10 with full-size prediction, WPP, SAO and deblocking.
+        (
+            "main10_pb_motion_wpp_318x238.mp4",
+            318,
+            238,
+            10,
+            [
+                0x6fbe40d8737b738c,
+                0x753c5367f01e5ef0,
+                0x53dc454a96945392,
+                0xec06b2dd0e6a0d6a,
+                0x57e660f5f269e191,
+                0x0b438c4df0777a6a,
+                0xb034358c4a51c80b,
+                0x4ab5239c961ce21a,
+                0x13cb29af13820719,
+            ],
+        ),
     ];
     for (name, width, height, bit_depth, digests) in cases {
         let mut reader = Mp4VideoReader::open(&fixture(name))?;

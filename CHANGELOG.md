@@ -80,9 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tile grids in single-slice pictures. FFmpeg parity tests cover 16×16, 32×32
   and 64×64 CTUs.
 - **HEVC software P/B pictures.** Parse independent P/B slices with explicit
-  short-term references. Decode unweighted 2Nx2N prediction with spatial
-  motion vectors, fractional interpolation, residuals and in-loop filters.
-  Regression tests cover Main P/B and reordered Main 10 P/B pictures.
+  short-term references. Decode full-size, rectangular and asymmetric
+  unweighted prediction blocks with fractional motion compensation and
+  in-loop filters. Correct CABAC significance contexts for B slices.
+  Regression tests cover Main and Main 10 P/B pictures, including WPP.
 - **HEVC VA-API.** Main and Main 10 streams with independent slices and
   explicit short-term references use hardware decoding. The MP4 reader
   presents I/P/B pictures in timestamp order. Weighted prediction, temporal

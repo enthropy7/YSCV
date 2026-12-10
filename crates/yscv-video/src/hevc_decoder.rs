@@ -420,7 +420,6 @@ pub(crate) struct HevcSpsMetadata {
     pub(crate) max_dpb_minus1: [u32; 7],
     #[cfg(all(target_os = "linux", feature = "vaapi"))]
     pub(crate) max_reorder: [u32; 7],
-    #[cfg(all(target_os = "linux", feature = "vaapi"))]
     pub(crate) amp_enabled: bool,
     pub(crate) scaling_list_enabled: bool,
     pub(crate) uses_long_term_refs: bool,
@@ -640,7 +639,6 @@ pub(crate) fn parse_hevc_sps_with_window(
             max_dpb_minus1: _max_dpb_minus1,
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
             max_reorder: _max_reorder,
-            #[cfg(all(target_os = "linux", feature = "vaapi"))]
             amp_enabled: _amp_enabled != 0,
             scaling_list_enabled,
             uses_long_term_refs: tail.is_none(),
@@ -1940,6 +1938,7 @@ pub struct HevcDecoder {
     base_previous_poc: Option<i32>,
     base_inter_sps_supported: bool,
     base_temporal_mvp: bool,
+    base_amp_enabled: bool,
     /// Decoded Picture Buffer for inter prediction reference frames.
     dpb: super::hevc_inter::HevcDpb,
     /// Picture Order Count counter.
@@ -1973,6 +1972,7 @@ impl HevcDecoder {
             base_previous_poc: None,
             base_inter_sps_supported: false,
             base_temporal_mvp: false,
+            base_amp_enabled: false,
             dpb: super::hevc_inter::HevcDpb::new(16),
             mv_field_buf: Vec::new(),
             cu_buf: Vec::new(),
@@ -2189,6 +2189,7 @@ impl HevcDecoder {
                 cabac_init,
                 active_refs: active,
                 mvd_l1_zero,
+                amp_enabled: self.base_amp_enabled,
                 merge_region_log2,
                 poc,
             })
@@ -2395,6 +2396,7 @@ impl HevcDecoder {
                 self.base_sps_supported = metadata.main_profile && !metadata.scaling_list_enabled;
                 self.base_inter_sps_supported = !metadata.uses_long_term_refs;
                 self.base_temporal_mvp = metadata.temporal_mvp;
+                self.base_amp_enabled = metadata.amp_enabled;
                 self.base_previous_poc = None;
                 Ok(None)
             }

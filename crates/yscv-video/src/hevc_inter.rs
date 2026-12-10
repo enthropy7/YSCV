@@ -309,7 +309,7 @@ pub(crate) fn interpolate_motion_block(
     plane: &[u16],
     stride: usize,
     (x, y): (usize, usize),
-    size: usize,
+    (block_width, block_height): (usize, usize),
     motion: HevcMv,
     luma: bool,
     bit_depth: u8,
@@ -328,10 +328,11 @@ pub(crate) fn interpolate_motion_block(
     };
     if fx == 0 && fy == 0 {
         let shift = 14 - bit_depth;
-        if x >= 0 && y >= 0 && x + size as i32 <= width && y + size as i32 <= height {
+        if x >= 0 && y >= 0 && x + block_width as i32 <= width && y + block_height as i32 <= height
+        {
             let start = y as usize * stride + x as usize;
             for (dst, src) in output
-                .chunks_exact_mut(size)
+                .chunks_exact_mut(block_width)
                 .zip(plane[start..].chunks(stride))
             {
                 for (value, &sample) in dst.iter_mut().zip(src) {
@@ -339,7 +340,7 @@ pub(crate) fn interpolate_motion_block(
                 }
             }
         } else {
-            for (row, dst) in output.chunks_exact_mut(size).enumerate() {
+            for (row, dst) in output.chunks_exact_mut(block_width).enumerate() {
                 let sy = y + row as i32;
                 for (col, value) in dst.iter_mut().enumerate() {
                     *value += sample(x + col as i32, sy) << shift;
@@ -359,7 +360,7 @@ pub(crate) fn interpolate_motion_block(
     let shift = bit_depth - 8;
     let radius = (horizontal.len() / 2 - 1) as i32;
     if fx == 0 || fy == 0 {
-        for (row, dst) in output.chunks_exact_mut(size).enumerate() {
+        for (row, dst) in output.chunks_exact_mut(block_width).enumerate() {
             let sy = y + row as i32;
             for (col, value) in dst.iter_mut().enumerate() {
                 let sx = x + col as i32;
@@ -374,8 +375,8 @@ pub(crate) fn interpolate_motion_block(
         return;
     }
     let mut intermediate = [0; 64 * (64 + 7)];
-    let intermediate = &mut intermediate[..size * (size + vertical.len() - 1)];
-    for (row, dst) in intermediate.chunks_exact_mut(size).enumerate() {
+    let intermediate = &mut intermediate[..block_width * (block_height + vertical.len() - 1)];
+    for (row, dst) in intermediate.chunks_exact_mut(block_width).enumerate() {
         let sy = y + row as i32 - radius;
         for (col, value) in dst.iter_mut().enumerate() {
             *value = motion_filter_sum(horizontal, radius, |delta| {
@@ -383,12 +384,12 @@ pub(crate) fn interpolate_motion_block(
             }) >> shift;
         }
     }
-    for (row, dst) in output.chunks_exact_mut(size).enumerate() {
+    for (row, dst) in output.chunks_exact_mut(block_width).enumerate() {
         for (col, value) in dst.iter_mut().enumerate() {
             let sum: i32 = vertical
                 .iter()
                 .enumerate()
-                .map(|(k, &weight)| i32::from(weight) * intermediate[(row + k) * size + col])
+                .map(|(k, &weight)| i32::from(weight) * intermediate[(row + k) * block_width + col])
                 .sum();
             *value += sum >> 6;
         }
