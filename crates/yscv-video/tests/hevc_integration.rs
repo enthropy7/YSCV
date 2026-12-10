@@ -1,8 +1,9 @@
 //! HEVC integration tests against committed test fixtures.
 //!
 //! The fixtures in `tests/fixtures/hevc/` exercise the public MP4 reader.
-//! Reference checks use digests generated from FFmpeg-decoded YUV samples,
-//! with the same RGB conversion as YSCV. Tests run without FFmpeg installed.
+//! Reference checks use digests generated from FFmpeg or libde265 YUV
+//! samples, with the same RGB conversion as YSCV. Tests run without either
+//! decoder installed.
 
 use std::path::PathBuf;
 use yscv_video::Mp4VideoReader;
@@ -118,7 +119,7 @@ fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn software_hevc_inter_gops_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+fn software_hevc_inter_gops_match_references() -> Result<(), Box<dyn std::error::Error>> {
     // libx265 at QP 16, predicated on zero motion with temporal MVP, weights,
     // and subpel search disabled. The gradient and both chroma planes change
     // each frame. The Main 10 clip contains five B pictures.
@@ -228,6 +229,26 @@ fn software_hevc_inter_gops_match_ffmpeg() -> Result<(), Box<dyn std::error::Err
                 0xb034358c4a51c80b,
                 0x4ab5239c961ce21a,
                 0x13cb29af13820719,
+            ],
+        ),
+        // libx265 Main 10 testsrc2, 16×16 CTUs, unweighted P/B, one reference
+        // per list, SAO and deblocking. The libde265 1.1.3 reference matches
+        // the Cr samples at both CTU corners where FFmpeg 9.0.2 differs.
+        (
+            "main10_pb_motion_ctu16_128x96.mp4",
+            128,
+            96,
+            10,
+            [
+                0xae945587d7244b20,
+                0xddb8e83b3bc59d1b,
+                0xf0e5714fb6962cc0,
+                0x4f9f665f169d277a,
+                0x7231c87974569804,
+                0xb2a2f33d75777323,
+                0x57f47555a58ff4fe,
+                0xda8a3e2397e6d9f0,
+                0x473c95aaec2879a0,
             ],
         ),
     ];
