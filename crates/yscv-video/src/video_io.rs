@@ -674,15 +674,13 @@ impl Mp4VideoReader {
             let Mp4Decoder::Hevc(ref mut decoder) = self.decoder else {
                 return Ok(None);
             };
-            for nal in parse_length_prefixed_nals(&sample, self.nal_length_size) {
-                if let Some(mut frame) = decoder.decode_nal(&nal)? {
-                    frame.timestamp_us = self.sample_timestamps[index];
-                    if self.pending_timestamps.is_empty() {
-                        return Ok(Some(frame));
-                    }
-                    self.queue_frame(frame, index)?;
-                    break;
+            let nals = parse_length_prefixed_nals(&sample, self.nal_length_size);
+            if let Some(mut frame) = decoder.decode_access_unit(&nals)? {
+                frame.timestamp_us = self.sample_timestamps[index];
+                if self.pending_timestamps.is_empty() {
+                    return Ok(Some(frame));
                 }
+                self.queue_frame(frame, index)?;
             }
         }
     }

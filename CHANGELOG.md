@@ -86,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for B slices. Use the signalled reference indices and spatial, temporal,
   combined and zero-motion merge candidates. Decode CRA and leading pictures
   for open GOPs, and suppress associated RASL pictures on random access.
+  Assemble independent slices starting on CTU rows in the MP4 reader.
   Regression tests cover Main and Main 10 P/B pictures, including WPP.
 - **HEVC VA-API.** Main and Main 10 streams with independent slices and
   explicit short-term references use hardware decoding. The MP4 reader

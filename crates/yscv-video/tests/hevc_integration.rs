@@ -450,6 +450,31 @@ fn software_hevc_sps_reference_sets_match_ffmpeg() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[test]
+fn software_hevc_independent_slices_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    // libx265 at CRF 22 uses three independent WPP slices, Main 10, and
+    // the default reference B pictures, temporal MVP, deblocking, and SAO.
+    let expected = [
+        0xac7637170c77b7b5,
+        0xc46103f99421b9f5,
+        0xdd971a52a7635862,
+        0x99b6b68c6d22d785,
+        0x3bd0feff01286b09,
+        0x822acf9e889a0589,
+        0x26206ccb8d1161db,
+        0x8e82c804a9d15b64,
+    ];
+    let mut reader = Mp4VideoReader::open(&fixture("main10_pb_three_slices_wpp_320x238.mp4"))?;
+    for (index, digest) in expected.into_iter().enumerate() {
+        let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+        assert_eq!((frame.width, frame.height, frame.bit_depth), (320, 238, 10));
+        assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+        assert_eq!(rgb_digest(&frame.rgb8_data), digest, "frame {index}");
+    }
+    assert!(reader.next_frame()?.is_none());
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]

@@ -5,7 +5,9 @@
 //! prediction mode, intra modes, and transform coefficients.
 
 use super::hevc_cabac::{CabacDecoder, ContextModel};
-use super::hevc_decoder::{HevcPps, HevcPredMode, HevcSliceType, HevcSps, HevcTileRect};
+use super::hevc_decoder::{
+    HevcPps, HevcPredMode, HevcShortTermReference, HevcSliceType, HevcSps, HevcTileRect,
+};
 use super::hevc_filter::{SaoCtu, apply_picture_sao, deblock_picture};
 use super::hevc_inter::{
     HevcCollocatedMotion, HevcMv, HevcMvField, HevcReferencePicture, InterMotion, MvFieldView,
@@ -666,9 +668,8 @@ fn parse_cbf_chroma(state: &mut HevcSliceCabacState<'_>, trafo_depth: u32) -> bo
     state.cabac.decode_decision(&mut state.contexts[ctx_idx])
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct HevcInterSlice<'a> {
-    pub(crate) lists: [&'a [&'a HevcReferencePicture]; 2],
+    pub(crate) lists: [Vec<&'a HevcReferencePicture>; 2],
     pub(crate) candidates: u8,
     pub(crate) cabac_init: bool,
     pub(crate) mvd_l1_zero: bool,
@@ -676,7 +677,22 @@ pub(crate) struct HevcInterSlice<'a> {
     pub(crate) merge_region_log2: u8,
     pub(crate) temporal: Option<(&'a HevcCollocatedMotion, Option<usize>)>,
     pub(crate) poc: i32,
-    pub(crate) weights: Option<(&'a [super::hevc_decoder::HevcPredictionWeights; 2], [u8; 2])>,
+    pub(crate) weights: Option<([super::hevc_decoder::HevcPredictionWeights; 2], [u8; 2])>,
+}
+
+pub(crate) struct HevcCtuSlice<'a> {
+    pub(crate) row_start: u32,
+    pub(crate) data: Vec<u8>,
+    pub(crate) offset: usize,
+    pub(crate) subsets: Vec<usize>,
+    pub(crate) qp: i32,
+    pub(crate) chroma_qp_offset: [i32; 2],
+    pub(crate) deblock_offsets: Option<[i32; 2]>,
+    pub(crate) filter_across_slices: bool,
+    pub(crate) sao: [bool; 2],
+    pub(crate) inter: Option<HevcInterSlice<'a>>,
+    pub(crate) references: Vec<HevcShortTermReference>,
+    pub(crate) poc: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -687,19 +703,14 @@ struct PredictionBlock {
     height: usize,
 }
 
-/// Decode one independent slice in tile scan order.
+/// Decode independent slices in picture order and CTUs in tile scan order.
 pub(crate) fn decode_base_ctus<'a>(
-    data: &'a [u8],
-    subset_ends: &[usize],
+    first: &'a HevcCtuSlice<'a>,
+    slices: &'a [HevcCtuSlice<'a>],
     tiles: &[HevcTileRect],
     sps: &'a HevcSps,
     pps: &'a HevcPps,
-    slice_qp: i32,
-    chroma_qp_offset: [i32; 2],
     qp_delta_depth: u8,
-    deblock_offsets: Option<[i32; 2]>,
-    sao_enabled: [bool; 2],
-    inter: Option<HevcInterSlice<'a>>,
     keep_motion: bool,
 ) -> Option<([Vec<u16>; 3], Option<HevcCollocatedMotion>)> {
     let ctu_log2 = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
@@ -707,25 +718,21 @@ pub(crate) fn decode_base_ctus<'a>(
     let width = sps.pic_width as usize;
     let height = sps.pic_height as usize;
     let pixels = width * height;
-    let mut ends = subset_ends
-        .iter()
-        .copied()
-        .chain(std::iter::once(data.len()));
-    let mut end = ends.next()?;
-    let (values, sao_type_context) = match inter {
-        None => (&INIT_VALUES_I_SLICE, 200),
-        Some(pred) if !pred.lists[1].is_empty() ^ pred.cabac_init => (&INIT_VALUES_B_SLICE, 160),
-        Some(_) => (&INIT_VALUES_P_SLICE, 185),
-    };
+    let inter = first.inter.as_ref();
+    let deblock_offsets = first.deblock_offsets;
+    let across_regions = slices.is_empty() && pps.loop_filter_across_tiles_enabled;
+    let first_data = &first.data[first.offset..];
+    let first_end = first.subsets.first().copied().unwrap_or(first_data.len());
     let mut picture = BasePicture {
         sps,
         pps,
-        cabac: HevcSliceCabacState::new(&data[..end], slice_qp),
+        cabac: HevcSliceCabacState::new(&first_data[..first_end], first.qp),
         planes: [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]],
         modes: vec![1; pixels / 16],
         coding_depths: vec![0; pixels / 16],
         ctu_log2,
         tile: TileBounds::full(width, height),
+        across_regions,
         inter,
         motion_field: vec![[None; 2]; if inter.is_some() { pixels / 16 } else { 0 }],
         luma_coded: vec![
@@ -754,100 +761,152 @@ pub(crate) fn decode_base_ctus<'a>(
                 0
             }
         ],
-        chroma_qp_offset,
-        luma_qp: slice_qp,
+        chroma_qp_offset: first.chroma_qp_offset,
+        luma_qp: first.qp,
         new_qp_group: false,
         qp_delta_pending: false,
         levels: [0; 1024],
         scaled: [0; 1024],
         residual: [0; 1024],
     };
-    if inter.is_some() {
-        picture.cabac.init_contexts(slice_qp, values);
-    }
-    let has_sao = sao_enabled.contains(&true);
+    let has_sao = first.sao.contains(&true) || slices.iter().any(|slice| slice.sao.contains(&true));
     let cols = width.div_ceil(ctu);
     let rows = height.div_ceil(ctu);
     let mut sao = vec![SaoCtu::default(); if has_sao { cols * rows } else { 0 }];
-    let initial_sao_contexts = [153, sao_type_context].map(|init| {
-        let mut context = ContextModel::new(init);
-        context.init(slice_qp, init);
-        context
-    });
-    let mut sao_contexts = initial_sao_contexts.clone();
-    let mut wpp_contexts = Vec::new();
-    let mut wpp_sao_contexts = initial_sao_contexts.clone();
-    let mut remaining = cols * rows;
     let wpp = pps.entropy_coding_sync_enabled;
-    for (tile_index, tile) in tiles.iter().enumerate() {
-        let (left, right) = (tile.col_start as usize, tile.col_end as usize);
-        let (top, bottom) = (tile.row_start as usize, tile.row_end as usize);
-        picture.tile = TileBounds {
-            col_start: left * ctu,
-            col_end: (right * ctu).min(width),
-            row_start: top * ctu,
-            row_end: (bottom * ctu).min(height),
+    for (index, slice) in std::iter::once(first).chain(slices).enumerate() {
+        let top = slice.row_start as usize;
+        let bottom = slices
+            .get(index)
+            .map_or(rows, |next| next.row_start as usize);
+        if bottom <= top {
+            return None;
+        }
+        let whole_rows = [HevcTileRect {
+            col_start: 0,
+            col_end: cols as u32,
+            row_start: top as u32,
+            row_end: bottom as u32,
+        }];
+        let tiles = if slices.is_empty() {
+            tiles
+        } else {
+            &whole_rows
         };
-        for row in top..bottom {
-            if (row == top && tile_index > 0) || (row > top && wpp) {
-                let start = end;
-                end = ends.next()?;
-                picture.cabac.cabac = CabacDecoder::new(&data[start..end]);
-                picture.luma_qp = slice_qp;
-                if row > top && right - left > 1 {
-                    picture.cabac.restore_contexts(&wpp_contexts);
-                    sao_contexts = wpp_sao_contexts.clone();
-                } else {
-                    picture.cabac.init_contexts(slice_qp, values);
-                    sao_contexts = initial_sao_contexts.clone();
-                }
+        let expected = if wpp { bottom - top } else { tiles.len() } - 1;
+        if slice.subsets.len() != expected {
+            return None;
+        }
+        let data = &slice.data[slice.offset..];
+        let mut ends = slice
+            .subsets
+            .iter()
+            .copied()
+            .chain(std::iter::once(data.len()));
+        let mut end = ends.next()?;
+        let slice_qp = slice.qp;
+        let sao_enabled = slice.sao;
+        let slice_inter = slice.inter.as_ref();
+        let (values, sao_type_context) = match slice_inter {
+            None => (&INIT_VALUES_I_SLICE, 200),
+            Some(pred) if !pred.lists[1].is_empty() ^ pred.cabac_init => {
+                (&INIT_VALUES_B_SLICE, 160)
             }
-            for col in left..right {
-                if has_sao {
-                    let index = row * cols + col;
-                    let left_ctu = if col > left { sao.get(index - 1) } else { None };
-                    let above_ctu = if row > top {
-                        sao.get(index - cols)
+            Some(_) => (&INIT_VALUES_P_SLICE, 185),
+        };
+        if index != 0 {
+            picture.cabac.cabac = CabacDecoder::new(&data[..end]);
+        }
+        if index != 0 || slice_inter.is_some() {
+            picture.cabac.init_contexts(slice_qp, values);
+        }
+        picture.luma_qp = slice_qp;
+        picture.chroma_qp_offset = slice.chroma_qp_offset;
+        picture.inter = slice_inter;
+        let initial_sao_contexts = [153, sao_type_context].map(|init| {
+            let mut context = ContextModel::new(init);
+            context.init(slice_qp, init);
+            context
+        });
+        let mut sao_contexts = initial_sao_contexts.clone();
+        let mut wpp_contexts = Vec::new();
+        let mut wpp_sao_contexts = initial_sao_contexts.clone();
+        let mut remaining = if slices.is_empty() {
+            cols * rows
+        } else {
+            cols * (bottom - top)
+        };
+        for (tile_index, tile) in tiles.iter().enumerate() {
+            let (left, right) = (tile.col_start as usize, tile.col_end as usize);
+            let (top, bottom) = (tile.row_start as usize, tile.row_end as usize);
+            picture.tile = TileBounds {
+                col_start: left * ctu,
+                col_end: (right * ctu).min(width),
+                row_start: top * ctu,
+                row_end: (bottom * ctu).min(height),
+            };
+            for row in top..bottom {
+                if (row == top && tile_index > 0) || (row > top && wpp) {
+                    let start = end;
+                    end = ends.next()?;
+                    picture.cabac.cabac = CabacDecoder::new(&data[start..end]);
+                    picture.luma_qp = slice_qp;
+                    if row > top && right - left > 1 {
+                        picture.cabac.restore_contexts(&wpp_contexts);
+                        sao_contexts = wpp_sao_contexts.clone();
                     } else {
-                        None
-                    };
-                    let mut params = SaoCtu::read(
-                        &mut picture.cabac.cabac,
-                        &mut sao_contexts,
-                        sao_enabled,
-                        sps.bit_depth_luma,
-                        left_ctu,
-                        above_ctu,
-                    );
-                    if !pps.loop_filter_across_tiles_enabled {
-                        params.exclude_borders(
-                            col == left,
-                            col + 1 == right,
-                            row == top,
-                            row + 1 == bottom,
-                        );
+                        picture.cabac.init_contexts(slice_qp, values);
+                        sao_contexts = initial_sao_contexts.clone();
                     }
-                    sao[index] = params;
                 }
-                picture.coding_tree(col * ctu, row * ctu, ctu_log2)?;
-                if wpp && col == left + 1 && row + 1 < bottom {
-                    picture.cabac.snapshot_contexts_into(&mut wpp_contexts);
-                    wpp_sao_contexts = sao_contexts.clone();
-                }
-                remaining -= 1;
-                if picture.cabac.cabac.decode_terminate() != (remaining == 0) {
-                    return None;
-                }
-                if remaining > 0
-                    && col + 1 == right
-                    && (wpp || row + 1 == bottom)
-                    && !picture.cabac.cabac.decode_terminate()
-                {
-                    return None;
+                for col in left..right {
+                    if sao_enabled.contains(&true) {
+                        let index = row * cols + col;
+                        let left_ctu = if col > left { sao.get(index - 1) } else { None };
+                        let above_ctu = if row > top {
+                            sao.get(index - cols)
+                        } else {
+                            None
+                        };
+                        let mut params = SaoCtu::read(
+                            &mut picture.cabac.cabac,
+                            &mut sao_contexts,
+                            sao_enabled,
+                            sps.bit_depth_luma,
+                            left_ctu,
+                            above_ctu,
+                        );
+                        if !across_regions {
+                            params.exclude_borders(
+                                col == left,
+                                col + 1 == right,
+                                row == top,
+                                row + 1 == bottom,
+                            );
+                        }
+                        sao[index] = params;
+                    }
+                    picture.coding_tree(col * ctu, row * ctu, ctu_log2)?;
+                    if wpp && col == left + 1 && row + 1 < bottom {
+                        picture.cabac.snapshot_contexts_into(&mut wpp_contexts);
+                        wpp_sao_contexts = sao_contexts.clone();
+                    }
+                    remaining -= 1;
+                    if picture.cabac.cabac.decode_terminate() != (remaining == 0) {
+                        return None;
+                    }
+                    if remaining > 0
+                        && col + 1 == right
+                        && (wpp || row + 1 == bottom)
+                        && !picture.cabac.cabac.decode_terminate()
+                    {
+                        return None;
+                    }
                 }
             }
         }
     }
+    picture.inter = inter;
     if let Some(offsets) = deblock_offsets {
         picture.derive_deblock_strengths();
         deblock_picture(
@@ -874,9 +933,12 @@ pub(crate) fn decode_base_ctus<'a>(
             field,
             stride: width.div_ceil(16),
             poc: slice.poc,
-            references: slice
-                .lists
-                .map(|list| list.iter().map(|picture| picture.poc).collect()),
+            references: std::array::from_fn(|list| {
+                slice.lists[list]
+                    .iter()
+                    .map(|picture| picture.poc)
+                    .collect()
+            }),
         }
     });
     Some((picture.planes, motion))
@@ -891,7 +953,8 @@ struct BasePicture<'a> {
     coding_depths: Vec<u8>,
     ctu_log2: u8,
     tile: TileBounds,
-    inter: Option<HevcInterSlice<'a>>,
+    across_regions: bool,
+    inter: Option<&'a HevcInterSlice<'a>>,
     motion_field: Vec<InterMotion>,
     luma_coded: Vec<bool>,
     skip_blocks: Vec<bool>,
@@ -1192,7 +1255,7 @@ impl<'a> BasePicture<'a> {
     fn predict_inter_block(
         &mut self,
         part: PredictionBlock,
-        inter: HevcInterSlice<'_>,
+        inter: &HevcInterSlice<'_>,
         motion: InterMotion,
     ) -> Option<()> {
         let depth = self.sps.bit_depth_luma;
@@ -1206,7 +1269,7 @@ impl<'a> BasePicture<'a> {
             let y = part.y >> chroma;
             let width = part.width >> chroma;
             let height = part.height >> chroma;
-            let denom = inter.weights.map_or(0, |(_, denom)| denom[chroma]);
+            let denom = inter.weights.as_ref().map_or(0, |(_, denom)| denom[chroma]);
             let mut offset = 0i32;
             let prediction = &mut prediction[..width * height];
             prediction.fill(0);
@@ -1221,7 +1284,7 @@ impl<'a> BasePicture<'a> {
                     1 => &reference.cb,
                     _ => &reference.cr,
                 };
-                let (delta, bias) = inter.weights.map_or((0, 0), |(weights, _)| {
+                let (delta, bias) = inter.weights.as_ref().map_or((0, 0), |(weights, _)| {
                     let weights = &weights[list];
                     if component == 0 {
                         (weights.delta_luma[index], weights.luma_offset[index])
@@ -1335,7 +1398,7 @@ impl<'a> BasePicture<'a> {
     fn merge_motion(
         &self,
         part: PredictionBlock,
-        inter: HevcInterSlice<'_>,
+        inter: &HevcInterSlice<'_>,
         skip_left: bool,
         skip_above: bool,
         candidate: u8,
@@ -1444,7 +1507,7 @@ impl<'a> BasePicture<'a> {
         &mut self,
         part: PredictionBlock,
         depth: u8,
-        inter: HevcInterSlice<'_>,
+        inter: &HevcInterSlice<'_>,
     ) -> Option<InterMotion> {
         let state = &mut self.cabac;
         let (active, bi) = if inter.lists[1].is_empty() {
@@ -1513,7 +1576,7 @@ impl<'a> BasePicture<'a> {
         part: PredictionBlock,
         list: usize,
         reference: usize,
-        inter: HevcInterSlice<'_>,
+        inter: &HevcInterSlice<'_>,
     ) -> [HevcMv; 2] {
         let (x, y, w, h) = (
             part.x as isize,
@@ -1577,7 +1640,7 @@ impl<'a> BasePicture<'a> {
         part: PredictionBlock,
         list: usize,
         reference_poc: i32,
-        inter: HevcInterSlice<'_>,
+        inter: &HevcInterSlice<'_>,
     ) -> Option<HevcMv> {
         let (collocated, preferred_list) = inter.temporal?;
         let preferred_list = preferred_list.unwrap_or(list);
@@ -1712,12 +1775,12 @@ impl<'a> BasePicture<'a> {
             let start = y / 4 * stride + x / 4;
             // In an intra picture every marked edge already has strength 2.
             let (left, top) = if self.inter.is_some() { (1, 2) } else { (2, 8) };
-            if y > self.tile.row_start || self.pps.loop_filter_across_tiles_enabled {
+            if y > self.tile.row_start || self.across_regions {
                 for block in &mut self.transform_edges[start..start + size] {
                     *block |= top;
                 }
             }
-            if x > self.tile.col_start || self.pps.loop_filter_across_tiles_enabled {
+            if x > self.tile.col_start || self.across_regions {
                 for block in self.transform_edges[start..]
                     .iter_mut()
                     .step_by(stride)
