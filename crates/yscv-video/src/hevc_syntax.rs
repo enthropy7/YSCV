@@ -121,7 +121,8 @@ pub const CTX_COEFF_ABS_LEVEL_GREATER2: usize = 127;
 const CTX_INTRA_SPLIT_TRANSFORM_FLAG: usize = 133;
 const CTX_CU_QP_DELTA_ABS: usize = 136;
 /// Total number of CABAC context models for syntax parsing.
-pub const NUM_CABAC_CONTEXTS: usize = 151;
+pub const NUM_CABAC_CONTEXTS: usize = 153;
+const CTX_TRANSFORM_SKIP: usize = 151;
 const CTX_SECOND_REF_INDEX: usize = 150;
 const CTX_MVD_GREATER1: usize = 149;
 const CTX_MERGE_FLAG: usize = 138;
@@ -183,6 +184,8 @@ const INIT_VALUES_I_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     // merge_flag, merge_idx (unused in I slices)
     154, 154,
     154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154,
+    // transform_skip_flag (luma, chroma)
+    139, 139,
 ];
 
 #[rustfmt::skip]
@@ -210,6 +213,8 @@ const INIT_VALUES_P_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     124, 138, 94, 154, 154, 110, 122,
     // inter_pred_idc, ref_idx, abs_mvd_greater0, mvp_flag and rqt_root_cbf
     95, 79, 63, 31, 31, 153, 140, 168, 79, 198, 153,
+    // transform_skip_flag (luma, chroma)
+    139, 139,
 ];
 
 #[rustfmt::skip]
@@ -237,6 +242,8 @@ const INIT_VALUES_B_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     224, 167, 122, 154, 154, 154, 137,
     // inter_pred_idc, ref_idx, abs_mvd_greater0, mvp_flag and rqt_root_cbf
     95, 79, 63, 31, 31, 153, 169, 168, 79, 198, 153,
+    // transform_skip_flag (luma, chroma)
+    139, 139,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1937,6 +1944,11 @@ impl<'a> BasePicture<'a> {
         }
         let residual = &mut self.residual[..count];
         if coded {
+            let skip_transform = self.pps.transform_skip_enabled
+                && log2_size == 2
+                && self.cabac.cabac.decode_decision(
+                    &mut self.cabac.contexts[CTX_TRANSFORM_SKIP + usize::from(!luma)],
+                );
             let scan = if log2_size == 2 || (log2_size == 3 && luma) {
                 match mode {
                     Some(6..=14) => 2,
@@ -1961,12 +1973,21 @@ impl<'a> BasePicture<'a> {
                 *dst = i32::from(level);
             }
             super::hevc_transform::hevc_dequant(scaled, qp, depth, log2_size);
-            super::hevc_transform::inverse_base_block(
-                scaled,
-                residual,
-                luma && mode.is_some(),
-                depth,
-            );
+            if skip_transform {
+                // Inverse scaling for a skipped 4x4 transform (H.265 8.6.4).
+                let shift = 13 - depth;
+                let rounding = 1 << (shift - 1);
+                for (dst, &coeff) in residual.iter_mut().zip(scaled.iter()) {
+                    *dst = (coeff + rounding) >> shift;
+                }
+            } else {
+                super::hevc_transform::inverse_base_block(
+                    scaled,
+                    residual,
+                    luma && mode.is_some(),
+                    depth,
+                );
+            }
         } else {
             residual.fill(0);
         }

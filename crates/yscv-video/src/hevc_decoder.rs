@@ -2235,7 +2235,6 @@ impl HevcDecoder {
             || meta.transquant_bypass_enabled
             || meta.qp_delta_depth > u32::from(sps.log2_diff_max_min_cb_size)
             || (pps.tiles_enabled && pps.entropy_coding_sync_enabled)
-            || pps.transform_skip_enabled
         {
             return Ok(None);
         }

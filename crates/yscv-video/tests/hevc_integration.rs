@@ -605,6 +605,56 @@ fn software_hevc_independent_slice_ctus_match_hm() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[test]
+fn software_hevc_transform_skip_matches_hm() -> Result<(), Box<dyn std::error::Error>> {
+    // libx265 at CRF 17 with transform skip. A moving test pattern behind a
+    // high-contrast grid exercises 4x4 residuals in Main and Main 10.
+    let cases = [
+        (
+            "main_transform_skip_176x144.mp4",
+            8,
+            [
+                0x00596e497af8f680,
+                0xbd5f1dedb6cc568b,
+                0xb036e1687d2a4c61,
+                0x36058d9bed2d46b6,
+                0xc51fd218fce1c8db,
+                0xad407cde816515a5,
+                0xfcee6a7f0e2e3a98,
+                0xdec74be801448632,
+            ],
+        ),
+        (
+            "main10_transform_skip_176x144.mp4",
+            10,
+            [
+                0xc9e106be1a26694b,
+                0x75008e186168bd96,
+                0x9f2350f453cffd37,
+                0x2de9b0dafd293034,
+                0xd1060bc84c1c9b13,
+                0x9eb6c50dbb463540,
+                0xa04ce1004c71d201,
+                0x85cc4c78ee0e9217,
+            ],
+        ),
+    ];
+    for (name, depth, expected) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, digest) in expected.into_iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(
+                (frame.width, frame.height, frame.bit_depth),
+                (176, 144, depth)
+            );
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]
