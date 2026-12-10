@@ -11,6 +11,20 @@ use yscv_video::{
 const GROUPS: &[u8] = include_bytes!("fixtures/av1/lossless_mono10_groups_258x137.obu");
 const FRAME: &[u8] = include_bytes!("fixtures/av1/lossless_mono10_frame_258x137.obu");
 
+#[test]
+fn software_av1_rejects_lossy_mp4() -> Result<(), VideoError> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/av1/main_8bit_inter_176x142.mp4");
+    let mut reader = Mp4VideoReader::open(&path)?;
+    assert!(matches!(
+        reader.next_frame(),
+        Err(VideoError::Unavailable {
+            what: "software AV1 reconstruction for this frame",
+        })
+    ));
+    Ok(())
+}
+
 fn assert_luma10(frame: DecodedFrame) -> Result<(), VideoError> {
     assert_eq!((frame.width, frame.height, frame.bit_depth), (258, 137, 10));
     assert!(frame.keyframe);

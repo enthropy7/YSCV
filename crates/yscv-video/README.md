@@ -29,7 +29,7 @@ while let Some(frame) = reader.next_frame()? {
 
 MP4 selects its codec, configuration and samples from the first video track.
 For AV1, `open_hw` reports hardware errors and keeps hardware decoding on rewind.
-Use `open` to select the experimental software path.
+Use `open` to select the software path.
 Software AV1 has pixel parity tests for lossless monochrome and 4:2:0, 4:2:2,
 and 4:4:4 key frames across Main, High, and Professional profiles at 8, 10,
 and 12 bits. It handles 64×64 and 128×128 superblocks, regular and reduced
@@ -37,8 +37,9 @@ still-picture headers, multiple tiles, chroma-from-luma prediction,
 screen-content palettes, and intra block copy. RGB output honors full or
 limited range and the common BT.601, BT.709, BT.2020 non-constant luminance,
 and full-range identity matrices. RGB16 preserves the native sample precision.
-Lossy and inter software reconstruction remain experimental, as do streams
-with segmentation, super-resolution, or film grain.
+The software decoder reports an error for unsupported frames, including
+lossy frames, inter frames, and streams with segmentation, super-resolution,
+or film grain.
 Tracks that change sample descriptions during playback return an error at open.
 MP4 frames carry presentation timestamps in microseconds. The reader accounts
 for composition offsets and the start of the first media edit. The reader returns
