@@ -39,10 +39,12 @@ returning a frame. When both Linux backends are enabled, it prefers an initializ
 NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
 the MP4 sample entry.
 
-Software H.264 High 10 supports progressive 4:2:0 intra pictures with flat
-scaling lists, equal Cb and Cr QP offsets, and independent slices. The decoder
-uses the source precision for prediction, transforms and deblocking and provides
-RGB8 and RGB16. CABAC supports 4×4 and 8×8 transforms. CAVLC uses 4×4 transforms.
+Software H.264 High 10 supports progressive 4:2:0 I/P/B pictures with flat
+scaling lists, equal Cb and Cr QP offsets, POC 0 or 2, and raster-ordered slices
+of the same type within a picture. The decoder preserves 10-bit samples through
+fractional motion compensation, weighted prediction, transforms and deblocking.
+It provides RGB8 and RGB16 in display order. CABAC supports 4×4 and 8×8
+transforms. CAVLC uses 4×4 transforms. Inter prediction uses short-term references.
 
 Software HEVC has pixel parity tests for 4:2:0 Main and Main 10 IDRs with one
 independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,

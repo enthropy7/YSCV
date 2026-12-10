@@ -33,12 +33,12 @@ use crate::{DecodedFrame, NalUnit, NalUnitType, VideoCodec, VideoDecoder, VideoE
 use super::h264_bitstream::BitstreamReader;
 use super::h264_cabac::CabacDecoder;
 use super::h264_params::{
-    Pps, SliceHeader, Sps, parse_pps_with_constraints, parse_slice_header,
-    parse_sps_with_transform_bypass, remove_emulation_prevention,
+    H264RefMarking, Pps, SliceHeader, Sps, parse_pps_with_constraints, parse_slice_header,
+    parse_slice_header_with_marking, parse_sps_details, remove_emulation_prevention,
 };
 use super::h264_transform::{
-    MAX_COEFF, MAX_LEVEL, clamp_coeffs, dequant_4x4, dequant_4x4_at_depth, dequant_8x8,
-    dequant_8x8_at_depth, inverse_dct_4x4, inverse_dct_8x8, unscan_4x4, unscan_8x8,
+    MAX_COEFF, MAX_LEVEL, clamp_coeffs, dequant_4x4_at_depth, dequant_8x8_at_depth,
+    inverse_dct_4x4, inverse_dct_8x8, unscan_4x4, unscan_8x8,
 };
 use super::h264_yuv::{
     chroma_dimensions, deinterlace_fields, generate_slice_group_map, yuv_to_rgb8_by_format,
@@ -198,6 +198,13 @@ pub(crate) trait H264Sample: Copy + Into<i32> {
     const QP_OFFSET: i32 = 6 * (Self::DEPTH as i32 - 8);
 
     fn clip(value: i32) -> Self;
+    fn add_residual_4x4(plane: &mut [Self], stride: usize, bx: usize, by: usize, res: &[i32; 16]);
+    fn predict(
+        reference: &[Self],
+        out: &mut [Self],
+        block: super::h264_motion::PredictionBlock,
+        out_stride: usize,
+    );
 }
 
 impl H264Sample for u8 {
@@ -207,6 +214,39 @@ impl H264Sample for u8 {
     fn clip(value: i32) -> Self {
         clip_u8(value)
     }
+
+    fn add_residual_4x4(plane: &mut [Self], stride: usize, bx: usize, by: usize, res: &[i32; 16]) {
+        add_residual_4x4(plane, stride, bx, by, res);
+    }
+
+    fn predict(
+        reference: &[Self],
+        out: &mut [Self],
+        block: super::h264_motion::PredictionBlock,
+        out_stride: usize,
+    ) {
+        use super::h264_motion::{mc_chroma_block, mc_luma_block};
+        let predict = if block.chroma {
+            mc_chroma_block
+        } else {
+            mc_luma_block
+        };
+        predict(
+            reference,
+            block.origin,
+            block.stride,
+            block.width,
+            block.height,
+            block.mv.0,
+            block.mv.1,
+            block.x,
+            block.y,
+            block.w,
+            block.h,
+            out,
+            out_stride,
+        );
+    }
 }
 
 impl H264Sample for u16 {
@@ -215,6 +255,26 @@ impl H264Sample for u16 {
     #[inline]
     fn clip(value: i32) -> Self {
         value.clamp(0, <Self as H264Sample>::MAX) as u16
+    }
+
+    fn add_residual_4x4(plane: &mut [Self], stride: usize, bx: usize, by: usize, res: &[i32; 16]) {
+        for (row, residual) in plane[by * stride + bx..]
+            .chunks_mut(stride)
+            .zip(res.as_chunks::<4>().0)
+        {
+            for (sample, &delta) in row.iter_mut().zip(residual) {
+                *sample = Self::clip(i32::from(*sample).saturating_add(delta));
+            }
+        }
+    }
+
+    fn predict(
+        reference: &[Self],
+        out: &mut [Self],
+        block: super::h264_motion::PredictionBlock,
+        out_stride: usize,
+    ) {
+        block.predict_high10(reference, out, out_stride);
     }
 }
 
@@ -959,10 +1019,6 @@ fn hadamard4x4_dc<S: H264Sample>(scan: &[i32; 16], out: &mut [i32; 16], qp: i32)
 const DEQUANT_DC: [i32; 6] = [160, 176, 208, 224, 256, 288];
 
 /// Dequant for Intra_16x16 AC coefficients (DC at position 0 already set).
-fn dequant_4x4_ac(coeffs: &mut [i32; 16], qp: i32) {
-    dequant_4x4_ac_at_depth(coeffs, qp, 8);
-}
-
 fn dequant_4x4_ac_at_depth(coeffs: &mut [i32; 16], qp: i32, bit_depth: u8) {
     let dc = coeffs[0];
     dequant_4x4_at_depth(coeffs, qp, bit_depth);
@@ -1001,10 +1057,6 @@ fn read_chroma_dc(reader: &mut super::cavlc::BitReader<'_>) -> Option<[i32; 4]> 
 
 /// Inverse 2x2 Hadamard + dequant for a chroma DC block (clause 8.5.11),
 /// returning the four per-4x4-block DC coefficients in raster order.
-fn chroma_dc_transform(c: &[i32; 4], qpc: i32) -> [i32; 4] {
-    chroma_dc_transform_at_depth(c, qpc, 8)
-}
-
 fn chroma_dc_transform_at_depth(c: &[i32; 4], qpc: i32, bit_depth: u8) -> [i32; 4] {
     let mut c = *c;
     clamp_coeffs(&mut c, MAX_LEVEL << (bit_depth - 8));
@@ -1429,7 +1481,13 @@ fn mvp_predict(
 
 /// Adds an 8x8 residual onto a plane by dispatching its four 4x4 quadrants to
 /// the SIMD 4x4 adder.
-fn add_residual_8x8(plane: &mut [u8], stride: usize, bx: usize, by: usize, res: &[i32; 64]) {
+fn add_residual_8x8<S: H264Sample>(
+    plane: &mut [S],
+    stride: usize,
+    bx: usize,
+    by: usize,
+    res: &[i32; 64],
+) {
     for qy in 0..2 {
         for qx in 0..2 {
             let mut q = [0i32; 16];
@@ -1438,7 +1496,7 @@ fn add_residual_8x8(plane: &mut [u8], stride: usize, bx: usize, by: usize, res: 
                     q[r * 4 + c] = res[(qy * 4 + r) * 8 + qx * 4 + c];
                 }
             }
-            add_residual_4x4(plane, stride, bx + qx * 4, by + qy * 4, &q);
+            S::add_residual_4x4(plane, stride, bx + qx * 4, by + qy * 4, &q);
         }
     }
 }
@@ -1619,8 +1677,8 @@ struct PlaneGeo {
 /// Motion-compensates one partition (luma + chroma, 4:2:0) from the reference
 /// frame into the output planes (origin-based views of the padded buffers).
 #[allow(clippy::too_many_arguments)]
-fn mc_partition(
-    rp: &RefPic,
+fn mc_partition<S: H264Sample>(
+    rp: &RefPic<S>,
     geo: &PlaneGeo,
     mvx: i32,
     mvy: i32,
@@ -1628,49 +1686,99 @@ fn mc_partition(
     dst_y: usize,
     pw: usize,
     ph: usize,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [S],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
 ) {
-    super::h264_motion::mc_luma(
+    use super::h264_motion::PredictionBlock;
+    S::predict(
         &rp.y,
-        geo.origin_y,
-        geo.stride_y,
-        geo.w,
-        geo.h,
-        mvx,
-        mvy,
-        dst_x,
-        dst_y,
-        pw,
-        ph,
-        y_plane,
+        &mut y_plane[dst_y * geo.stride_y + dst_x..],
+        PredictionBlock {
+            origin: geo.origin_y,
+            stride: geo.stride_y,
+            width: geo.w,
+            height: geo.h,
+            mv: (mvx, mvy),
+            x: dst_x,
+            y: dst_y,
+            w: pw,
+            h: ph,
+            chroma: false,
+        },
         geo.stride_y,
     );
-    let (cdx, cdy, cpw, cph) = (dst_x / 2, dst_y / 2, pw / 2, ph / 2);
-    for (ref_c, out_c) in [(&rp.u, &mut *u_plane), (&rp.v, &mut *v_plane)] {
-        super::h264_motion::mc_chroma(
-            ref_c,
-            geo.origin_c,
-            geo.stride_c,
-            geo.cw,
-            geo.ch,
-            mvx,
-            mvy,
-            cdx,
-            cdy,
-            cpw,
-            cph,
-            out_c,
-            geo.stride_c,
-        );
+    let chroma = PredictionBlock {
+        origin: geo.origin_c,
+        stride: geo.stride_c,
+        width: geo.cw,
+        height: geo.ch,
+        mv: (mvx, mvy),
+        x: dst_x / 2,
+        y: dst_y / 2,
+        w: pw / 2,
+        h: ph / 2,
+        chroma: true,
+    };
+    let offset = chroma.y * geo.stride_c + chroma.x;
+    S::predict(&rp.u, &mut u_plane[offset..], chroma, geo.stride_c);
+    S::predict(&rp.v, &mut v_plane[offset..], chroma, geo.stride_c);
+}
+
+/// Derive and reconstruct a P_Skip partition (clause 8.4.1.1).
+fn predict_p_skip<S: H264Sample>(
+    field: &mut InterMv,
+    (mbx, mby): (usize, usize),
+    reference: &RefPic<S>,
+    ref_id: i8,
+    geo: &PlaneGeo,
+    weight: Option<&super::h264_params::WeightTable>,
+    [y, u, v]: [&mut [S]; 3],
+) {
+    let (bx, by) = (mbx * 4, mby * 4);
+    let a = field.neighbor(bx as i32 - 1, by as i32);
+    let b = field.neighbor(bx as i32, by as i32 - 1);
+    let absent_or_zero = |(available, dx, dy, reference): (bool, i16, i16, i8)| {
+        !available || (reference == 0 && dx == 0 && dy == 0)
+    };
+    let (dx, dy) = if absent_or_zero(a) || absent_or_zero(b) {
+        (0, 0)
+    } else {
+        mvp_predict(field, bx as i32, by as i32, 4, 0, PartShape::Normal)
+    };
+    let (x, y0) = (mbx * 16, mby * 16);
+    mc_partition(reference, geo, dx.into(), dy.into(), x, y0, 16, 16, y, u, v);
+    if let Some(weight) = weight {
+        apply_partition_weight(weight, 0, geo, x, y0, 16, 16, y, u, v);
+    }
+    field.set(bx, by, 4, 4, dx, dy, 0, ref_id);
+    field.set_amvd(bx, by, 4, 4, 0, 0);
+}
+
+fn record_skipped_mb(ctx: &mut MbCtx, mbx: usize, mby: usize) {
+    let index = mby * ctx.mb_w + mbx;
+    ctx.mb_intra[index] = false;
+    ctx.mb_cbp[index] = 0;
+    ctx.mb_chroma_pred[index] = 0;
+    ctx.mb_tr8x8[index] = false;
+    ctx.mb_i16_pcm[index] = false;
+    for row in mby * 4..mby * 4 + 4 {
+        let start = row * ctx.grid_w4 + mbx * 4;
+        ctx.modes4x4[start..start + 4].fill(NOT_I4X4);
+        ctx.nnz_luma[start..start + 4].fill(0);
+        ctx.nnz_decoded[start..start + 4].fill(true);
+    }
+    for row in mby * 2..mby * 2 + 2 {
+        let start = row * ctx.grid_w2 + mbx * 2;
+        ctx.nnz_cb[start..start + 2].fill(0);
+        ctx.nnz_cr[start..start + 2].fill(0);
     }
 }
 
 /// Applies explicit weighted prediction (clause 8.4.2.3.2) for the L0 list to a
 /// motion-compensated partition, in place, before the residual is added.
 #[allow(clippy::too_many_arguments)]
-fn apply_partition_weight(
+fn apply_partition_weight<S: H264Sample>(
     wt: &super::h264_params::WeightTable,
     refi: i8,
     geo: &PlaneGeo,
@@ -1678,9 +1786,9 @@ fn apply_partition_weight(
     dst_y: usize,
     pw: usize,
     ph: usize,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [S],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
 ) {
     apply_partition_weight_list(
         wt, 0, refi, geo, dst_x, dst_y, pw, ph, y_plane, u_plane, v_plane,
@@ -1692,7 +1800,7 @@ fn apply_partition_weight(
 /// weight flag was not set carries the default weight (`1 << log2_denom`, offset
 /// 0), which the formula leaves unchanged.
 #[allow(clippy::too_many_arguments)]
-fn apply_partition_weight_list(
+fn apply_partition_weight_list<S: H264Sample>(
     wt: &super::h264_params::WeightTable,
     list: usize,
     refi: i8,
@@ -1701,9 +1809,9 @@ fn apply_partition_weight_list(
     dst_y: usize,
     pw: usize,
     ph: usize,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [S],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
 ) {
     let ri = refi.max(0) as usize;
     let (luma, chroma) = if list == 0 {
@@ -1720,31 +1828,23 @@ fn apply_partition_weight_list(
     if let Some(lw) = luma.get(ri)
         && (lw.weight != luma_default || lw.offset != 0)
     {
-        super::h264_motion::apply_weighted_pred(
+        super::h264_motion::apply_weighted_pred_at_depth(
             y_plane,
             geo.stride_y,
-            dst_x,
-            dst_y,
-            pw,
-            ph,
-            lw.weight,
-            lw.offset,
-            wt.luma_log2_denom,
+            (dst_x, dst_y),
+            (pw, ph),
+            (lw.weight, lw.offset, wt.luma_log2_denom),
         );
     }
     if let Some(cw) = chroma.get(ri) {
         for (plane, entry) in [(&mut *u_plane, &cw[0]), (&mut *v_plane, &cw[1])] {
             if entry.weight != chroma_default || entry.offset != 0 {
-                super::h264_motion::apply_weighted_pred(
+                super::h264_motion::apply_weighted_pred_at_depth(
                     plane,
                     geo.stride_c,
-                    dst_x / 2,
-                    dst_y / 2,
-                    pw / 2,
-                    ph / 2,
-                    entry.weight,
-                    entry.offset,
-                    wt.chroma_log2_denom,
+                    (dst_x / 2, dst_y / 2),
+                    (pw / 2, ph / 2),
+                    (entry.weight, entry.offset, wt.chroma_log2_denom),
                 );
             }
         }
@@ -1755,7 +1855,7 @@ fn apply_partition_weight_list(
 /// prediction, motion compensation (luma 6-tap quarter-pel + chroma 1/8-pel)
 /// and the coded residual, writing the reconstruction into the YUV planes.
 #[allow(clippy::too_many_arguments)]
-fn decode_inter_mb_cavlc(
+fn decode_inter_mb_cavlc<S: H264Sample>(
     reader: &mut super::cavlc::BitReader<'_>,
     ctx: &mut MbCtx,
     field: &mut InterMv,
@@ -1763,13 +1863,13 @@ fn decode_inter_mb_cavlc(
     mb_y: usize,
     p_mb_type: u32,
     num_ref: usize,
-    refs: &[&RefPic],
+    refs: &[&RefPic<S>],
     ref_pic_id: &[i8],
     geo: &PlaneGeo,
     wt: Option<&super::h264_params::WeightTable>,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [S],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
 ) -> Result<(), VideoError> {
     let px = mb_x * 16;
     let py = mb_y * 16;
@@ -1779,9 +1879,9 @@ fn decode_inter_mb_cavlc(
     // Reconstruct the per-partition motion field, motion-compensating each part.
     // A closure performs prediction + MC + grid update for one partition.
     let do_part = |field: &mut InterMv,
-                   y: &mut [u8],
-                   u: &mut [u8],
-                   v: &mut [u8],
+                   y: &mut [S],
+                   u: &mut [S],
+                   v: &mut [S],
                    ox: usize,
                    oy: usize,
                    pw: usize,
@@ -1792,8 +1892,8 @@ fn decode_inter_mb_cavlc(
         let px4 = (bx0 + ox / 4) as i32;
         let py4 = (by0 + oy / 4) as i32;
         let (pdx, pdy) = mvp_predict(field, px4, py4, (pw / 4) as i32, refi, shape);
-        let mvx = pdx + mvd.0;
-        let mvy = pdy + mvd.1;
+        let mvx = pdx.wrapping_add(mvd.0);
+        let mvy = pdy.wrapping_add(mvd.1);
         // ref_idx selects the reference picture from list l0 (clamped for
         // robustness against corrupt streams).
         let rp = refs[(refi.max(0) as usize).min(refs.len() - 1)];
@@ -1916,15 +2016,15 @@ fn decode_inter_mb_cavlc(
 /// adds the luma (sixteen 4x4) and chroma residual onto the motion-compensated
 /// prediction.
 #[allow(clippy::too_many_arguments)]
-fn finish_inter_mb_cavlc(
+fn finish_inter_mb_cavlc<S: H264Sample>(
     reader: &mut super::cavlc::BitReader<'_>,
     ctx: &mut MbCtx,
     mb_x: usize,
     mb_y: usize,
     geo: &PlaneGeo,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [S],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
 ) -> Result<(), VideoError> {
     let px = mb_x * 16;
     let py = mb_y * 16;
@@ -1946,7 +2046,7 @@ fn finish_inter_mb_cavlc(
 
     let qp = if cbp > 0 {
         let qp_delta = reader.read_se().ok_or_else(bitstream_err)?;
-        (ctx.qp_prev + qp_delta).rem_euclid(52)
+        (ctx.qp_prev + qp_delta + S::QP_OFFSET).rem_euclid(52 + S::QP_OFFSET) - S::QP_OFFSET
     } else {
         ctx.qp_prev
     };
@@ -1966,9 +2066,9 @@ fn finish_inter_mb_cavlc(
             let nc = nc_pred(&ctx.nnz_luma, ctx.grid_w4, gx, gy, bl, bt);
             if let Some((mut coeffs, tc)) = read_residual(reader, nc, false, 16) {
                 nnz = tc;
-                dequant_4x4(&mut coeffs, qp);
+                dequant_4x4_at_depth(&mut coeffs, qp + S::QP_OFFSET, S::DEPTH);
                 inverse_dct_4x4(&mut coeffs);
-                add_residual_4x4(y_plane, geo.stride_y, px + bc, py + br, &coeffs);
+                S::add_residual_4x4(y_plane, geo.stride_y, px + bc, py + br, &coeffs);
             }
         }
         ctx.nnz_luma[gy * ctx.grid_w4 + gx] = nnz as u8;
@@ -1994,29 +2094,29 @@ fn finish_inter_mb_cavlc(
 /// Adds the chroma DC (2x2 Hadamard) and AC residual of an inter macroblock
 /// onto the motion-compensated chroma prediction already present in the planes.
 #[allow(clippy::too_many_arguments)]
-fn add_inter_chroma_residual(
+fn add_inter_chroma_residual<S: H264Sample>(
     reader: &mut super::cavlc::BitReader<'_>,
     ctx: &mut MbCtx,
     mb_x: usize,
     mb_y: usize,
     cbp_chroma: u32,
     qp_y: i32,
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
     stride_uv: usize,
 ) {
     let cpx = mb_x * 8;
     let cpy = mb_y * 8;
     let cbx0 = mb_x * 2;
     let cby0 = mb_y * 2;
-    let qpc = chroma_qp_from_luma_qp(qp_y, ctx.chroma_qp_index_offset);
+    let qpc = chroma_qp_at_depth::<S>(qp_y, ctx.chroma_qp_index_offset);
     const CBLK: [(usize, usize); 4] = [(0, 0), (0, 4), (4, 0), (4, 4)];
 
     let mut dc = [[0i32; 4]; 2];
     if cbp_chroma >= 1 {
         for d in dc.iter_mut() {
             if let Some(c) = read_chroma_dc(reader) {
-                *d = chroma_dc_transform(&c, qpc);
+                *d = chroma_dc_transform_at_depth(&c, qpc, S::DEPTH);
             }
         }
     }
@@ -2075,10 +2175,10 @@ fn add_inter_chroma_residual(
             let mut coeffs = ac[pi][bi];
             coeffs[0] = dc[pi][bi];
             if cbp_chroma >= 2 {
-                dequant_4x4_ac(&mut coeffs, qpc);
+                dequant_4x4_ac_at_depth(&mut coeffs, qpc, S::DEPTH);
             }
             inverse_dct_4x4(&mut coeffs);
-            add_residual_4x4(plane, stride_uv, cpx + bc, cpy + br, &coeffs);
+            S::add_residual_4x4(plane, stride_uv, cpx + bc, cpy + br, &coeffs);
         }
     }
 }
@@ -2815,7 +2915,7 @@ fn decode_chroma_cabac<S: H264Sample>(
 /// Decodes and reconstructs one inter (P_L0) macroblock using CABAC entropy
 /// coding, reusing the CAVLC path's motion compensation and reconstruction.
 #[allow(clippy::too_many_arguments)]
-fn decode_inter_mb_cabac(
+fn decode_inter_mb_cabac<S: H264Sample>(
     cabac: &mut CabacDecoder<'_>,
     st: &mut [super::h264_cabac::CabacContext],
     ctx: &mut MbCtx,
@@ -2824,15 +2924,15 @@ fn decode_inter_mb_cabac(
     mb_y: usize,
     p_type: u32,
     num_ref: usize,
-    refs: &[&RefPic],
+    refs: &[&RefPic<S>],
     ref_pic_id: &[i8],
     geo: &PlaneGeo,
     wt: Option<&super::h264_params::WeightTable>,
     transform_8x8_mode: bool,
     qp_delta_nonzero: &mut bool,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [S],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
 ) -> Result<(), VideoError> {
     let px = mb_x * 16;
     let py = mb_y * 16;
@@ -2861,11 +2961,11 @@ fn decode_inter_mb_cabac(
 
     // One partition: ref_idx already decoded; parse mvd, predict, MC, record.
     #[allow(clippy::too_many_arguments)]
-    fn do_part(
+    fn do_part<S: H264Sample>(
         cabac: &mut CabacDecoder<'_>,
         st: &mut [super::h264_cabac::CabacContext],
         field: &mut InterMv,
-        refs: &[&RefPic],
+        refs: &[&RefPic<S>],
         ref_pic_id: &[i8],
         geo: &PlaneGeo,
         wt: Option<&super::h264_params::WeightTable>,
@@ -2879,9 +2979,9 @@ fn decode_inter_mb_cabac(
         ph: usize,
         refi: i8,
         shape: PartShape,
-        y: &mut [u8],
-        u: &mut [u8],
-        v: &mut [u8],
+        y: &mut [S],
+        u: &mut [S],
+        v: &mut [S],
     ) {
         let px4 = (bx0 + ox / 4) as i32;
         let py4 = (by0 + oy / 4) as i32;
@@ -3074,7 +3174,7 @@ fn decode_inter_mb_cabac(
 /// transform_size_8x8_flag and mb_qp_delta, then adds the luma (four 8x8 or
 /// sixteen 4x4) and chroma residual onto the motion-compensated prediction.
 #[allow(clippy::too_many_arguments)]
-fn finish_inter_mb_cabac(
+fn finish_inter_mb_cabac<S: H264Sample>(
     cabac: &mut CabacDecoder<'_>,
     st: &mut [super::h264_cabac::CabacContext],
     ctx: &mut MbCtx,
@@ -3084,9 +3184,9 @@ fn finish_inter_mb_cabac(
     transform_8x8_mode: bool,
     qp_delta_nonzero: &mut bool,
     geo: &PlaneGeo,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    y_plane: &mut [S],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
 ) -> Result<(), VideoError> {
     let px = mb_x * 16;
     let py = mb_y * 16;
@@ -3128,7 +3228,7 @@ fn finish_inter_mb_cabac(
     let qp = if cbp > 0 {
         let d = super::h264_cabac::decode_mb_qp_delta(cabac, st, *qp_delta_nonzero);
         *qp_delta_nonzero = d != 0;
-        (ctx.qp_prev + d).rem_euclid(52)
+        (ctx.qp_prev + d + S::QP_OFFSET).rem_euclid(52 + S::QP_OFFSET) - S::QP_OFFSET
     } else {
         *qp_delta_nonzero = false;
         ctx.qp_prev
@@ -3147,7 +3247,7 @@ fn finish_inter_mb_cabac(
                 nnz8 = super::h264_cabac::decode_residual_8x8(cabac, st, &mut scan);
                 let mut raster = [0i32; 64];
                 unscan_8x8(&scan, &mut raster);
-                dequant_8x8(&mut raster, qp);
+                dequant_8x8_at_depth(&mut raster, qp + S::QP_OFFSET, S::DEPTH);
                 inverse_dct_8x8(&mut raster);
                 add_residual_8x8(y_plane, geo.stride_y, px + sx, py + sy, &raster);
             }
@@ -3179,9 +3279,9 @@ fn finish_inter_mb_cabac(
                     nnz = super::h264_cabac::decode_residual_levels(cabac, st, 2, 16, &mut scan);
                     let mut raster = [0i32; 16];
                     unscan_4x4(&scan, &mut raster);
-                    dequant_4x4(&mut raster, qp);
+                    dequant_4x4_at_depth(&mut raster, qp + S::QP_OFFSET, S::DEPTH);
                     inverse_dct_4x4(&mut raster);
-                    add_residual_4x4(y_plane, geo.stride_y, px + bc, py + br, &raster);
+                    S::add_residual_4x4(y_plane, geo.stride_y, px + bc, py + br, &raster);
                 }
             }
             ctx.nnz_luma[gy * ctx.grid_w4 + gx] = nnz as u8;
@@ -3232,9 +3332,9 @@ const fn uses_l1(d: BDir) -> bool {
 /// Everything the B-macroblock reconstruction needs beyond the entropy state:
 /// both reference lists, their per-index picture identities and POCs, the
 /// weighted-prediction control and the co-located picture for direct modes.
-struct BFrame<'a> {
-    list0: &'a [&'a RefPic],
-    list1: &'a [&'a RefPic],
+struct BFrame<'a, S> {
+    list0: &'a [&'a RefPic<S>],
+    list1: &'a [&'a RefPic<S>],
     ref_pic_id0: &'a [i8],
     ref_pic_id1: &'a [i8],
     l0_poc: &'a [i32],
@@ -3369,23 +3469,23 @@ fn implicit_weight_l0(cur_poc: i32, poc0: i32, poc1: i32) -> i32 {
 /// Default B bi-prediction: sample-wise average of the L0 prediction already in
 /// `plane` with the L1 prediction in `pred1` (clause 8.4.2.3.1).
 #[allow(clippy::too_many_arguments)]
-fn b_avg_plane(
-    plane: &mut [u8],
+fn b_avg_plane<S: H264Sample>(
+    plane: &mut [S],
     stride: usize,
     x: usize,
     y: usize,
     w: usize,
     h: usize,
-    pred1: &[u8],
+    pred1: &[S],
     p1_stride: usize,
 ) {
     for r in 0..h {
         let base = (y + r) * stride + x;
         let prow = r * p1_stride;
         for c in 0..w {
-            let a = plane[base + c] as i32;
-            let b = pred1[prow + c] as i32;
-            plane[base + c] = clip_u8((a + b + 1) >> 1);
+            let a = plane[base + c].into();
+            let b = pred1[prow + c].into();
+            plane[base + c] = S::clip((a + b + 1) >> 1);
         }
     }
 }
@@ -3394,29 +3494,31 @@ fn b_avg_plane(
 /// `clip((L1*w1 + L0*w0 + (((o+1)|1) << logWD)) >> (logWD+1))`, with the L0
 /// prediction in `plane` and the L1 prediction in `pred1`.
 #[allow(clippy::too_many_arguments)]
-fn b_weight_plane(
-    plane: &mut [u8],
+fn b_weight_plane<S: H264Sample>(
+    plane: &mut [S],
     stride: usize,
     x: usize,
     y: usize,
     w: usize,
     h: usize,
-    pred1: &[u8],
+    pred1: &[S],
     p1_stride: usize,
     w0: i32,
     w1: i32,
     logwd: u32,
     offset: i32,
 ) {
-    let off = ((offset + 1) | 1) << logwd;
+    let offset = offset << (S::DEPTH - 8);
+    let offset = (offset + 1) >> 1;
+    let off = ((offset << 1) + 1) << logwd;
     let sh = logwd + 1;
     for r in 0..h {
         let base = (y + r) * stride + x;
         let prow = r * p1_stride;
         for c in 0..w {
-            let p0 = plane[base + c] as i32;
-            let p1 = pred1[prow + c] as i32;
-            plane[base + c] = clip_u8((p1 * w1 + p0 * w0 + off) >> sh);
+            let p0 = plane[base + c].into();
+            let p1 = pred1[prow + c].into();
+            plane[base + c] = S::clip((p1 * w1 + p0 * w0 + off) >> sh);
         }
     }
 }
@@ -3424,8 +3526,8 @@ fn b_weight_plane(
 /// Motion-compensates one B partition (uni-directional or bi-directional) into
 /// the output planes, applying the slice's weighted-prediction mode.
 #[allow(clippy::too_many_arguments)]
-fn bmc_partition(
-    bf: &BFrame,
+fn bmc_partition<S: H264Sample>(
+    bf: &BFrame<'_, S>,
     dir: BDir,
     mv0: (i16, i16),
     ref0: i8,
@@ -3435,9 +3537,9 @@ fn bmc_partition(
     py: usize,
     pw: usize,
     ph: usize,
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) {
     let geo = bf.geo;
     let idx0 = (ref0.max(0) as usize).min(bf.list0.len().saturating_sub(1));
@@ -3481,56 +3583,44 @@ fn bmc_partition(
                 u,
                 v,
             );
-            let mut ty = [0u8; 256];
-            let mut tu = [0u8; 64];
-            let mut tv = [0u8; 64];
-            super::h264_motion::mc_luma_block(
+            use super::h264_motion::PredictionBlock;
+            let mut ty = [S::clip(0); 256];
+            let mut tu = [S::clip(0); 64];
+            let mut tv = [S::clip(0); 64];
+            let mv = (i32::from(mv1.0), i32::from(mv1.1));
+            S::predict(
                 &rp1.y,
-                geo.origin_y,
-                geo.stride_y,
-                geo.w,
-                geo.h,
-                mv1.0 as i32,
-                mv1.1 as i32,
-                px,
-                py,
-                pw,
-                ph,
                 &mut ty,
+                PredictionBlock {
+                    origin: geo.origin_y,
+                    stride: geo.stride_y,
+                    width: geo.w,
+                    height: geo.h,
+                    mv,
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                    chroma: false,
+                },
                 pw,
             );
             let (cpw, cph) = (pw / 2, ph / 2);
             let (cx, cy) = (px / 2, py / 2);
-            super::h264_motion::mc_chroma_block(
-                &rp1.u,
-                geo.origin_c,
-                geo.stride_c,
-                geo.cw,
-                geo.ch,
-                mv1.0 as i32,
-                mv1.1 as i32,
-                cx,
-                cy,
-                cpw,
-                cph,
-                &mut tu,
-                cpw,
-            );
-            super::h264_motion::mc_chroma_block(
-                &rp1.v,
-                geo.origin_c,
-                geo.stride_c,
-                geo.cw,
-                geo.ch,
-                mv1.0 as i32,
-                mv1.1 as i32,
-                cx,
-                cy,
-                cpw,
-                cph,
-                &mut tv,
-                cpw,
-            );
+            let block = PredictionBlock {
+                origin: geo.origin_c,
+                stride: geo.stride_c,
+                width: geo.cw,
+                height: geo.ch,
+                mv,
+                x: cx,
+                y: cy,
+                w: cpw,
+                h: cph,
+                chroma: true,
+            };
+            S::predict(&rp1.u, &mut tu, block, cpw);
+            S::predict(&rp1.v, &mut tv, block, cpw);
             match bf.weighted_bipred_idc {
                 1 => {
                     // Explicit: per-reference weights from the slice table.
@@ -3617,11 +3707,11 @@ fn r_idx(r: i8) -> usize {
 /// Records a decoded/derived B partition's motion into both list fields and
 /// motion-compensates it. `is_direct` marks the blocks for the ref_idx context.
 #[allow(clippy::too_many_arguments)]
-fn record_and_mc(
+fn record_and_mc<S: H264Sample>(
     field: &mut InterMv,
     field_l1: &mut InterMv,
     ctx: &mut MbCtx,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
     subx: usize,
@@ -3634,9 +3724,9 @@ fn record_and_mc(
     mv1: (i16, i16),
     ref1: i8,
     is_direct: bool,
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) {
     let bx4 = mb_x * 4 + subx / 4;
     let by4 = mb_y * 4 + suby / 4;
@@ -3690,7 +3780,13 @@ fn spatial_ref_mvp(field: &InterMv, bx0: i32, by0: i32) -> (i8, (i16, i16)) {
 /// The co-located block's grid index for a direct sub-block: the outer corner
 /// 4x4 of each 8x8 when `direct_8x8_inference`, otherwise the sub-block itself.
 #[inline]
-fn col_grid_index(bf: &BFrame, bx0: usize, by0: usize, subx: usize, suby: usize) -> usize {
+fn col_grid_index<S: H264Sample>(
+    bf: &BFrame<'_, S>,
+    bx0: usize,
+    by0: usize,
+    subx: usize,
+    suby: usize,
+) -> usize {
     let (rc, rr) = if bf.direct_8x8_inference {
         ((subx / 8) * 3, (suby / 8) * 3)
     } else {
@@ -3702,7 +3798,13 @@ fn col_grid_index(bf: &BFrame, bx0: usize, by0: usize, subx: usize, suby: usize)
 
 /// `colZeroFlag` for a direct sub-block (clause 8.4.1.2.2): the co-located block
 /// used reference 0 with a near-zero motion vector.
-fn col_zero_flag(bf: &BFrame, bx0: usize, by0: usize, subx: usize, suby: usize) -> bool {
+fn col_zero_flag<S: H264Sample>(
+    bf: &BFrame<'_, S>,
+    bx0: usize,
+    by0: usize,
+    subx: usize,
+    suby: usize,
+) -> bool {
     let Some(col) = bf.col else {
         return false;
     };
@@ -3716,11 +3818,11 @@ fn col_zero_flag(bf: &BFrame, bx0: usize, by0: usize, subx: usize, suby: usize) 
     }
     if cr0 == 0 {
         let (mx, my) = (cl0 as i16, (cl0 >> 16) as i16);
-        return mx.abs() <= 1 && my.abs() <= 1;
+        return mx.unsigned_abs() <= 1 && my.unsigned_abs() <= 1;
     }
     if cr0 < 0 && cr1 == 0 {
         let (mx, my) = (cl1 as i16, (cl1 >> 16) as i16);
-        return mx.abs() <= 1 && my.abs() <= 1;
+        return mx.unsigned_abs() <= 1 && my.unsigned_abs() <= 1;
     }
     false
 }
@@ -3729,20 +3831,20 @@ fn col_zero_flag(bf: &BFrame, bx0: usize, by0: usize, subx: usize, suby: usize) 
 /// (16x16 for B_Direct_16x16, one 8x8 for a B_Direct_8x8 sub-macroblock),
 /// deriving per-sub-block motion, recording it and motion-compensating.
 #[allow(clippy::too_many_arguments)]
-fn apply_b_direct(
+fn apply_b_direct<S: H264Sample>(
     field: &mut InterMv,
     field_l1: &mut InterMv,
     ctx: &mut MbCtx,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
     ox: usize,
     oy: usize,
     w: usize,
     h: usize,
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) {
     let bx0 = mb_x * 4;
     let by0 = mb_y * 4;
@@ -3808,8 +3910,8 @@ fn apply_b_direct(
 /// Temporal-direct motion for one sub-block (clause 8.4.1.2.3 / ffmpeg
 /// `pred_temp_direct_motion`): scale the co-located L0 (or L1) vector by the POC
 /// ratio, mapping the co-located reference into the current L0 list.
-fn temporal_sub(
-    bf: &BFrame,
+fn temporal_sub<S: H264Sample>(
+    bf: &BFrame<'_, S>,
     bx0: usize,
     by0: usize,
     subx: usize,
@@ -3828,16 +3930,16 @@ fn temporal_sub(
         return (BDir::Bi, (0, 0), 0, (0, 0), 0); // intra co-located block
     }
     // Choose the co-located L0 vector, falling back to L1.
-    let (mvc, col_poc) = if cr0 >= 0 {
-        (
-            (cl0 as i16, (cl0 >> 16) as i16),
-            col.l0_poc.get(cr0 as usize).copied(),
-        )
+    let (cell, by_ref_idx) = if cr0 >= 0 {
+        (cl0, &col.l0_poc)
     } else {
-        (
-            (cl1 as i16, (cl1 >> 16) as i16),
-            col.l1_poc.get(cr1 as usize).copied(),
-        )
+        (cl1, &col.l1_poc)
+    };
+    let mvc = (cell as i16, (cell >> 16) as i16);
+    let col_poc = if let Some(pocs) = &col.dpb_poc {
+        pocs.get(mv_pic_id(cell) as usize).copied()
+    } else {
+        by_ref_idx.get(mv_refi(cell) as usize).copied()
     };
     // Map the co-located reference (by POC) into the current L0 list.
     let ref0 = col_poc
@@ -3848,8 +3950,8 @@ fn temporal_sub(
     let scale = temporal_scale(bf.curr_poc, poc0, poc1);
     let mv0x = ((scale * mvc.0 as i32 + 128) >> 8) as i16;
     let mv0y = ((scale * mvc.1 as i32 + 128) >> 8) as i16;
-    let mv1x = mv0x - mvc.0;
-    let mv1y = mv0y - mvc.1;
+    let mv1x = mv0x.wrapping_sub(mvc.0);
+    let mv1y = mv0y.wrapping_sub(mvc.1);
     (BDir::Bi, (mv0x, mv0y), ref0, (mv1x, mv1y), 0)
 }
 
@@ -3886,21 +3988,21 @@ fn decode_ref_b(
 /// 8x16, mb_type 1..=21): ref indices for both lists, then motion-vector
 /// differences, then motion compensation (clause 7.3.5.1).
 #[allow(clippy::too_many_arguments)]
-fn decode_b_parts_cabac(
+fn decode_b_parts_cabac<S: H264Sample>(
     cabac: &mut CabacDecoder<'_>,
     st: &mut [super::h264_cabac::CabacContext],
     ctx: &mut MbCtx,
     field: &mut InterMv,
     field_l1: &mut InterMv,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
     parts: &[(usize, usize, usize, usize)],
     dirs: &[BDir],
     shapes: &[PartShape],
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) {
     let bx0 = mb_x * 4;
     let by0 = mb_y * 4;
@@ -4025,18 +4127,18 @@ const fn b_sub_dir(sub: u32) -> BDir {
 /// direct 8x8 or explicit L0/L1/Bi sub-partitions. Returns
 /// `NoSubMbPartSizeLessThan8x8Flag` for the transform_size_8x8 eligibility.
 #[allow(clippy::too_many_arguments)]
-fn decode_b_8x8_cabac(
+fn decode_b_8x8_cabac<S: H264Sample>(
     cabac: &mut CabacDecoder<'_>,
     st: &mut [super::h264_cabac::CabacContext],
     ctx: &mut MbCtx,
     field: &mut InterMv,
     field_l1: &mut InterMv,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) -> bool {
     let bx0 = mb_x * 4;
     let by0 = mb_y * 4;
@@ -4178,21 +4280,21 @@ fn decode_b_8x8_cabac(
 /// Decodes one B macroblock (CABAC): direct, explicit partitions, or B_8x8,
 /// then the shared CBP/residual tail.
 #[allow(clippy::too_many_arguments)]
-fn decode_b_mb_cabac(
+fn decode_b_mb_cabac<S: H264Sample>(
     cabac: &mut CabacDecoder<'_>,
     st: &mut [super::h264_cabac::CabacContext],
     ctx: &mut MbCtx,
     field: &mut InterMv,
     field_l1: &mut InterMv,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
     mb_type: u32,
     transform_8x8_mode: bool,
     qp_delta_nonzero: &mut bool,
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) -> Result<(), VideoError> {
     let mut no_sub_8x8 = true;
     match mb_type {
@@ -4241,20 +4343,20 @@ fn decode_b_mb_cabac(
 /// 8x16) via CAVLC: te(v) reference indices then se(v) motion-vector
 /// differences (clause 7.3.5.1). CAVLC analogue of [`decode_b_parts_cabac`].
 #[allow(clippy::too_many_arguments)]
-fn decode_b_parts_cavlc(
+fn decode_b_parts_cavlc<S: H264Sample>(
     reader: &mut super::cavlc::BitReader<'_>,
     ctx: &mut MbCtx,
     field: &mut InterMv,
     field_l1: &mut InterMv,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
     parts: &[(usize, usize, usize, usize)],
     dirs: &[BDir],
     shapes: &[PartShape],
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) -> Result<(), VideoError> {
     let bx0 = mb_x * 4;
     let by0 = mb_y * 4;
@@ -4341,17 +4443,17 @@ fn decode_b_parts_cavlc(
 /// Decodes a B_8x8 macroblock via CAVLC: four sub_mb_types (ue(v)), direct
 /// sub-macroblocks derived first, then te(v) references and se(v) mvds.
 #[allow(clippy::too_many_arguments)]
-fn decode_b_8x8_cavlc(
+fn decode_b_8x8_cavlc<S: H264Sample>(
     reader: &mut super::cavlc::BitReader<'_>,
     ctx: &mut MbCtx,
     field: &mut InterMv,
     field_l1: &mut InterMv,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) -> Result<(), VideoError> {
     let bx0 = mb_x * 4;
     let by0 = mb_y * 4;
@@ -4466,18 +4568,18 @@ fn decode_b_8x8_cavlc(
 /// Decodes one B macroblock (CAVLC): direct, explicit partitions or B_8x8, then
 /// the shared CBP/residual tail. CAVLC analogue of [`decode_b_mb_cabac`].
 #[allow(clippy::too_many_arguments)]
-fn decode_b_mb_cavlc(
+fn decode_b_mb_cavlc<S: H264Sample>(
     reader: &mut super::cavlc::BitReader<'_>,
     ctx: &mut MbCtx,
     field: &mut InterMv,
     field_l1: &mut InterMv,
-    bf: &BFrame,
+    bf: &BFrame<'_, S>,
     mb_x: usize,
     mb_y: usize,
     mb_type: u32,
-    y: &mut [u8],
-    u: &mut [u8],
-    v: &mut [u8],
+    y: &mut [S],
+    u: &mut [S],
+    v: &mut [S],
 ) -> Result<(), VideoError> {
     match mb_type {
         0 => apply_b_direct(field, field_l1, ctx, bf, mb_x, mb_y, 0, 0, 16, 16, y, u, v),
@@ -4507,7 +4609,7 @@ fn decode_b_mb_cavlc(
 /// Adds the CABAC-decoded chroma DC + AC residual of an inter macroblock onto
 /// the motion-compensated chroma prediction.
 #[allow(clippy::too_many_arguments)]
-fn add_inter_chroma_cabac(
+fn add_inter_chroma_cabac<S: H264Sample>(
     cabac: &mut CabacDecoder<'_>,
     st: &mut [super::h264_cabac::CabacContext],
     ctx: &mut MbCtx,
@@ -4516,15 +4618,15 @@ fn add_inter_chroma_cabac(
     cbp_chroma: u32,
     qp_y: i32,
     cbp_word: &mut u32,
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    u_plane: &mut [S],
+    v_plane: &mut [S],
     stride_uv: usize,
 ) {
     let cpx = mb_x * 8;
     let cpy = mb_y * 8;
     let cbx0 = mb_x * 2;
     let cby0 = mb_y * 2;
-    let qpc = chroma_qp_from_luma_qp(qp_y, ctx.chroma_qp_index_offset);
+    let qpc = chroma_qp_at_depth::<S>(qp_y, ctx.chroma_qp_index_offset);
     const CBLK: [(usize, usize); 4] = [(0, 0), (0, 4), (4, 0), (4, 4)];
 
     let mut dc = [[0i32; 4]; 2];
@@ -4537,7 +4639,7 @@ fn add_inter_chroma_cabac(
             if super::h264_cabac::decode_cbf(cabac, st, 3, inc) {
                 let mut c = [0i32; 16];
                 super::h264_cabac::decode_residual_levels(cabac, st, 3, 4, &mut c);
-                *d = chroma_dc_transform(&[c[0], c[1], c[2], c[3]], qpc);
+                *d = chroma_dc_transform_at_depth(&[c[0], c[1], c[2], c[3]], qpc, S::DEPTH);
                 *cbp_word |= 0x40 << pi;
             }
         }
@@ -4597,15 +4699,25 @@ fn add_inter_chroma_cabac(
             let mut coeffs = ac[pi][bi];
             coeffs[0] = dc[pi][bi];
             if cbp_chroma >= 2 {
-                dequant_4x4_ac(&mut coeffs, qpc);
+                dequant_4x4_ac_at_depth(&mut coeffs, qpc, S::DEPTH);
             }
             inverse_dct_4x4(&mut coeffs);
-            add_residual_4x4(plane, stride_uv, cpx + bc, cpy + br, &coeffs);
+            S::add_residual_4x4(plane, stride_uv, cpx + bc, cpy + br, &coeffs);
         }
     }
 }
 
 /// Maps luma QP to chroma QP using the H.264 mapping table.
+fn chroma_qp_at_depth<S: H264Sample>(qp: i32, offset: i32) -> i32 {
+    let index = (qp + offset).clamp(-S::QP_OFFSET, 51);
+    let mapped = if index < 0 {
+        index
+    } else {
+        chroma_qp_from_luma_qp(index, 0)
+    };
+    mapped + S::QP_OFFSET
+}
+
 fn chroma_qp_from_luma_qp(qp_y: i32, chroma_qp_index_offset: i32) -> i32 {
     const QPC_TABLE: [i32; 52] = [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
@@ -4635,8 +4747,12 @@ pub struct H264Decoder {
     sps: Option<Sps>,
     pps: Option<Pps>,
     transform_bypass: bool,
+    constrained_intra: bool,
     second_chroma_qp_offset: Option<i32>,
     high10_picture: Option<High10Picture>,
+    high10_dpb: Vec<RefPic<u16>>,
+    high10_reorder_depth: usize,
+    high10_size: (usize, usize),
     _pending_nals: Vec<NalUnit>,
     /// Cached top-field RGB data for interlaced field-pair reconstruction.
     pending_top_field: Option<PendingField>,
@@ -4760,10 +4876,10 @@ fn extract_plane(src: &[u8], stride: usize, origin: usize, w: usize, h: usize, d
 
 /// One reconstructed reference picture plus the frame_num its PicNum is
 /// derived from (for reference-list modification, clause 8.2.4.3).
-struct RefPic {
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+struct RefPic<S = u8> {
+    y: Vec<S>,
+    u: Vec<S>,
+    v: Vec<S>,
     frame_num: u32,
     /// Picture order count (clause 8.2.1): B-slice reference lists order
     /// short-term pictures by POC relative to the current picture.
@@ -4785,6 +4901,7 @@ struct ColMotion {
     l1: Vec<u64>,
     l0_poc: Vec<i32>,
     l1_poc: Vec<i32>,
+    dpb_poc: Option<Vec<i32>>,
     gw4: usize,
 }
 
@@ -4797,6 +4914,7 @@ impl ColMotion {
             l1: field_l1.cells.clone(),
             l0_poc: l0_poc.to_vec(),
             l1_poc: l1_poc.to_vec(),
+            dpb_poc: None,
             gw4: field.gw4,
         }
     }
@@ -4831,18 +4949,18 @@ struct FrameCtx {
 
 /// Builds the P-slice reference list l0: DPB recency order (descending
 /// PicNum), then the slice's ref_pic_list_modification ops (clause 8.2.4.3).
-fn build_ref_list0<'a>(
-    dpb: &'a [RefPic],
+fn build_ref_list0<'a, S>(
+    dpb: &'a [RefPic<S>],
     sh: &SliceHeader,
     sps: &Sps,
     num_ref: usize,
-) -> Vec<&'a RefPic> {
+) -> Vec<&'a RefPic<S>> {
     // Initial list0 (clause 8.2.4.2.1): short-term pictures by descending
     // PicNum — the DPB is already kept in that recency order. Padded to
     // `num_ref` entries (repeating the last) so the modification process and
     // ref_idx addressing below always have a full list; weighted-P streams
     // rely on this to duplicate a single reference across several indices.
-    let mut list: Vec<&RefPic> = dpb.iter().collect();
+    let mut list: Vec<&RefPic<S>> = dpb.iter().collect();
     if list.is_empty() {
         return list;
     }
@@ -4924,14 +5042,14 @@ fn build_ref_list0<'a>(
 
 /// Applies ref_pic_list_modification (clause 8.2.4.3.1) to an initial B list:
 /// pads to `num` (repeating the last), then move-to-front each op'd picture.
-fn apply_ref_mods<'a>(
-    mut list: Vec<&'a RefPic>,
-    dpb: &'a [RefPic],
+fn apply_ref_mods<'a, S>(
+    mut list: Vec<&'a RefPic<S>>,
+    dpb: &'a [RefPic<S>],
     mods: &[(u32, u32)],
     sps: &Sps,
     curr_frame_num: u32,
     num: usize,
-) -> Vec<&'a RefPic> {
+) -> Vec<&'a RefPic<S>> {
     if list.is_empty() {
         return list;
     }
@@ -4999,22 +5117,22 @@ fn apply_ref_mods<'a>(
 /// short-term pictures with POC below the current picture by descending POC,
 /// then those above by ascending POC; L1 is the reverse. When L1 would equal L0
 /// (and has more than one entry) its first two entries are swapped.
-fn build_ref_lists_b<'a>(
-    dpb: &'a [RefPic],
+fn build_ref_lists_b<'a, S>(
+    dpb: &'a [RefPic<S>],
     sh: &SliceHeader,
     sps: &Sps,
     curr_poc: i32,
     num_l0: usize,
     num_l1: usize,
-) -> (Vec<&'a RefPic>, Vec<&'a RefPic>) {
-    let mut before: Vec<&RefPic> = dpb.iter().filter(|p| p.poc < curr_poc).collect();
+) -> (Vec<&'a RefPic<S>>, Vec<&'a RefPic<S>>) {
+    let mut before: Vec<&RefPic<S>> = dpb.iter().filter(|p| p.poc < curr_poc).collect();
     before.sort_by_key(|p| std::cmp::Reverse(p.poc));
-    let mut after: Vec<&RefPic> = dpb.iter().filter(|p| p.poc > curr_poc).collect();
+    let mut after: Vec<&RefPic<S>> = dpb.iter().filter(|p| p.poc > curr_poc).collect();
     after.sort_by_key(|p| p.poc);
 
-    let mut l0: Vec<&RefPic> = before.clone();
+    let mut l0: Vec<&RefPic<S>> = before.clone();
     l0.extend(after.iter().copied());
-    let mut l1: Vec<&RefPic> = after;
+    let mut l1: Vec<&RefPic<S>> = after;
     l1.extend(before.iter().copied());
     if l1.len() > 1 && l0.len() == l1.len() && l0.iter().zip(&l1).all(|(a, b)| std::ptr::eq(*a, *b))
     {
@@ -5029,7 +5147,7 @@ fn build_ref_lists_b<'a>(
 
 /// The DPB-slot picture identity of each reference in a list (for the deblocker,
 /// which compares reference pictures not indices); `-1` if not found.
-fn ref_pic_ids(dpb: &[RefPic], list: &[&RefPic]) -> Vec<i8> {
+fn ref_pic_ids<S>(dpb: &[RefPic<S>], list: &[&RefPic<S>]) -> Vec<i8> {
     list.iter()
         .map(|&r| {
             dpb.iter()
@@ -5053,7 +5171,11 @@ struct High10Picture {
     planes: [Vec<u16>; 3],
     ctx: MbCtx,
     filters: Vec<super::h264_deblock::High10MbFilter>,
+    motion: InterMv,
+    motion_l1: InterMv,
     frame_num: u32,
+    slice_kind: u32,
+    poc: i32,
 }
 
 impl H264Decoder {
@@ -5062,8 +5184,12 @@ impl H264Decoder {
             sps: None,
             pps: None,
             transform_bypass: false,
+            constrained_intra: false,
             second_chroma_qp_offset: None,
             high10_picture: None,
+            high10_dpb: Vec::new(),
+            high10_reorder_depth: 0,
+            high10_size: (0, 0),
             _pending_nals: Vec::new(),
             pending_top_field: None,
             dpb: Vec::new(),
@@ -5125,9 +5251,10 @@ impl H264Decoder {
                 } else {
                     &nal.data
                 };
-                let (sps, transform_bypass) = parse_sps_with_transform_bypass(sps_data)?;
+                let (sps, transform_bypass, reorder_depth) = parse_sps_details(sps_data)?;
                 self.sps = Some(sps);
                 self.transform_bypass = transform_bypass;
+                self.high10_reorder_depth = reorder_depth;
                 Ok(None)
             }
             NalUnitType::Pps => {
@@ -5136,8 +5263,10 @@ impl H264Decoder {
                 } else {
                     &nal.data
                 };
-                let (pps, _, second_chroma_qp_offset) = parse_pps_with_constraints(pps_data)?;
+                let (pps, constrained_intra, second_chroma_qp_offset) =
+                    parse_pps_with_constraints(pps_data)?;
                 self.pps = Some(pps);
+                self.constrained_intra = constrained_intra;
                 self.second_chroma_qp_offset = second_chroma_qp_offset;
                 Ok(None)
             }
@@ -5226,7 +5355,7 @@ impl H264Decoder {
         }
     }
 
-    fn decode_high10_intra(
+    fn decode_high10_slice(
         &mut self,
         nal: &NalUnit,
         sps: &Sps,
@@ -5235,12 +5364,15 @@ impl H264Decoder {
         timestamp_us: u64,
     ) -> Result<Option<DecodedFrame>, VideoError> {
         const UNSUPPORTED: VideoError = VideoError::Unavailable {
-            what: "software H.264 High 10 requires progressive intra 4:2:0 and flat scaling lists",
+            what: "software H.264 High 10 slice or parameter set configuration",
         };
         if sps.profile_idc != 110
             || sps.chroma_format_idc != 1
             || !sps.frame_mbs_only_flag
+            || !matches!(sps.pic_order_cnt_type, 0 | 2)
             || self.transform_bypass
+            || self.constrained_intra
+            || pps.redundant_pic_cnt_present_flag
             || pps.num_slice_groups != 1
             || pps.sps_id != sps.sps_id
             || (!pps.entropy_coding_mode_flag && pps.transform_8x8_mode_flag)
@@ -5273,8 +5405,22 @@ impl H264Decoder {
         }
         let rbsp = remove_emulation_prevention(nal.data.get(1..).ok_or_else(bitstream_err)?);
         let mut reader = BitstreamReader::new(&rbsp);
-        let sh = parse_slice_header(&mut reader, sps, pps, is_idr, nal.nal_ref_idc != 0)?;
-        if sh.slice_type % 5 != 2 || sh.pps_id != pps.pps_id || sh.disable_deblocking_filter_idc > 2
+        let is_ref = nal.nal_ref_idc != 0;
+        let (sh, marking) = parse_slice_header_with_marking(&mut reader, sps, pps, is_idr, is_ref)?;
+        let slice_kind = sh.slice_type % 5;
+        let is_p = slice_kind == 0;
+        let is_b = slice_kind == 1;
+        let is_inter = is_p || is_b;
+        if sh.slice_type > 9
+            || slice_kind > 2
+            || sh.pps_id != pps.pps_id
+            || sh.disable_deblocking_filter_idc > 2
+            || sh
+                .ref_list_mods_l0
+                .iter()
+                .chain(&sh.ref_list_mods_l1)
+                .any(|&(op, _)| op > 1)
+            || marking == H264RefMarking::Unsupported
         {
             return Err(UNSUPPORTED);
         }
@@ -5288,7 +5434,15 @@ impl H264Decoder {
         let (mb_w, mb_h) = (width / 16, height / 16);
         let first = sh.first_mb_in_slice as usize;
         let pending = self.high10_picture.take();
+        if first >= mb_w * mb_h {
+            return Err(bitstream_err());
+        }
         let mut picture = if first == 0 {
+            if is_idr || self.high10_size != (width, height) {
+                self.high10_dpb.clear();
+                self.high10_size = (width, height);
+            }
+            let poc = self.compute_poc(sps, &sh, is_idr, is_ref);
             High10Picture {
                 planes: [
                     vec![512u16; width * height],
@@ -5297,7 +5451,11 @@ impl H264Decoder {
                 ],
                 ctx: MbCtx::new(mb_w, mb_h, sh.qp, pps.chroma_qp_index_offset),
                 filters: Vec::with_capacity(mb_w * mb_h),
+                motion: InterMv::new(mb_w, mb_h),
+                motion_l1: InterMv::new(mb_w, mb_h),
                 frame_num: sh.frame_num,
+                slice_kind,
+                poc,
             }
         } else {
             pending
@@ -5306,15 +5464,80 @@ impl H264Decoder {
                         && picture.ctx.mb_w == mb_w
                         && picture.planes[0].len() == width * height
                         && picture.frame_num == sh.frame_num
+                        && picture.slice_kind == slice_kind
                 })
                 .ok_or_else(bitstream_err)?
         };
+        let num_ref = sh
+            .num_ref_idx_l0_active
+            .unwrap_or(pps.num_ref_idx_l0_default_active) as usize;
+        let num_ref_l1 = sh
+            .num_ref_idx_l1_active
+            .unwrap_or(pps.num_ref_idx_l1_default_active) as usize;
+        if (is_inter && (!(1..=16).contains(&num_ref) || self.high10_dpb.is_empty()))
+            || (is_b && !(1..=16).contains(&num_ref_l1))
+        {
+            return Err(bitstream_err());
+        }
+        let dpb = &self.high10_dpb;
+        let (list0, list1) = if is_b {
+            build_ref_lists_b(dpb, &sh, sps, picture.poc, num_ref, num_ref_l1)
+        } else if is_p {
+            (build_ref_list0(dpb, &sh, sps, num_ref), Vec::new())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let ref_ids = ref_pic_ids(dpb, &list0);
+        let ref_ids_l1 = ref_pic_ids(dpb, &list1);
+        let l0_poc: Vec<_> = list0.iter().map(|reference| reference.poc).collect();
+        let l1_poc: Vec<_> = list1.iter().map(|reference| reference.poc).collect();
+        let geo = PlaneGeo {
+            w: width,
+            h: height,
+            stride_y: width,
+            origin_y: 0,
+            cw: width / 2,
+            ch: height / 2,
+            stride_c: width / 2,
+            origin_c: 0,
+        };
+        let weight = sh.weight_table.as_ref();
+        let bf = BFrame {
+            list0: &list0,
+            list1: &list1,
+            ref_pic_id0: &ref_ids,
+            ref_pic_id1: &ref_ids_l1,
+            l0_poc: &l0_poc,
+            l1_poc: &l1_poc,
+            geo: &geo,
+            wt: weight,
+            weighted_bipred_idc: pps.weighted_bipred_idc,
+            implicit_default: pps.weighted_bipred_idc == 2
+                && l0_poc.len() == 1
+                && l1_poc.len() == 1
+                && l0_poc[0] + l1_poc[0] == 2 * picture.poc,
+            curr_poc: picture.poc,
+            direct_spatial: sh.direct_spatial_mv_pred,
+            direct_8x8_inference: sps.direct_8x8_inference,
+            num_ref0: num_ref,
+            num_ref1: num_ref_l1,
+            col: list1.first().and_then(|reference| reference.col.as_ref()),
+        };
         let [y, u, v] = &mut picture.planes;
         let ctx = &mut picture.ctx;
+        let field = &mut picture.motion;
+        let field_l1 = &mut picture.motion_l1;
         ctx.qp_prev = sh.qp;
         ctx.slice_first_mb = first;
         if first != 0 {
             ctx.nnz_decoded.fill(false);
+            for motion in [&mut *field, &mut *field_l1] {
+                for cell in &mut motion.cells {
+                    *cell &= !MV_AVAIL;
+                }
+                motion.amvd_x.fill(0);
+                motion.amvd_y.fill(0);
+            }
         }
         let filter = |qp| super::h264_deblock::High10MbFilter {
             qp,
@@ -5330,25 +5553,112 @@ impl H264Decoder {
                 }
             }
             let mut cabac = CabacDecoder::new(&rbsp[reader.bits_consumed() / 8..]);
-            let mut state = super::h264_cabac::init_contexts(sh.qp, true, 0);
+            let mut state = super::h264_cabac::init_contexts(sh.qp, !is_inter, sh.cabac_init_idc);
             let mut qp_changed = false;
+            let mut skipped = vec![false; mb_w * mb_h];
+            let mut direct = vec![false; mb_w * mb_h];
             for index in first..mb_w * mb_h {
-                decode_macroblock_cabac(
-                    &mut cabac,
-                    &mut state,
-                    ctx,
-                    index % mb_w,
-                    index / mb_w,
-                    false,
-                    false,
-                    pps.transform_8x8_mode_flag,
-                    &mut qp_changed,
-                    y,
-                    u,
-                    v,
-                    width,
-                    width / 2,
-                )?;
+                let (mbx, mby) = (index % mb_w, index / mb_w);
+                let (px, py) = ((mbx * 16) as i32, (mby * 16) as i32);
+                let left = ctx.sample_mb_avail(px - 1, py, 4);
+                let top = ctx.sample_mb_avail(px, py - 1, 4);
+                if is_inter {
+                    let inc = usize::from(left && !skipped[index - 1])
+                        + usize::from(top && !skipped[index - mb_w]);
+                    skipped[index] = if is_b {
+                        super::h264_cabac::decode_mb_skip_b(&mut cabac, &mut state, inc)
+                    } else {
+                        super::h264_cabac::decode_mb_skip(&mut cabac, &mut state, inc)
+                    };
+                }
+                let mode = if skipped[index] {
+                    None
+                } else if is_b {
+                    let inc = usize::from(left && !direct[index - 1])
+                        + usize::from(top && !direct[index - mb_w]);
+                    super::h264_cabac::decode_b_mb_type(&mut cabac, &mut state, inc)
+                } else if is_p {
+                    super::h264_cabac::decode_p_mb_type(&mut cabac, &mut state)
+                } else {
+                    None
+                };
+                if skipped[index] {
+                    qp_changed = false;
+                    if is_b {
+                        direct[index] = true;
+                        apply_b_direct(field, field_l1, ctx, &bf, mbx, mby, 0, 0, 16, 16, y, u, v);
+                    } else {
+                        predict_p_skip(
+                            field,
+                            (mbx, mby),
+                            list0[0],
+                            ref_ids[0],
+                            &geo,
+                            weight,
+                            [y, u, v],
+                        );
+                    }
+                    record_skipped_mb(ctx, mbx, mby);
+                } else if let Some(mode) = mode {
+                    if is_b {
+                        direct[index] = mode == 0;
+                        decode_b_mb_cabac(
+                            &mut cabac,
+                            &mut state,
+                            ctx,
+                            field,
+                            field_l1,
+                            &bf,
+                            mbx,
+                            mby,
+                            mode,
+                            pps.transform_8x8_mode_flag,
+                            &mut qp_changed,
+                            y,
+                            u,
+                            v,
+                        )?;
+                    } else {
+                        decode_inter_mb_cabac(
+                            &mut cabac,
+                            &mut state,
+                            ctx,
+                            field,
+                            mbx,
+                            mby,
+                            mode,
+                            num_ref,
+                            &list0,
+                            &ref_ids,
+                            &geo,
+                            weight,
+                            pps.transform_8x8_mode_flag,
+                            &mut qp_changed,
+                            y,
+                            u,
+                            v,
+                        )?;
+                    }
+                } else {
+                    field.set(mbx * 4, mby * 4, 4, 4, 0, 0, -1, -1);
+                    field_l1.set(mbx * 4, mby * 4, 4, 4, 0, 0, -1, -1);
+                    decode_macroblock_cabac(
+                        &mut cabac,
+                        &mut state,
+                        ctx,
+                        mbx,
+                        mby,
+                        is_inter,
+                        is_b,
+                        pps.transform_8x8_mode_flag,
+                        &mut qp_changed,
+                        y,
+                        u,
+                        v,
+                        width,
+                        width / 2,
+                    )?;
+                }
                 picture.filters.push(filter(ctx.qp_prev));
                 if cabac.decode_terminate() {
                     break;
@@ -5360,27 +5670,81 @@ impl H264Decoder {
         } else {
             let mut bits =
                 super::cavlc::BitReader::new_at(&rbsp, reader.byte_offset, reader.bit_offset);
-            for index in first..mb_w * mb_h {
-                if !bits.more_rbsp_data() {
-                    break;
+            let mut index = first;
+            let intra_offset = if is_b {
+                23
+            } else if is_p {
+                5
+            } else {
+                0
+            };
+            while index < mb_w * mb_h && bits.more_rbsp_data() {
+                if is_inter {
+                    let run = bits.read_ue().ok_or_else(bitstream_err)? as usize;
+                    if run > mb_w * mb_h - index {
+                        return Err(bitstream_err());
+                    }
+                    for skipped in index..index + run {
+                        let (mbx, mby) = (skipped % mb_w, skipped / mb_w);
+                        if is_b {
+                            apply_b_direct(
+                                field, field_l1, ctx, &bf, mbx, mby, 0, 0, 16, 16, y, u, v,
+                            );
+                        } else {
+                            predict_p_skip(
+                                field,
+                                (mbx, mby),
+                                list0[0],
+                                ref_ids[0],
+                                &geo,
+                                weight,
+                                [y, u, v],
+                            );
+                        }
+                        record_skipped_mb(ctx, mbx, mby);
+                        picture.filters.push(filter(ctx.qp_prev));
+                    }
+                    index += run;
+                    if !bits.more_rbsp_data() {
+                        break;
+                    }
+                    if index == mb_w * mb_h {
+                        return Err(bitstream_err());
+                    }
                 }
-                let mode = bits
-                    .read_ue()
-                    .filter(|&mode| mode <= 25)
-                    .ok_or_else(bitstream_err)?;
-                decode_macroblock(
-                    &mut bits,
-                    ctx,
-                    mode,
-                    index % mb_w,
-                    index / mb_w,
-                    y,
-                    u,
-                    v,
-                    width,
-                    width / 2,
-                )?;
+                let mode = bits.read_ue().ok_or_else(bitstream_err)?;
+                let (mbx, mby) = (index % mb_w, index / mb_w);
+                if is_b && mode < intra_offset {
+                    decode_b_mb_cavlc(
+                        &mut bits, ctx, field, field_l1, &bf, mbx, mby, mode, y, u, v,
+                    )?;
+                } else if is_p && mode < intra_offset {
+                    decode_inter_mb_cavlc(
+                        &mut bits, ctx, field, mbx, mby, mode, num_ref, &list0, &ref_ids, &geo,
+                        weight, y, u, v,
+                    )?;
+                } else {
+                    let intra_mode = mode - intra_offset;
+                    if intra_mode > 25 {
+                        return Err(bitstream_err());
+                    }
+                    field.set(mbx * 4, mby * 4, 4, 4, 0, 0, -1, -1);
+                    field_l1.set(mbx * 4, mby * 4, 4, 4, 0, 0, -1, -1);
+                    decode_macroblock(
+                        &mut bits,
+                        ctx,
+                        intra_mode,
+                        mbx,
+                        mby,
+                        y,
+                        u,
+                        v,
+                        width,
+                        width / 2,
+                    )?;
+                }
                 picture.filters.push(filter(ctx.qp_prev));
+                index += 1;
             }
             if bits.more_rbsp_data() {
                 return Err(bitstream_err());
@@ -5398,7 +5762,25 @@ impl H264Decoder {
             sps.frame_crop_top as usize * 2,
         );
         let mut planes = picture.planes;
-        super::h264_deblock::deblock_high10_intra(&mut planes, &picture.ctx, &picture.filters);
+        super::h264_deblock::deblock_high10(
+            &mut planes,
+            &picture.ctx,
+            &picture.filters,
+            |q, p, mb_edge| {
+                let motion = [&picture.motion.cells, &picture.motion_l1.cells];
+                let refs = |block| motion.map(|list| mv_pic_id(list[block]));
+                super::h264_deblock::inter_boundary_strength(
+                    refs(q),
+                    refs(p),
+                    mb_edge,
+                    picture.ctx.nnz_luma[q] > 0 || picture.ctx.nnz_luma[p] > 0,
+                    |block, list| {
+                        let cell = motion[list][if block == 0 { q } else { p }];
+                        (i32::from(cell as i16), i32::from((cell >> 16) as i16))
+                    },
+                )
+            },
+        );
         let cropped: [Vec<u16>; 3] = std::array::from_fn(|index| {
             let sub = usize::from(index != 0);
             let stride = width >> sub;
@@ -5430,7 +5812,54 @@ impl H264Decoder {
                 .transpose()?;
             (rgb, wide)
         };
-        Ok(Some(DecodedFrame {
+        if is_ref {
+            let col = is_inter.then(|| ColMotion {
+                l0: picture.motion.cells,
+                l1: picture.motion_l1.cells,
+                l0_poc: Vec::new(),
+                l1_poc: Vec::new(),
+                dpb_poc: Some(
+                    self.high10_dpb
+                        .iter()
+                        .map(|reference| reference.poc)
+                        .collect(),
+                ),
+                gw4: picture.motion.gw4,
+            });
+            let max_refs = if marking == H264RefMarking::SlidingWindow {
+                sps.max_num_ref_frames.clamp(1, 16) as usize
+            } else {
+                let max_frame_num = 1i64 << sps.log2_max_frame_num;
+                let curr = i64::from(sh.frame_num);
+                for &(_, arg) in &sh.mmco {
+                    let target = curr - (i64::from(arg) + 1);
+                    self.high10_dpb.retain(|reference| {
+                        let frame_num = i64::from(reference.frame_num);
+                        let pic_num = if frame_num > curr {
+                            frame_num - max_frame_num
+                        } else {
+                            frame_num
+                        };
+                        pic_num != target
+                    });
+                }
+                16
+            };
+            let [y, u, v] = planes;
+            self.high10_dpb.insert(
+                0,
+                RefPic {
+                    y,
+                    u,
+                    v,
+                    frame_num: sh.frame_num,
+                    poc: picture.poc,
+                    col,
+                },
+            );
+            self.high10_dpb.truncate(max_refs);
+        }
+        let frame = DecodedFrame {
             width: w,
             height: h,
             timestamp_us,
@@ -5438,7 +5867,9 @@ impl H264Decoder {
             bit_depth: 10,
             rgb8_data,
             rgb16_data,
-        }))
+        };
+        self.emit_picture(picture.poc, frame, is_idr, self.high10_reorder_depth);
+        Ok(self.emit_queue.pop_front())
     }
 
     /// Decode a slice NAL unit (IDR or non-IDR).
@@ -5464,7 +5895,7 @@ impl H264Decoder {
             .clone();
 
         if (sps.bit_depth_luma, sps.bit_depth_chroma) == (10, 10) {
-            return self.decode_high10_intra(nal, &sps, &pps, is_idr, timestamp_us);
+            return self.decode_high10_slice(nal, &sps, &pps, is_idr, timestamp_us);
         }
         if sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
             return Err(VideoError::Unavailable {
@@ -6649,7 +7080,7 @@ impl VideoDecoder for H264Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HevcNalUnitType, parse_sps, yuv420_to_rgb8};
+    use crate::{HevcNalUnitType, dequant_4x4, dequant_8x8, parse_sps, yuv420_to_rgb8};
 
     #[test]
     fn bitstream_reader_reads_bits() {
@@ -7323,7 +7754,7 @@ mod tests {
         let mut dc = [0i32; 16];
         hadamard4x4_dc::<u8>(&[i32::MAX; 16], &mut dc, 51);
         assert!(dc.iter().all(|v| v.abs() <= MAX_COEFF));
-        let dc = chroma_dc_transform(&[i32::MIN, i32::MAX, i32::MIN, i32::MAX], 39);
+        let dc = chroma_dc_transform_at_depth(&[i32::MIN, i32::MAX, i32::MIN, i32::MAX], 39, 8);
         assert!(dc.iter().all(|v| v.abs() <= MAX_COEFF));
     }
 }

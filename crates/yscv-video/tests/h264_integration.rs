@@ -63,6 +63,89 @@ fn software_h264_high10_intra_matches_ffmpeg() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[test]
+fn software_h264_high10_inter_matches_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    // Progressive libx264 testsrc2, 176x142 at 5 fps, IDR every 12 pictures.
+    // The pair covers CABAC and CAVLC, temporal direct, B-pyramid and multiple
+    // short-term references. The CAVLC clip has two slices per picture.
+    let cases: [(&str, &[(u64, u64)]); 2] = [
+        (
+            "high10_b_temporal_176x142.mp4",
+            &[
+                (0x079f16a2dbb6cf1a, 0x4c5e1f8ec331db7b),
+                (0x94f5a25ed4599edb, 0x8240b07cd087fb8d),
+                (0x3155812d08533b0d, 0xf8e2e42fabd52272),
+                (0x12190d47e62165cf, 0x718a523ef0bee453),
+                (0x81ca7ea970f11f22, 0x1834bdcdcf135b62),
+                (0x5f8a69d1588ec26c, 0x1683c0a7eeab05cf),
+                (0xe2a3567c05188c34, 0xb07a234504c44de6),
+                (0x225e0509a20d02f3, 0x90e1b4efd8c63e68),
+                (0xd3b3e166a903475f, 0x1a4b16935fcab983),
+                (0x867449497f0dd33c, 0xe33548f8f7847959),
+                (0x80729f0530178a09, 0x9be0796da88e3dff),
+                (0x380e7b9bea8c0371, 0x0e4f261bd6254d76),
+                (0x813199b2c7f7a8c7, 0x120f76ccfa1d1034),
+                (0x72f841b3ff14e452, 0x9db9b3abbafedd4d),
+                (0x2124f12961b23d6b, 0x61687628d32f3ff3),
+                (0x1d7153c708ca2c1e, 0x9c0a79453bad2bb2),
+                (0xbfb131de9a23f2cc, 0x979c2444e1d3523b),
+                (0x418ad38c674d8aee, 0x3143755c9b38d198),
+                (0xc5fcdcf18d781709, 0x81b2973a15f56d56),
+                (0x7a8ba4e5775d4ba2, 0x79a677b8545d3678),
+                (0x0726c298e664c8a8, 0x38d2eb44cb44bc09),
+                (0xaa4482fce1a5e66a, 0x07499dc5bff17afb),
+                (0x69e1719be1280fbe, 0x1e3572c058db189c),
+            ],
+        ),
+        (
+            "high10_b_cavlc_176x142.mp4",
+            &[
+                (0xc7069758de95320b, 0xe2101cd5ab4efbd1),
+                (0x6f5620e03b8b80fc, 0x154da75f0ea3f7ab),
+                (0x480ce945a0a57e28, 0x0afeee8c1397f4b8),
+                (0xb3f0ff1ff95b093c, 0x3e0586f08471062b),
+                (0xa6df94d8789eb4fd, 0x7e164c4d567a3477),
+                (0xfcc0738842de38d5, 0x99d5f8c3d0b95423),
+                (0xab4ac19586ba16a9, 0xef4c8866e2f14688),
+                (0x0abe0c0da690b200, 0xb11941e76b51ea3a),
+                (0xa473a28817784214, 0x20da1bb88d337d90),
+                (0x8fc514f1fee3144f, 0xd46fc6f4b7fb38a4),
+                (0xf8e328dea1fac99b, 0x2324a0352fd662d9),
+                (0x4819fba2bebcb55b, 0xaae2eb6268a761ca),
+                (0xeab80a905b08455d, 0x80deed0c49bcd8e4),
+                (0x1b27f78a00de4efb, 0xa512c0abe258680a),
+            ],
+        ),
+    ];
+    let hash = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    for (name, expected) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for pass in 0..2 {
+            for (index, &(rgb8, rgb16)) in expected.iter().enumerate() {
+                let frame = reader.next_frame()?.ok_or("missing High 10 frame")?;
+                assert_eq!((frame.width, frame.height, frame.bit_depth), (176, 142, 10));
+                assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+                assert_eq!(frame.keyframe, index.is_multiple_of(12));
+                let narrow = frame.rgb8_data.into_iter().fold(0xcbf29ce484222325, hash);
+                let wide = frame
+                    .rgb16_data
+                    .ok_or("missing RGB16 samples")?
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .fold(0xcbf29ce484222325, hash);
+                assert_eq!(
+                    (narrow, wide),
+                    (rgb8, rgb16),
+                    "{name} pass {pass} frame {index}"
+                );
+            }
+            assert!(reader.next_frame()?.is_none());
+            reader.seek_start();
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with H.264 High support"]

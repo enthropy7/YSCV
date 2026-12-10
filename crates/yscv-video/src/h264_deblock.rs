@@ -546,6 +546,67 @@ pub struct DeblockInfo<'a> {
     pub beta_offset: i32,
 }
 
+/// Boundary strength for two blocks with up to two reference pictures each.
+#[inline]
+pub(crate) fn inter_boundary_strength(
+    [rq0, rq1]: [i8; 2],
+    [rp0, rp1]: [i8; 2],
+    mb_edge: bool,
+    has_residual: bool,
+    vector: impl Fn(usize, usize) -> (i32, i32),
+) -> u8 {
+    // A block with no reference in either list is intra.
+    if (rq0 < 0 && rq1 < 0) || (rp0 < 0 && rp1 < 0) {
+        return if mb_edge { 4 } else { 3 };
+    }
+    if has_residual {
+        return 2;
+    }
+    // Both inter with no coded coefficients: compare reference pictures and
+    // motion vectors. `diff` is the "≥ 1 integer sample apart" test.
+    let diff = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() >= 4 || (a.1 - b.1).abs() >= 4;
+    // Fast path: both blocks uni-directional from L0 — every P-slice block
+    // and most B-slice blocks. Avoids touching the L1 grid and the general
+    // set-matching logic below.
+    if rq1 < 0 && rp1 < 0 {
+        let mvq0 = vector(0, 0);
+        let mvp0 = vector(1, 0);
+        return (rq0 != rp0 || diff(mvq0, mvp0)) as u8;
+    }
+    let mvq0 = vector(0, 0);
+    let mvq1 = vector(0, 1);
+    let mvp0 = vector(1, 0);
+    let mvp1 = vector(1, 1);
+    let qn = (rq0 >= 0) as u32 + (rq1 >= 0) as u32;
+    let pn = (rp0 >= 0) as u32 + (rp1 >= 0) as u32;
+    if qn != pn {
+        return 1; // different number of motion vectors
+    }
+    if qn == 1 {
+        let (rq, mvq) = if rq0 >= 0 { (rq0, mvq0) } else { (rq1, mvq1) };
+        let (rp, mvp) = if rp0 >= 0 { (rp0, mvp0) } else { (rp1, mvp1) };
+        return (rq != rp || diff(mvq, mvp)) as u8;
+    }
+    // Bi-predicted on both sides: the reference-picture *sets* must match.
+    let same_set = (rq0 == rp0 && rq1 == rp1) || (rq0 == rp1 && rq1 == rp0);
+    if !same_set {
+        return 1;
+    }
+    if rq0 != rq1 {
+        // Two distinct pictures: compare vectors for the matching reference.
+        let (mp_q0, mp_q1) = if rq0 == rp0 {
+            (mvp0, mvp1)
+        } else {
+            (mvp1, mvp0)
+        };
+        return (diff(mvq0, mp_q0) || diff(mvq1, mp_q1)) as u8;
+    }
+    // Same picture in both lists: either pairing may match.
+    let pair_a = !diff(mvq0, mvp0) && !diff(mvq1, mvp1);
+    let pair_b = !diff(mvq0, mvp1) && !diff(mvq1, mvp0);
+    (!(pair_a || pair_b)) as u8
+}
+
 impl DeblockInfo<'_> {
     /// Boundary strength of one block pair (`q` current, `p` neighbour) from the
     /// two-list motion metadata (clause 8.7.2.1). For P/I slices the L1 grid is
@@ -554,56 +615,20 @@ impl DeblockInfo<'_> {
     fn bs_pair(&self, q: usize, p: usize, mb_edge: bool) -> u8 {
         let (rq0, rq1) = (self.ref4[q], self.ref4_l1[q]);
         let (rp0, rp1) = (self.ref4[p], self.ref4_l1[p]);
-        // A block with no reference in either list is intra.
-        if (rq0 < 0 && rq1 < 0) || (rp0 < 0 && rp1 < 0) {
-            return if mb_edge { 4 } else { 3 };
-        }
-        if self.nnz_y[q] > 0 || self.nnz_y[p] > 0 {
-            return 2;
-        }
-        // Both inter with no coded coefficients: compare reference pictures and
-        // motion vectors. `diff` is the "≥ 1 integer sample apart" test.
-        let diff = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() >= 4 || (a.1 - b.1).abs() >= 4;
-        // Fast path: both blocks uni-directional from L0 — every P-slice block
-        // and most B-slice blocks. Avoids touching the L1 grid and the general
-        // set-matching logic below.
-        if rq1 < 0 && rp1 < 0 {
-            let mvq0 = (self.mvx4[q] as i32, self.mvy4[q] as i32);
-            let mvp0 = (self.mvx4[p] as i32, self.mvy4[p] as i32);
-            return (rq0 != rp0 || diff(mvq0, mvp0)) as u8;
-        }
-        let mvq0 = (self.mvx4[q] as i32, self.mvy4[q] as i32);
-        let mvq1 = (self.mvx4_l1[q] as i32, self.mvy4_l1[q] as i32);
-        let mvp0 = (self.mvx4[p] as i32, self.mvy4[p] as i32);
-        let mvp1 = (self.mvx4_l1[p] as i32, self.mvy4_l1[p] as i32);
-        let qn = (rq0 >= 0) as u32 + (rq1 >= 0) as u32;
-        let pn = (rp0 >= 0) as u32 + (rp1 >= 0) as u32;
-        if qn != pn {
-            return 1; // different number of motion vectors
-        }
-        if qn == 1 {
-            let (rq, mvq) = if rq0 >= 0 { (rq0, mvq0) } else { (rq1, mvq1) };
-            let (rp, mvp) = if rp0 >= 0 { (rp0, mvp0) } else { (rp1, mvp1) };
-            return (rq != rp || diff(mvq, mvp)) as u8;
-        }
-        // Bi-predicted on both sides: the reference-picture *sets* must match.
-        let same_set = (rq0 == rp0 && rq1 == rp1) || (rq0 == rp1 && rq1 == rp0);
-        if !same_set {
-            return 1;
-        }
-        if rq0 != rq1 {
-            // Two distinct pictures: compare vectors for the matching reference.
-            let (mp_q0, mp_q1) = if rq0 == rp0 {
-                (mvp0, mvp1)
-            } else {
-                (mvp1, mvp0)
-            };
-            return (diff(mvq0, mp_q0) || diff(mvq1, mp_q1)) as u8;
-        }
-        // Same picture in both lists: either pairing may match.
-        let pair_a = !diff(mvq0, mvp0) && !diff(mvq1, mvp1);
-        let pair_b = !diff(mvq0, mvp1) && !diff(mvq1, mvp0);
-        (!(pair_a || pair_b)) as u8
+        inter_boundary_strength(
+            [rq0, rq1],
+            [rp0, rp1],
+            mb_edge,
+            self.nnz_y[q] > 0 || self.nnz_y[p] > 0,
+            |block, list| {
+                let idx = if block == 0 { q } else { p };
+                if list == 0 {
+                    (i32::from(self.mvx4[idx]), i32::from(self.mvy4[idx]))
+                } else {
+                    (i32::from(self.mvx4_l1[idx]), i32::from(self.mvy4_l1[idx]))
+                }
+            },
+        )
     }
 
     /// Boundary strengths of all four segments of one *horizontal* edge: the
@@ -2746,10 +2771,11 @@ pub(crate) struct High10MbFilter {
     pub(crate) beta_offset: i32,
 }
 
-pub(crate) fn deblock_high10_intra(
+pub(crate) fn deblock_high10(
     planes: &mut [Vec<u16>; 3],
     ctx: &MbCtx,
     filters: &[High10MbFilter],
+    strength: impl Fn(usize, usize, bool) -> u8,
 ) {
     let width = ctx.mb_w * 16;
     for (index, filter) in filters.iter().enumerate() {
@@ -2779,45 +2805,53 @@ pub(crate) fn deblock_high10_intra(
                 let q = map_qp(filter.qp);
                 for edge in (0..mb_size).step_by(if !chroma && ctx.mb_tr8x8[index] { 8 } else { 4 })
                 {
-                    let (qp, strength) = if edge == 0 {
+                    let qp = if edge == 0 {
                         let Some(p) = neighbor else { continue };
                         if filter.disable_idc == 2 && p < filter.slice_first_mb {
                             continue;
                         }
-                        ((q + map_qp(filters[p].qp) + 1) >> 1, 4)
+                        (q + map_qp(filters[p].qp) + 1) >> 1
                     } else {
-                        (q, 3)
+                        q
                     };
                     let index_a = (qp + filter.alpha_offset).clamp(0, 51) as u8;
                     let index_b = (qp + filter.beta_offset).clamp(0, 51) as u8;
                     let alpha = derive_alpha(index_a) << 2;
                     let beta = derive_beta(index_b) << 2;
-                    let tc0 = derive_tc0(index_a, strength.min(3)) << 2;
+                    if alpha == 0 || beta == 0 {
+                        continue;
+                    }
                     let start = base + edge * across;
-                    if chroma {
-                        for i in 0..8 {
-                            filter_chroma_sample(
-                                plane,
-                                start + i * along,
-                                across,
-                                strength,
-                                alpha,
-                                beta,
-                                tc0,
-                            );
+                    let segment_size = if chroma { 2 } else { 4 };
+                    for segment in 0..4 {
+                        let edge4 = edge / segment_size;
+                        let (bx, by) = if vertical {
+                            (edge4, segment)
+                        } else {
+                            (segment, edge4)
+                        };
+                        let q4 = (mby * 4 + by) * ctx.grid_w4 + mbx * 4 + bx;
+                        let p4 = q4 - if vertical { 1 } else { ctx.grid_w4 };
+                        let bs = strength(q4, p4, edge == 0);
+                        if bs == 0 {
+                            continue;
                         }
-                    } else {
-                        for i in (0..16).step_by(4) {
-                            filter_luma_segment(
-                                plane,
-                                start + i * along,
-                                across,
-                                along,
-                                strength,
-                                alpha,
-                                beta,
-                                tc0,
-                            );
+                        let tc0 = derive_tc0(index_a, bs.min(3)) << 2;
+                        let pos = start + segment * segment_size * along;
+                        if chroma {
+                            for i in 0..segment_size {
+                                filter_chroma_sample(
+                                    plane,
+                                    pos + i * along,
+                                    across,
+                                    bs,
+                                    alpha,
+                                    beta,
+                                    tc0,
+                                );
+                            }
+                        } else {
+                            filter_luma_segment(plane, pos, across, along, bs, alpha, beta, tc0);
                         }
                     }
                 }

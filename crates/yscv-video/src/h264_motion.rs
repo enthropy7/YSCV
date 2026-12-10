@@ -306,6 +306,89 @@ const fn luma_ops(xf: i32, yf: i32) -> (LumaOp, Option<LumaOp>) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PredictionBlock {
+    pub(crate) origin: usize,
+    pub(crate) stride: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) mv: (i32, i32),
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) chroma: bool,
+}
+
+impl PredictionBlock {
+    pub(crate) fn predict_high10(self, reference: &[u16], out: &mut [u16], out_stride: usize) {
+        const TAPS: [i32; 6] = [1, -5, 20, 20, -5, 1];
+        let read = |x: i32, y: i32| {
+            let x = x.clamp(0, self.width as i32 - 1) as usize;
+            let y = y.clamp(0, self.height as i32 - 1) as usize;
+            i32::from(reference[self.origin + y * self.stride + x])
+        };
+        let pel_bits = if self.chroma { 3 } else { 2 };
+        let (mx, my) = self.mv;
+        let mask = (1 << pel_bits) - 1;
+        let (fx, fy) = (mx & mask, my & mask);
+        let x0 = self.x as i32 + (mx >> pel_bits);
+        let y0 = self.y as i32 + (my >> pel_bits);
+        let weights = chroma_weights(fx, fy).map(i32::from);
+        let (op, second) = luma_ops(fx, fy);
+        let horizontal = |x, y| {
+            TAPS.iter()
+                .enumerate()
+                .map(|(i, k)| k * read(x + i as i32 - 2, y))
+                .sum::<i32>()
+        };
+        let sample = |op, x: i32, y: i32| match op {
+            LumaOp::Copy { dx, dy } => read(x + dx as i32, y + dy as i32),
+            LumaOp::Filter(LumaFilter::H { dy }) => {
+                ((horizontal(x, y + dy as i32) + 16) >> 5).clamp(0, 1023)
+            }
+            LumaOp::Filter(LumaFilter::V { dx }) => {
+                let sum: i32 = TAPS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| k * read(x + dx as i32, y + i as i32 - 2))
+                    .sum();
+                ((sum + 16) >> 5).clamp(0, 1023)
+            }
+            LumaOp::Filter(LumaFilter::C) => {
+                let sum: i32 = TAPS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| k * horizontal(x, y + i as i32 - 2))
+                    .sum();
+                ((sum + 512) >> 10).clamp(0, 1023)
+            }
+        };
+        for row in 0..self.h {
+            let y = y0 + row as i32;
+            let start = row * out_stride;
+            for (col, dst) in out[start..start + self.w].iter_mut().enumerate() {
+                let x = x0 + col as i32;
+                let value = if fx == 0 && fy == 0 {
+                    read(x, y)
+                } else if self.chroma {
+                    let [a, b, c, d] = weights;
+                    (a * read(x, y)
+                        + b * read(x + 1, y)
+                        + c * read(x, y + 1)
+                        + d * read(x + 1, y + 1)
+                        + 32)
+                        >> 6
+                } else {
+                    let pred = sample(op, x, y);
+                    second.map_or(pred, |op| (pred + sample(op, x, y) + 1) >> 1)
+                };
+                *dst = value as u16;
+            }
+        }
+    }
+}
+
 /// Runs one interpolation operand over the source tile `win` (row pitch
 /// `stride`) whose (2, 2) origin is the block's integer position — either the
 /// edge-padded copy or a window straight into the reference plane.
@@ -1507,6 +1590,24 @@ pub fn apply_weighted_pred(
     offset: i32,
     log2_denom: u32,
 ) {
+    apply_weighted_pred_at_depth(
+        plane,
+        stride,
+        (bx, by),
+        (block_w, block_h),
+        (weight, offset, log2_denom),
+    );
+}
+
+// Same geometry as the byte-wide entry point.
+pub(crate) fn apply_weighted_pred_at_depth<S: super::h264_decoder::H264Sample>(
+    plane: &mut [S],
+    stride: usize,
+    (bx, by): (usize, usize),
+    (block_w, block_h): (usize, usize),
+    (weight, offset, log2_denom): (i32, i32, u32),
+) {
+    let offset = offset << (S::DEPTH - 8);
     let round = if log2_denom > 0 {
         1i32 << (log2_denom - 1)
     } else {
@@ -1516,9 +1617,9 @@ pub fn apply_weighted_pred(
         for col in 0..block_w {
             let idx = (by + row) * stride + bx + col;
             if idx < plane.len() {
-                let pred = plane[idx] as i32;
+                let pred = plane[idx].into();
                 let val = ((weight * pred + round) >> log2_denom) + offset;
-                plane[idx] = val.clamp(0, 255) as u8;
+                plane[idx] = S::clip(val);
             }
         }
     }

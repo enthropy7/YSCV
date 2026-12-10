@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **H.264 High 10 software intra decoding.** Decode progressive 4:2:0 intra
+- **H.264 High 10 software decoding.** Decode progressive 4:2:0 I/P/B
   pictures with flat scaling, CABAC or CAVLC, multiple slices and 10-bit
   deblocking. Return RGB8 and RGB16.
 

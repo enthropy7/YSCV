@@ -87,10 +87,14 @@ impl Sps {
 
 /// Parses an SPS NAL unit (without the NAL header byte).
 pub fn parse_sps(nal_data: &[u8]) -> Result<Sps, VideoError> {
-    parse_sps_with_transform_bypass(nal_data).map(|(sps, _)| sps)
+    parse_sps_info(nal_data, false).map(|(sps, _, _)| sps)
 }
 
-pub(crate) fn parse_sps_with_transform_bypass(nal_data: &[u8]) -> Result<(Sps, bool), VideoError> {
+pub(crate) fn parse_sps_details(nal_data: &[u8]) -> Result<(Sps, bool, usize), VideoError> {
+    parse_sps_info(nal_data, true)
+}
+
+fn parse_sps_info(nal_data: &[u8], read_reorder: bool) -> Result<(Sps, bool, usize), VideoError> {
     if nal_data.is_empty() {
         return Err(VideoError::Truncated { what: "H.264 SPS" });
     }
@@ -100,7 +104,7 @@ pub(crate) fn parse_sps_with_transform_bypass(nal_data: &[u8]) -> Result<(Sps, b
     let mut r = BitstreamReader::new(&rbsp);
 
     let profile_idc = r.read_bits(8)? as u8;
-    let _constraint_flags = r.read_bits(8)?; // constraint_set0..5_flag + reserved
+    let constraint_flags = r.read_bits(8)?; // constraint_set0..5_flag + reserved
     let level_idc = r.read_bits(8)? as u8;
     let sps_id = r.read_ue()?;
 
@@ -225,6 +229,19 @@ pub(crate) fn parse_sps_with_transform_bypass(nal_data: &[u8]) -> Result<(Sps, b
         frame_crop_bottom = r.read_ue()?;
     }
 
+    let reorder = if read_reorder && profile_idc == 110 && bit_depth_luma == 10 {
+        let vui = if r.read_bit()? != 0 {
+            parse_vui_reorder(&mut r)?
+        } else {
+            None
+        };
+        // Annex E: constrained High 10 implies no reordering. The maximum DPB
+        // size in frames is a safe upper bound in the absence of a restriction.
+        vui.unwrap_or(if constraint_flags & 0x10 != 0 { 0 } else { 16 })
+    } else {
+        0
+    };
+
     Ok((
         Sps {
             profile_idc,
@@ -251,7 +268,80 @@ pub(crate) fn parse_sps_with_transform_bypass(nal_data: &[u8]) -> Result<(Sps, b
             scaling_list_8x8,
         },
         transform_bypass,
+        reorder,
     ))
+}
+
+/// Parse Annex E through bitstream_restriction_flag, keeping num_reorder_frames.
+fn parse_vui_reorder(r: &mut BitstreamReader<'_>) -> Result<Option<usize>, VideoError> {
+    if r.read_bit()? != 0 && r.read_bits(8)? == 255 {
+        r.read_bits(16)?;
+        r.read_bits(16)?;
+    }
+    if r.read_bit()? != 0 {
+        r.read_bit()?;
+    }
+    if r.read_bit()? != 0 {
+        r.read_bits(4)?;
+        if r.read_bit()? != 0 {
+            r.read_bits(24)?;
+        }
+    }
+    if r.read_bit()? != 0 {
+        r.read_ue()?;
+        r.read_ue()?;
+    }
+    if r.read_bit()? != 0 {
+        r.read_bits(32)?;
+        r.read_bits(32)?;
+        r.read_bit()?;
+    }
+    let nal_hrd = r.read_bit()? != 0;
+    if nal_hrd {
+        skip_hrd(r)?;
+    }
+    let vcl_hrd = r.read_bit()? != 0;
+    if vcl_hrd {
+        skip_hrd(r)?;
+    }
+    if nal_hrd || vcl_hrd {
+        r.read_bit()?; // low_delay_hrd_flag
+    }
+    r.read_bit()?; // pic_struct_present_flag
+    if r.read_bit()? == 0 {
+        return Ok(None);
+    }
+    r.read_bit()?; // motion_vectors_over_pic_boundaries_flag
+    for _ in 0..4 {
+        r.read_ue()?;
+    }
+    let reorder = r.read_ue()?;
+    let buffering = r.read_ue()?;
+    if reorder > buffering || buffering > 16 {
+        return Err(VideoError::FieldOutOfRange {
+            field: "H.264 VUI decoded picture buffering",
+            value: i64::from(buffering),
+        });
+    }
+    Ok(Some(reorder as usize))
+}
+
+fn skip_hrd(r: &mut BitstreamReader<'_>) -> Result<(), VideoError> {
+    let count = r.read_ue()?;
+    if count > 31 {
+        return Err(VideoError::FieldOutOfRange {
+            field: "H.264 HRD cpb_cnt_minus1",
+            value: i64::from(count),
+        });
+    }
+    r.read_bits(8)?;
+    for _ in 0..=count {
+        r.read_ue()?;
+        r.read_ue()?;
+        r.read_bit()?;
+    }
+    r.read_bits(20)?;
+    Ok(())
 }
 
 /// Parse a scaling list from the bitstream and return it.
