@@ -400,16 +400,16 @@ bind it as an NPU input. Full recipe in [`edge-deployment.md`](edge-deployment.m
 
 ## Hardware video decode — `videotoolbox` / `vaapi` / `nvdec` / `mediafoundation`
 
-Platform-specific HW decoders on top of the software H.264/HEVC/AV1
-decoders. yscv automatically detects availability at runtime; software
-decode is always the fallback.
+YSCV detects hardware availability at runtime. H.264 and HEVC have software
+fallbacks. Automatic AV1 decoding requires NVDEC. Applications can select
+experimental AV1 software decoding explicitly.
 
 | Flag | Platform | Codecs |
 |---|---|---|
 | `videotoolbox` | macOS / iOS | H.264, HEVC, ProRes |
 | `vaapi` | Linux | Progressive 4:2:0 H.264 Constrained Baseline/Main/High 8-bit and HEVC Main/Main 10 with explicit short-term references, weighted prediction, WPP, tiles and dependent segments |
 | `nvdec` | Linux / Windows + NVIDIA | H.264, HEVC, AV1 (Ampere+) |
-| `mediafoundation` | Windows | H.264, HEVC, AV1 (hardware-dependent) |
+| `mediafoundation` | Windows | H.264 and HEVC software fallback |
 
 Setup:
 ```toml
@@ -427,14 +427,13 @@ System deps per platform:
 - **NVIDIA NVDEC**: ships with the NVIDIA driver. `nvidia-smi` must work.
 - **Windows MediaFoundation**: built into Windows 10+.
 
-Usage — automatic detection via `HwDecoder`:
-```rust
-use yscv_video::{HwDecoder, VideoCodec};
+The hardware decoder selects an available backend:
 
-let mut decoder = HwDecoder::new(VideoCodec::H264)?;
-// Tries VideoToolbox/VAAPI/NVDEC/MediaFoundation in that order, falls
-// back to software if none available. Use it the same way either way.
-let frame = decoder.decode(packet)?;
+```rust
+use yscv_video::{VideoCodec, VideoDecoder, hw_decode::HwVideoDecoder};
+
+let mut decoder = HwVideoDecoder::new(VideoCodec::H264)?;
+let frame = decoder.decode(packet, timestamp_us)?;
 ```
 
 See [`video-pipeline.md`](video-pipeline.md) for container parsing

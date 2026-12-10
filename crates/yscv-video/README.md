@@ -15,9 +15,9 @@ while let Some(frame) = reader.next_frame()? {
 
 | Feature | Details |
 |---------|---------|
-| **H.264 decode** | 8-bit software I/P/B decoding and reference-tested 10-bit intra decoding |
+| **H.264 decode** | Reference-tested software I/P/B decoding at 8 bits and progressive High 10 |
 | **HEVC decode** | Reference-tested software decoding for Main and Main 10 IDRs and selected P/B pictures |
-| **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
+| **AV1 decode** | Reference-tested NVDEC Main 8/10-bit on RTX 4090 and experimental software reconstruction |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
 | **HW decode** | VideoToolbox (macOS), VA-API (Linux, H.264 Constrained Baseline/Main/High and HEVC Main/Main 10), NVDEC, MediaFoundation |
@@ -28,14 +28,16 @@ while let Some(frame) = reader.next_frame()? {
 | **Frame broadcast** | One retained frame, independent readers, shared pixel buffers, capture timestamps, bounded waits and close notification |
 
 MP4 selects its codec, configuration and samples from the first video track.
+For AV1, `open_hw` reports hardware errors and keeps hardware decoding on rewind.
+Use `open` to select the experimental software path.
 Tracks that change sample descriptions during playback return an error at open.
 MP4 frames carry presentation timestamps in microseconds. The reader accounts
 for composition offsets and the start of the first media edit. The reader returns
 software HEVC and VA-API H.264 or HEVC frames in presentation order. HEVC
 crops its output to the SPS conformance window. MKV video packets
 come from the first numbered video track, with AAC metadata available separately.
-`Mp4VideoReader::open_hw` uses software if the selected backend fails before
-returning a frame. When both Linux backends are enabled, it prefers an initialized
+For H.264 and HEVC, `Mp4VideoReader::open_hw` uses software if the selected
+backend fails before returning a frame. When both Linux backends are enabled, it prefers an initialized
 NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
 the MP4 sample entry.
 

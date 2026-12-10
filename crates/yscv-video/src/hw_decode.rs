@@ -7,7 +7,8 @@
 //! - `media-foundation` — Windows: Media Foundation
 //!
 //! All backends use raw FFI to system libraries — no external crate dependencies.
-//! Use [`HwVideoDecoder::new`] for automatic backend selection with software fallback.
+//! Use [`HwVideoDecoder::new`] for automatic backend selection. H.264 and HEVC
+//! can fall back to software.
 //!
 //! # Safety contract for unsafe code in this module
 //!
@@ -2486,12 +2487,16 @@ pub mod nvdec {
     }
 
     impl NvdecDecoder {
-        #[cfg(all(target_os = "linux", feature = "vaapi"))]
-        pub(super) const fn uses_hardware(&self) -> bool {
-            self.initialized
+        pub fn new(codec: VideoCodec) -> Result<Self, VideoError> {
+            match Self::new_hardware(codec) {
+                Err(VideoError::HwDecode { .. }) if codec != VideoCodec::Av1 => {
+                    Ok(Self::with_sw_fallback(codec))
+                }
+                result => result,
+            }
         }
 
-        pub fn new(codec: VideoCodec) -> Result<Self, VideoError> {
+        pub(super) fn new_hardware(codec: VideoCodec) -> Result<Self, VideoError> {
             let nvcodec = match codec {
                 VideoCodec::H264 => cudaVideoCodec_H264,
                 VideoCodec::H265 => cudaVideoCodec_HEVC,
@@ -2508,13 +2513,21 @@ pub mod nvdec {
             unsafe {
                 let status = cuInit(0);
                 if status != CUDA_SUCCESS {
-                    return Ok(Self::with_sw_fallback(codec));
+                    return Err(VideoError::HwDecode {
+                        backend: HwBackend::Nvdec,
+                        op: "cuInit",
+                        status,
+                    });
                 }
 
                 let mut ctx: CUcontext = ptr::null_mut();
                 let status = cuCtxCreate_v2(&mut ctx, 0, 0);
                 if status != CUDA_SUCCESS {
-                    return Ok(Self::with_sw_fallback(codec));
+                    return Err(VideoError::HwDecode {
+                        backend: HwBackend::Nvdec,
+                        op: "cuCtxCreate_v2",
+                        status,
+                    });
                 }
 
                 let mut state = Box::new(NvdecState {
@@ -2546,7 +2559,11 @@ pub mod nvdec {
                 let status = cuvidCreateVideoParser(&mut parser, &mut params);
                 if status != CUDA_SUCCESS {
                     cuCtxDestroy_v2(ctx);
-                    return Ok(Self::with_sw_fallback(codec));
+                    return Err(VideoError::HwDecode {
+                        backend: HwBackend::Nvdec,
+                        op: "cuvidCreateVideoParser",
+                        status,
+                    });
                 }
 
                 Ok(NvdecDecoder {
@@ -2559,11 +2576,9 @@ pub mod nvdec {
                 })
             }
         }
-
         fn with_sw_fallback(codec: VideoCodec) -> Self {
             let sw: Box<dyn VideoDecoder> = match codec {
                 VideoCodec::H264 => Box::new(super::super::h264_decoder::H264Decoder::new()),
-                VideoCodec::Av1 => Box::new(super::super::av1_decoder::Av1Decoder::new()),
                 _ => Box::new(super::super::hevc_decoder::HevcDecoder::new()),
             };
             NvdecDecoder {
@@ -3169,7 +3184,10 @@ pub unsafe fn nv12_to_rgb8(
 // Auto-dispatch decoder
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Hardware-accelerated video decoder with automatic software fallback.
+/// Hardware-accelerated video decoder with software fallback for H.264 and HEVC.
+///
+/// AV1 requires a hardware decoder. Select the experimental software decoder
+/// explicitly when needed.
 pub struct HwVideoDecoder {
     backend: HwBackend,
     inner: Box<dyn VideoDecoder>,
@@ -3179,15 +3197,20 @@ impl HwVideoDecoder {
     /// Create a decoder with automatic backend selection.
     pub fn new(codec: VideoCodec) -> Result<Self, VideoError> {
         #[cfg(all(target_os = "linux", feature = "vaapi", feature = "nvdec"))]
-        if let Ok(decoder) = nvdec::NvdecDecoder::new(codec)
-            && decoder.uses_hardware()
-        {
-            return Ok(Self {
-                backend: HwBackend::Nvdec,
-                inner: Box::new(decoder),
-            });
+        match nvdec::NvdecDecoder::new_hardware(codec) {
+            Ok(decoder) => {
+                return Ok(Self {
+                    backend: HwBackend::Nvdec,
+                    inner: Box::new(decoder),
+                });
+            }
+            Err(err) if codec == VideoCodec::Av1 => return Err(err),
+            Err(_) => {}
         }
         let backend = detect_hw_backend();
+        if codec == VideoCodec::Av1 && backend != HwBackend::Nvdec {
+            return Err(VideoError::UnsupportedCodec { backend, codec });
+        }
 
         let hw_result: Result<Box<dyn VideoDecoder>, VideoError> = match backend {
             #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
@@ -3200,9 +3223,8 @@ impl HwVideoDecoder {
             }
 
             #[cfg(feature = "nvdec")]
-            HwBackend::Nvdec => {
-                nvdec::NvdecDecoder::new(codec).map(|d| Box::new(d) as Box<dyn VideoDecoder>)
-            }
+            HwBackend::Nvdec => nvdec::NvdecDecoder::new_hardware(codec)
+                .map(|d| Box::new(d) as Box<dyn VideoDecoder>),
 
             #[cfg(all(target_os = "windows", feature = "media-foundation"))]
             HwBackend::MediaFoundation => media_foundation::MediaFoundationDecoder::new(codec)
@@ -3218,11 +3240,11 @@ impl HwVideoDecoder {
                 backend,
                 inner: decoder,
             }),
+            Err(err) if codec == VideoCodec::Av1 => Err(err),
             Err(_) => {
                 let sw: Box<dyn VideoDecoder> = match codec {
                     VideoCodec::H264 => Box::new(super::h264_decoder::H264Decoder::new()),
                     VideoCodec::H265 => Box::new(super::hevc_decoder::HevcDecoder::new()),
-                    VideoCodec::Av1 => Box::new(super::av1_decoder::Av1Decoder::new()),
                     _ => {
                         return Err(VideoError::UnsupportedCodec {
                             backend: HwBackend::Software,

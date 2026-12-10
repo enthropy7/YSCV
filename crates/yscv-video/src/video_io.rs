@@ -430,8 +430,8 @@ impl Mp4VideoReader {
         })
     }
 
-    /// Open with hardware decode where available. If it fails before emitting
-    /// a frame, decode from the beginning with the software implementation.
+    /// Open with hardware decode. H.264 and HEVC can restart in software if
+    /// hardware fails before the first frame. AV1 returns the hardware error.
     pub fn open_hw(path: &std::path::Path) -> Result<Self, VideoError> {
         let mut reader = Self::open(path)?;
         let vc = match reader.codec {
@@ -504,8 +504,19 @@ impl Mp4VideoReader {
 
     /// Decode the next frame. Reads one sample at a time from disk — O(1) memory.
     pub fn next_frame(&mut self) -> Result<Option<super::codec::DecodedFrame>, VideoError> {
+        // Recreate the AV1 hardware decoder after a rewind, before feeding data.
+        if self.codec == Mp4Codec::Av1
+            && matches!(self.decoder, Mp4Decoder::Hw(_))
+            && self.hw_sample_idx == 0
+            && self.hw_init_au.is_none()
+        {
+            let hw = super::hw_decode::HwVideoDecoder::new(crate::VideoCodec::Av1)?;
+            self.decoder = Mp4Decoder::Hw(hw);
+            self.hw_init_au = Some(self.av1_config_obus.clone());
+        }
         // HW decode path — streaming: read one sample from disk per call
         if let Mp4Decoder::Hw(ref hw) = self.decoder {
+            let can_fallback = self.codec != Mp4Codec::Av1;
             let reorder = hw.backend() == super::hw_decode::HwBackend::Vaapi
                 && !self.pending_timestamps.is_empty();
             loop {
@@ -546,7 +557,7 @@ impl Mp4VideoReader {
                             return Ok(Some(frame));
                         }
                         Ok(None) => {}
-                        Err(_) if !self.hw_has_output => {
+                        Err(_) if can_fallback && !self.hw_has_output => {
                             self.seek_start();
                             return self.next_frame();
                         }
@@ -560,9 +571,14 @@ impl Mp4VideoReader {
                 self.flushed = true;
                 match hw.flush() {
                     Ok(frames) if !frames.is_empty() => self.flush_queue.extend(frames),
-                    Ok(_) | Err(_) if !self.hw_has_output => {
+                    Ok(_) | Err(_) if can_fallback && !self.hw_has_output => {
                         self.seek_start();
                         return self.next_frame();
+                    }
+                    Ok(_) if !can_fallback && !self.hw_has_output && self.hw_sample_idx > 0 => {
+                        return Err(VideoError::Missing {
+                            what: "AV1 hardware frame",
+                        });
                     }
                     Ok(_) => {}
                     Err(err) => return Err(err),
@@ -737,6 +753,10 @@ impl Mp4VideoReader {
         self.flushed = false;
         self.flush_queue.clear();
         self.pending_frames.clear();
+        if self.codec == Mp4Codec::Av1 && matches!(self.decoder, Mp4Decoder::Hw(_)) {
+            self.hw_init_au = None;
+            return;
+        }
         match self.codec {
             Mp4Codec::H264 => {
                 self.decoder = Mp4Decoder::H264(super::h264_decoder::H264Decoder::new());

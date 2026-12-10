@@ -1,36 +1,8 @@
-// # AV1 Video Decoder
-//
-// Pure Rust AV1 decoder with intra and inter prediction.
-//
-// ## Architecture
-//
-// Implemented across 2 files:
-//
-// | File | Responsibility |
-// |------|---------------|
-// | `av1_obu.rs` | OBU header parsing, LEB128, sequence header, frame header, tile info |
-// | `av1_decoder.rs` | Decoder state machine, tile group parsing, intra prediction, inverse transforms, deblocking, YUV-to-RGB |
-//
-// ## Supported features
-// - Sequence header and frame header parsing
-// - Intra prediction: DC, vertical, horizontal, smooth, paeth
-// - Inter prediction: 8-tap Lanczos sub-pixel MC, single-reference motion compensation
-// - 8-slot reference frame buffer with refresh_frame_flags management
-// - CDEF (Constrained Directional Enhancement Filter): directional search + primary/secondary filtering
-// - Inverse DCT 4x4 (reused from HEVC)
-// - Tile structure parsing
-// - Deblocking: adaptive filter (25% stronger at inter boundaries)
-// - YCbCr 4:2:0 to RGB8 conversion (BT.601)
-//
-// ## Limitations
-// - Only 4:2:0 chroma subsampling
-// - No film grain synthesis
-// - No loop restoration
-// - No superres upscaling
-// - Reduced entropy coding (no full symbol-based arithmetic coder yet)
-//
-// ## Error handling
-// Malformed bitstreams return `VideoError` instead of panicking.
+//! AV1 OBU parsing and experimental software reconstruction.
+//!
+//! The intra path synthesizes residuals and the inter path fills planes with
+//! midpoint samples.
+
 use super::av1_obu::{
     Av1FrameHeader, Av1ObuType, Av1SequenceHeader, parse_frame_header, parse_obus,
     parse_sequence_header,
@@ -77,11 +49,10 @@ struct Av1ReferenceFrame {
 // Decoder state
 // ---------------------------------------------------------------------------
 
-/// AV1 software decoder.
+/// Experimental AV1 software reconstruction.
 ///
-/// Processes OBU data and produces decoded RGB8 frames. Supports intra
-/// prediction (key frames) and inter prediction (8-tap Lanczos MC with
-/// reference frame buffer, CDEF, adaptive deblocking).
+/// This decoder parses OBUs and returns approximate RGB8 output. Use the
+/// NVDEC backend for reference-tested AV1 Main decoding.
 pub struct Av1Decoder {
     /// Active sequence header (set when SequenceHeader OBU is received).
     seq_header: Option<Av1SequenceHeader>,

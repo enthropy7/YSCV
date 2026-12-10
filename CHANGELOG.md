@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dependent segments at CTU boundaries and retain reference pictures needed
   by higher sublayers. Decode 4×4 transform skip and long-term references in
   Main and Main 10.
+- **AV1 hardware decoding.** Report NVDEC startup and decoding errors to the
+  MP4 caller and retain hardware decoding after rewind.
 
 ### Changed
 
