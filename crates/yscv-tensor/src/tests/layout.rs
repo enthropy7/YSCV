@@ -74,15 +74,6 @@ fn layout_preserved_by_to_device() {
 }
 
 #[test]
-fn layout_enum_equality() {
-    assert_eq!(Layout::NCHW, Layout::NCHW);
-    assert_eq!(Layout::NHWC, Layout::NHWC);
-    assert_eq!(Layout::NCHWc { block: 8 }, Layout::NCHWc { block: 8 });
-    assert_ne!(Layout::NCHW, Layout::NHWC);
-    assert_ne!(Layout::NCHWc { block: 8 }, Layout::NCHWc { block: 16 });
-}
-
-#[test]
 fn layout_default_is_nchw() {
     assert_eq!(Layout::default(), Layout::NCHW);
 }

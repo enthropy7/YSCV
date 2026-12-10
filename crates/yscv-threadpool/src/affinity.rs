@@ -288,17 +288,4 @@ mod tests {
         assert_eq!(parse_cpu_list_min("2-3,5"), Some(2));
         assert_eq!(parse_cpu_list_min(""), None);
     }
-
-    #[test]
-    fn policy_from_env_defaults_to_physical() {
-        // We can't mutate env safely inside a test; just verify the
-        // default branch when the var is unset in CI.
-        let _p = policy_from_env();
-    }
-
-    #[test]
-    fn pin_current_thread_is_noop_safe() {
-        // Just ensure it doesn't crash on any supported target.
-        pin_current_thread(0);
-    }
 }

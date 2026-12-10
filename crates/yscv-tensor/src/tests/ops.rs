@@ -6,7 +6,7 @@ use crate::{Tensor, TensorError};
 fn add_supports_standard_broadcasting() {
     let left = Tensor::from_vec(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
     let right = Tensor::from_vec(vec![3], vec![10.0, 20.0, 30.0]).unwrap();
-    let out = left.add(&right).unwrap();
+    let out = &left + &right;
 
     assert_eq!(out.shape(), &[2, 3]);
     assert_eq!(out.data(), &[11.0, 22.0, 33.0, 14.0, 25.0, 36.0]);
@@ -50,7 +50,7 @@ fn add_handles_zero_sized_dimensions() {
 fn sub_supports_standard_broadcasting() {
     let left = Tensor::from_vec(vec![2, 3], vec![11.0, 22.0, 33.0, 14.0, 25.0, 36.0]).unwrap();
     let right = Tensor::from_vec(vec![3], vec![10.0, 20.0, 30.0]).unwrap();
-    let out = left.sub(&right).unwrap();
+    let out = &left - &right;
     assert_eq!(out.shape(), &[2, 3]);
     assert_eq!(out.data(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
 }
@@ -121,7 +121,7 @@ fn maximum_elementwise() {
 #[test]
 fn neg_flips_sign() {
     let t = Tensor::from_vec(vec![3], vec![1.0, -2.0, 0.0]).unwrap();
-    assert_eq!(t.neg().data(), &[-1.0, 2.0, 0.0]);
+    assert_eq!((-&t).data(), &[-1.0, 2.0, 0.0]);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn clamp_restricts_range() {
 #[test]
 fn scale_multiplies_by_constant() {
     let t = Tensor::from_vec(vec![3], vec![1.0, 2.0, 3.0]).unwrap();
-    assert_eq!(t.scale(2.0).data(), &[2.0, 4.0, 6.0]);
+    assert_eq!((&t * 2.0).data(), &[2.0, 4.0, 6.0]);
 }
 
 #[test]

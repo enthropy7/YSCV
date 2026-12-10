@@ -37,14 +37,6 @@ fn test_device_to_device_roundtrip() {
 }
 
 #[test]
-fn test_device_enum_equality() {
-    assert_eq!(Device::Cpu, Device::Cpu);
-    assert_eq!(Device::Gpu(0), Device::Gpu(0));
-    assert_ne!(Device::Cpu, Device::Gpu(0));
-    assert_ne!(Device::Gpu(0), Device::Gpu(1));
-}
-
-#[test]
 fn test_device_preserved_by_reshape() {
     let t = Tensor::ones(vec![2, 3]).unwrap().to_device(Device::Gpu(0));
     let t2 = t.reshape(vec![3, 2]).unwrap();

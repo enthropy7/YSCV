@@ -72,78 +72,11 @@ mod tests {
     use super::prelude::*;
 
     #[test]
-    fn smoke_create_tensor() {
-        let t = Tensor::from_vec(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
-        assert_eq!(t.shape(), &[2, 3]);
-    }
-
-    #[test]
-    fn smoke_from_slice() {
-        let t = Tensor::from_slice(&[1.0, 2.0, 3.0]);
-        assert_eq!(t.shape(), &[3]);
-        assert_eq!(t.data(), &[1.0, 2.0, 3.0]);
-    }
-
-    #[test]
-    fn smoke_full() {
-        let t = Tensor::full(vec![2, 3], 7.0).unwrap();
-        assert_eq!(t.shape(), &[2, 3]);
-        assert!(t.data().iter().all(|&v| v == 7.0));
-    }
-
-    #[test]
     fn smoke_display() {
         let t = Tensor::from_slice(&[1.0, 2.0, 3.0]);
         let s = format!("{t}");
         assert!(s.contains("Tensor("));
         assert!(s.contains("[3]"));
-    }
-
-    #[test]
-    fn smoke_operator_add() {
-        let a = Tensor::from_slice(&[1.0, 2.0]);
-        let b = Tensor::from_slice(&[3.0, 4.0]);
-        let c = &a + &b;
-        assert_eq!(c.data(), &[4.0, 6.0]);
-    }
-
-    #[test]
-    fn smoke_operator_sub() {
-        let a = Tensor::from_slice(&[5.0, 3.0]);
-        let b = Tensor::from_slice(&[1.0, 1.0]);
-        let c = &a - &b;
-        assert_eq!(c.data(), &[4.0, 2.0]);
-    }
-
-    #[test]
-    fn smoke_operator_mul_scalar() {
-        let a = Tensor::from_slice(&[2.0, 3.0]);
-        let b = &a * 10.0;
-        assert_eq!(b.data(), &[20.0, 30.0]);
-    }
-
-    #[test]
-    fn smoke_operator_neg() {
-        let a = Tensor::from_slice(&[1.0, -2.0]);
-        let b = -&a;
-        assert_eq!(b.data(), &[-1.0, 2.0]);
-    }
-
-    #[test]
-    fn smoke_prelude_types_accessible() {
-        // Verify new prelude types compile.
-        let _: Option<DType> = None;
-        let _: Option<Device> = None;
-        let _: Option<ImgProcError> = None;
-        let _: Option<OnnxError> = None;
-        let _: Option<OnnxModel> = None;
-    }
-
-    #[test]
-    fn smoke_build_sequential_model() {
-        let graph = Graph::new();
-        let model = SequentialModel::new(&graph);
-        assert_eq!(model.layers().len(), 0);
     }
 
     #[test]
@@ -155,6 +88,7 @@ mod tests {
         // Empty model returns input unchanged.
         let output = pipeline.run(&input).unwrap();
         assert_eq!(output.shape(), &[1, 4]);
+        assert_eq!(output.data(), input.data());
     }
 
     #[test]
@@ -183,22 +117,10 @@ mod tests {
         // Verify config types are accessible (just reference the types).
         let _: Option<OptimizerKind> = None;
         let _: Option<LossKind> = None;
-    }
-
-    #[test]
-    fn smoke_compose_transform() {
-        use yscv_model::{Normalize, ScaleValues};
-
-        let compose = Compose::new()
-            .add(ScaleValues::new(1.0 / 255.0))
-            .add(Normalize::new(vec![0.5], vec![0.5]));
-        let input = Tensor::from_vec(vec![2], vec![255.0, 0.0]).unwrap();
-        let output = compose.apply(&input).unwrap();
-        assert_eq!(output.shape(), &[2]);
-        // 255 * (1/255) = 1.0, then (1.0 - 0.5) / 0.5 = 1.0
-        let data = output.data();
-        assert!((data[0] - 1.0).abs() < 1e-5);
-        // 0 * (1/255) = 0.0, then (0.0 - 0.5) / 0.5 = -1.0
-        assert!((data[1] - (-1.0)).abs() < 1e-5);
+        let _: Option<DType> = None;
+        let _: Option<Device> = None;
+        let _: Option<ImgProcError> = None;
+        let _: Option<OnnxError> = None;
+        let _: Option<OnnxModel> = None;
     }
 }

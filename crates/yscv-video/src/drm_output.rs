@@ -882,12 +882,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drm_unavailable_on_dev_host() {
-        // Non-Rockchip/non-Linux hosts return false. Only asserts no panic.
-        let _ = drm_available();
-    }
-
-    #[test]
     fn open_rejects_zero_dims() {
         let res = DrmOutput::open(0, 720, fourcc::NV12);
         assert!(matches!(

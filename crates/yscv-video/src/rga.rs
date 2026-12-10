@@ -365,12 +365,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rga_unavailable_off_rockchip() {
-        // Only true on real Rockchip hosts.
-        let _ = rga_available();
-    }
-
-    #[test]
     fn surface_validation_rejects_zero_dims() {
         let s = RgaSurface {
             addr: std::ptr::null_mut(),

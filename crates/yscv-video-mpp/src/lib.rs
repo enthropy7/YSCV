@@ -54,15 +54,3 @@ pub fn mpp_available() -> bool {
         false
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mpp_unavailable_on_dev_host() {
-        // On macOS/Linux without librockchip_mpp.so, must report false.
-        // Real Rockchip hardware is the only place this returns true.
-        let _ = mpp_available();
-    }
-}

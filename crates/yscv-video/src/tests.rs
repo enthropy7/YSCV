@@ -665,13 +665,6 @@ fn mp4_h264_high_profile_decode() {
     }
 }
 
-#[test]
-fn video_codec_enum_basics() {
-    use super::codec::VideoCodec;
-    assert_eq!(VideoCodec::H264, VideoCodec::H264);
-    assert_ne!(VideoCodec::H264, VideoCodec::H265);
-}
-
 // ── NV12 → RGB8 conversion tests ─────────────────────────────────────
 
 #[test]

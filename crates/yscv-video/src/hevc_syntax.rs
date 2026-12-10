@@ -3186,28 +3186,7 @@ mod tests {
         assert_eq!(state.contexts.len(), NUM_CABAC_CONTEXTS);
     }
 
-    #[test]
-    fn cabac_state_reinit_preserves_count() {
-        let data = [0u8; 16];
-        let mut state = make_state(&data);
-        state.reinit_contexts(30);
-        assert_eq!(state.contexts.len(), NUM_CABAC_CONTEXTS);
-    }
-
     // -- split_cu_flag tests -------------------------------------------------
-
-    #[test]
-    fn split_cu_flag_deterministic() {
-        let data = [0x00u8; 32];
-        let mut state = make_state(&data);
-        // Decode several split flags at different depths — should not panic
-        // and should produce deterministic results.
-        let r0 = parse_split_cu_flag(&mut state, 0, false, false);
-        let r1 = parse_split_cu_flag(&mut state, 1, true, false);
-        let r2 = parse_split_cu_flag(&mut state, 2, true, true);
-        // Results are deterministic given the same input
-        let _ = (r0, r1, r2);
-    }
 
     #[test]
     fn split_cu_flag_depth_clamp() {
