@@ -1148,11 +1148,16 @@ impl SaoOffset {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct SaoCtu([SaoOffset; 3], [bool; 4]);
+pub(crate) struct SaoCtu([SaoOffset; 3], [bool; 4], Option<[bool; 8]>);
 
 impl SaoCtu {
     pub(crate) fn exclude_borders(&mut self, left: bool, right: bool, top: bool, bottom: bool) {
         self.1 = [left, right, top, bottom];
+        self.2 = None;
+    }
+
+    pub(crate) fn exclude_neighbors(&mut self, blocked: [bool; 8]) {
+        self.2 = Some(blocked);
     }
 
     /// Decode the luma and chroma offsets in H.265 7.3.8.3 syntax order.
@@ -1184,11 +1189,11 @@ impl SaoCtu {
             result[1] = cb;
             result[2] = SaoOffset::read(cabac, bit_depth, kind, direction);
         }
-        Self(result, [false; 4])
+        Self(result, [false; 4], None)
     }
 }
 
-/// Apply SAO after reconstruction of a complete single-slice 4:2:0 picture.
+/// Apply SAO after reconstruction of a complete 4:2:0 picture.
 /// Keep two unfiltered scanlines so edge classification also sees the original
 /// samples across CTU boundaries.
 pub(crate) fn apply_picture_sao(
@@ -1234,6 +1239,62 @@ pub(crate) fn apply_picture_sao(
                         }
                     }
                     SaoOffset::Edge { offsets, direction } => {
+                        if let Some(blocked) = entry.2 {
+                            let [(adx, ady), (bdx, bdy)] = match direction {
+                                0 => [(-1, 0), (1, 0)],
+                                1 => [(0, -1), (0, 1)],
+                                2 => [(-1, -1), (1, 1)],
+                                _ => [(-1, 1), (1, -1)],
+                            };
+                            let ctu_row = y / ctu;
+                            let log2_ctu = ctu.trailing_zeros();
+                            for i in x..end {
+                                let sample = |dx, dy| {
+                                    let nx = i.checked_add_signed(dx)?;
+                                    let ny = y.checked_add_signed(dy)?;
+                                    if nx >= width || ny >= height {
+                                        return None;
+                                    }
+                                    let edge = (
+                                        (nx >> log2_ctu).cmp(&col),
+                                        (ny >> log2_ctu).cmp(&ctu_row),
+                                    );
+                                    use std::cmp::Ordering::{Equal, Greater, Less};
+                                    let neighbor = match edge {
+                                        (Equal, Equal) => None,
+                                        (Less, Equal) => Some(0),
+                                        (Greater, Equal) => Some(1),
+                                        (Equal, Less) => Some(2),
+                                        (Equal, Greater) => Some(3),
+                                        (Less, Less) => Some(4),
+                                        (Greater, Less) => Some(5),
+                                        (Less, Greater) => Some(6),
+                                        (Greater, Greater) => Some(7),
+                                    };
+                                    if neighbor.is_some_and(|idx| blocked[idx]) {
+                                        return None;
+                                    }
+                                    Some(i32::from(match dy {
+                                        -1 => previous[nx],
+                                        0 => current[nx],
+                                        _ => below[nx],
+                                    }))
+                                };
+                                let (Some(a), Some(b)) = (sample(adx, ady), sample(bdx, bdy))
+                                else {
+                                    continue;
+                                };
+                                let center = i32::from(current[i]);
+                                let category = edge_category(center, a, b);
+                                if category != 0 {
+                                    row[i] = (center
+                                        + i32::from(offsets[usize::from(category - 1)]))
+                                    .clamp(0, max_value)
+                                        as u16;
+                                }
+                            }
+                            continue;
+                        }
                         let [left, right, top, bottom] = entry.1;
                         let (a, b): (&[u16], &[u16]) = if direction == 0 {
                             (&current, &current)

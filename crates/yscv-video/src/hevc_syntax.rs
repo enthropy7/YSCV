@@ -708,6 +708,19 @@ struct PredictionBlock {
     height: usize,
 }
 
+#[derive(Clone, Copy)]
+struct SliceCtus {
+    start: usize,
+    end: usize,
+    columns: usize,
+}
+
+impl SliceCtus {
+    fn contains(self, col: usize, row: usize) -> bool {
+        (self.start..self.end).contains(&(row * self.columns + col))
+    }
+}
+
 /// Decode independent slices in picture order and CTUs in tile scan order.
 pub(crate) fn decode_base_ctus<'a>(
     first: &'a HevcCtuSlice<'a>,
@@ -739,6 +752,7 @@ pub(crate) fn decode_base_ctus<'a>(
         coding_depths: vec![0; pixels / 16],
         ctu_log2,
         tile: TileBounds::full(width, height),
+        slice_ctus: None,
         across_regions: across_tiles,
         inter,
         motion_field: vec![[None; 2]; if inter.is_some() { pixels / 16 } else { 0 }],
@@ -789,8 +803,24 @@ pub(crate) fn decode_base_ctus<'a>(
     let mut sao_contexts = [ContextModel::new(153), ContextModel::new(200)];
     let mut wpp_sao_contexts = sao_contexts.clone();
     let mut slice_header = first_header;
-    let mut slice_top = 0;
-    let mut slice_bottom = rows;
+    let mut slice_start_ctu = 0;
+    let mut slice_end_ctu = rows * cols;
+    let raster_slices = slices
+        .iter()
+        .any(|slice| slice.header.is_some() && !(slice.start_ctu as usize).is_multiple_of(cols));
+    let independent_starts: Vec<_> = if raster_slices {
+        std::iter::once(first)
+            .chain(slices)
+            .filter_map(|s| {
+                Some((
+                    s.start_ctu as usize,
+                    s.header.as_ref()?.filter_across_slices,
+                ))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut across_bottom = across_tiles;
     for (index, slice) in std::iter::once(first).chain(slices).enumerate() {
         let start = slice.start_ctu as usize;
@@ -827,9 +857,9 @@ pub(crate) fn decode_base_ctus<'a>(
         let independent = slice.header.is_some();
         if let Some(header) = &slice.header {
             slice_header = header;
-            slice_top = top;
+            slice_start_ctu = start;
             let next = slices[index..].iter().find(|next| next.header.is_some());
-            slice_bottom = next.map_or(rows, |next| next.start_ctu as usize / cols);
+            slice_end_ctu = next.map_or(rows * cols, |next| next.start_ctu as usize);
             across_bottom = across_tiles
                 || next
                     .and_then(|next| next.header.as_ref())
@@ -860,7 +890,7 @@ pub(crate) fn decode_base_ctus<'a>(
         });
         if independent || (wpp && start.is_multiple_of(cols)) {
             picture.luma_qp = slice_qp;
-            if !independent && cols > 1 {
+            if !independent && cols > 1 && start - cols + 1 >= slice_start_ctu {
                 picture.cabac.restore_contexts(&wpp_contexts);
                 sao_contexts = wpp_sao_contexts.clone();
             } else {
@@ -875,10 +905,15 @@ pub(crate) fn decode_base_ctus<'a>(
             let (left, right) = (tile.col_start as usize, tile.col_end as usize);
             let (top, bottom) = (tile.row_start as usize, tile.row_end as usize);
             let (prediction_top, prediction_bottom) = if multiple_slices {
-                (slice_top, slice_bottom)
+                (slice_start_ctu / cols, slice_end_ctu.div_ceil(cols))
             } else {
                 (top, bottom)
             };
+            picture.slice_ctus = raster_slices.then_some(SliceCtus {
+                start: slice_start_ctu,
+                end: slice_end_ctu,
+                columns: cols,
+            });
             picture.tile = TileBounds {
                 col_start: left * ctu,
                 col_end: (right * ctu).min(width),
@@ -891,7 +926,10 @@ pub(crate) fn decode_base_ctus<'a>(
                     end = ends.next()?;
                     picture.cabac.cabac = CabacDecoder::new(&data[start..end]);
                     picture.luma_qp = slice_qp;
-                    if row > top && right - left > 1 {
+                    if row > top
+                        && right - left > 1
+                        && (!raster_slices || (row - 1) * cols + left + 1 >= slice_start_ctu)
+                    {
                         picture.cabac.restore_contexts(&wpp_contexts);
                         sao_contexts = wpp_sao_contexts.clone();
                     } else {
@@ -905,8 +943,15 @@ pub(crate) fn decode_base_ctus<'a>(
                 for col in start_col..end_col {
                     if sao_enabled.contains(&true) {
                         let index = row * cols + col;
-                        let left_ctu = if col > left { sao.get(index - 1) } else { None };
-                        let above_ctu = if row > prediction_top {
+                        let left_ctu = if col > left && (!raster_slices || index > slice_start_ctu)
+                        {
+                            sao.get(index - 1)
+                        } else {
+                            None
+                        };
+                        let above_ctu = if row > prediction_top
+                            && (!raster_slices || index - cols >= slice_start_ctu)
+                        {
                             sao.get(index - cols)
                         } else {
                             None
@@ -919,12 +964,38 @@ pub(crate) fn decode_base_ctus<'a>(
                             left_ctu,
                             above_ctu,
                         );
-                        params.exclude_borders(
-                            !across_tiles && col == left,
-                            !across_tiles && col + 1 == right,
-                            !picture.across_regions && row == prediction_top,
-                            !across_bottom && row + 1 == prediction_bottom,
-                        );
+                        if raster_slices {
+                            let blocked = |dx: i32, dy: i32| {
+                                let (x, y) = (col as i32 + dx, row as i32 + dy);
+                                if x < 0 || y < 0 || x >= cols as i32 || y >= rows as i32 {
+                                    return true;
+                                }
+                                let other = y as usize * cols + x as usize;
+                                let lo = other.min(index);
+                                let hi = other.max(index);
+                                let (start, across) = independent_starts[independent_starts
+                                    .partition_point(|&(start, _)| start <= hi)
+                                    - 1];
+                                lo < start && !across
+                            };
+                            params.exclude_neighbors([
+                                blocked(-1, 0),
+                                blocked(1, 0),
+                                blocked(0, -1),
+                                blocked(0, 1),
+                                blocked(-1, -1),
+                                blocked(1, -1),
+                                blocked(-1, 1),
+                                blocked(1, 1),
+                            ]);
+                        } else {
+                            params.exclude_borders(
+                                !across_tiles && col == left,
+                                !across_tiles && col + 1 == right,
+                                !picture.across_regions && row == prediction_top,
+                                !across_bottom && row + 1 == prediction_bottom,
+                            );
+                        }
                         sao[index] = params;
                     }
                     picture.coding_tree(col * ctu, row * ctu, ctu_log2)?;
@@ -994,6 +1065,7 @@ struct BasePicture<'a> {
     coding_depths: Vec<u8>,
     ctu_log2: u8,
     tile: TileBounds,
+    slice_ctus: Option<SliceCtus>,
     across_regions: bool,
     inter: Option<&'a HevcInterSlice<'a>>,
     motion_field: Vec<InterMotion>,
@@ -1012,6 +1084,19 @@ struct BasePicture<'a> {
 }
 
 impl<'a> BasePicture<'a> {
+    fn has_left(&self, x: usize, y: usize) -> bool {
+        x > self.tile.col_start && self.slice_contains(x - 1, y)
+    }
+
+    fn has_above(&self, x: usize, y: usize) -> bool {
+        y > self.tile.row_start && self.slice_contains(x, y - 1)
+    }
+
+    fn slice_contains(&self, x: usize, y: usize) -> bool {
+        self.slice_ctus
+            .is_none_or(|slice| slice.contains(x >> self.ctu_log2, y >> self.ctu_log2))
+    }
+
     fn coding_tree(&mut self, x: usize, y: usize, log2_size: u8) -> Option<()> {
         let width = self.sps.pic_width as usize;
         let height = self.sps.pic_height as usize;
@@ -1024,8 +1109,8 @@ impl<'a> BasePicture<'a> {
             self.qp_delta_pending = true;
         }
         if log2_size > self.sps.log2_min_cb_size {
-            let left = x > self.tile.col_start && self.coding_depths[block - 1] > depth;
-            let above = y > self.tile.row_start && self.coding_depths[block - stride] > depth;
+            let left = self.has_left(x, y) && self.coding_depths[block - 1] > depth;
+            let above = self.has_above(x, y) && self.coding_depths[block - stride] > depth;
             let ctx = CTX_SPLIT_CU_FLAG + usize::from(left) + usize::from(above);
             if x + size > width
                 || y + size > height
@@ -1070,8 +1155,8 @@ impl<'a> BasePicture<'a> {
         let mut has_residual = true;
         let mut split_prediction = false;
         if let Some(inter) = self.inter {
-            let left = x > self.tile.col_start && self.skip_blocks[block - 1];
-            let above = y > self.tile.row_start && self.skip_blocks[block - stride];
+            let left = self.has_left(x, y) && self.skip_blocks[block - 1];
+            let above = self.has_above(x, y) && self.skip_blocks[block - stride];
             let ctx = CTX_CU_SKIP_FLAG + usize::from(left) + usize::from(above);
             skip = self
                 .cabac
@@ -1194,7 +1279,7 @@ impl<'a> BasePicture<'a> {
                 let x = x + index % 2 * step;
                 let y = y + index / 2 * step;
                 let start = y / 4 * stride + x / 4;
-                let left = if x > self.tile.col_start {
+                let left = if self.has_left(x, y) {
                     self.modes[start - 1]
                 } else {
                     1
@@ -1428,6 +1513,7 @@ impl<'a> BasePicture<'a> {
             || x >= self.tile.col_end as isize
             || y < self.tile.row_start as isize
             || y >= self.tile.row_end as isize
+            || !self.slice_contains(x as usize, y as usize)
         {
             return None;
         }
@@ -1816,12 +1902,12 @@ impl<'a> BasePicture<'a> {
             let start = y / 4 * stride + x / 4;
             // In an intra picture every marked edge already has strength 2.
             let (left, top) = if self.inter.is_some() { (1, 2) } else { (2, 8) };
-            if y > self.tile.row_start || self.across_regions {
+            if self.has_above(x, y) || self.across_regions {
                 for block in &mut self.transform_edges[start..start + size] {
                     *block |= top;
                 }
             }
-            if x > self.tile.col_start || self.across_regions {
+            if self.has_left(x, y) || self.across_regions {
                 for block in self.transform_edges[start..]
                     .iter_mut()
                     .step_by(stride)
@@ -1914,7 +2000,7 @@ impl<'a> BasePicture<'a> {
                 row_end: self.tile.row_end >> shift,
             },
             self.ctu_log2 - shift as u8,
-            self.sps.strong_intra_smoothing_enabled,
+            (self.sps.strong_intra_smoothing_enabled, self.slice_ctus),
         );
         for (row, (line, dst)) in residual
             .chunks_exact(size)
@@ -2003,51 +2089,99 @@ fn intra_reference_samples(
     depth: u8,
     tile: TileBounds,
     ctu_log2: u8,
-    strong_smoothing: bool,
+    (strong_smoothing, slice): (bool, Option<SliceCtus>),
 ) -> IntraReferences {
     let count = size * 2;
-    let has_left = x > tile.col_start;
-    let has_top = y > tile.row_start;
-    let corner = match (has_left, has_top) {
-        (true, true) => i32::from(plane[(y - 1) * stride + x - 1]),
-        (true, false) => i32::from(plane[y * stride + x - 1]),
-        (false, true) => i32::from(plane[(y - 1) * stride + x]),
-        (false, false) => 1 << (depth - 1),
-    };
-    let mut left = [corner; 65];
-    let mut top = [corner; 65];
-    if has_left {
-        // Within a CTU, the most significant changed coordinate determines
-        // transform order. A tie favors the vertical coordinate. Across CTUs,
-        // left references stop at the current CTU row.
+    let (mut top, mut left) = if let Some(slice) = slice {
         let span = 1 << x.trailing_zeros().min(u32::from(ctu_log2));
-        let end = (y + count).min(tile.row_end).min((y | (span - 1)) + 1);
-        for (sample, row) in left[1..].iter_mut().zip(y..end) {
-            *sample = i32::from(plane[row * stride + x - 1]);
-        }
-        let last = left[end - y];
-        left[end - y + 1..=count].fill(last);
-    }
-    if has_top {
+        let left_end = (y + count).min(tile.row_end).min((y | (span - 1)) + 1);
         let span = y.trailing_zeros() + 1;
-        let end = if span <= u32::from(ctu_log2) {
+        let top_end = if span <= u32::from(ctu_log2) {
             tile.col_end.min((x | ((1 << span) - 1)) + 1)
         } else {
-            // The previous CTU row is already reconstructed.
             tile.col_end
-        };
-        let row = (y - 1) * stride;
-        let available = (end - x).min(count);
-        for (sample, &value) in top[1..]
-            .iter_mut()
-            .zip(&plane[row + x..row + x + available])
-        {
-            *sample = i32::from(value);
         }
-        let last = top[available];
-        top[available + 1..=count].fill(last);
-    }
+        .min(x + count);
+        let read = |x: usize, y: usize| {
+            slice
+                .contains(x >> ctu_log2, y >> ctu_log2)
+                .then(|| i32::from(plane[y * stride + x]))
+        };
+        let mut left = [None; 65];
+        let mut top = [None; 65];
+        if x > tile.col_start {
+            for (dst, row) in left[1..].iter_mut().zip(y..left_end) {
+                *dst = read(x - 1, row);
+            }
+        }
+        if y > tile.row_start {
+            for (dst, col) in top[1..].iter_mut().zip(x..top_end) {
+                *dst = read(col, y - 1);
+            }
+        }
+        if x > tile.col_start && y > tile.row_start {
+            top[0] = read(x - 1, y - 1);
+        }
+        // Substitute unavailable samples in bottom-left to top-right order.
+        let mut last = left[1..=count]
+            .iter()
+            .rev()
+            .chain(&top[..=count])
+            .find_map(|&v| v)
+            .unwrap_or(1 << (depth - 1));
+        for sample in left[1..=count].iter_mut().rev().chain(&mut top[..=count]) {
+            last = *sample.get_or_insert(last);
+        }
+        left[0] = top[0];
+        (
+            top.map(|v| v.unwrap_or(last)),
+            left.map(|v| v.unwrap_or(last)),
+        )
+    } else {
+        let has_left = x > tile.col_start;
+        let has_top = y > tile.row_start;
+        let corner = match (has_left, has_top) {
+            (true, true) => i32::from(plane[(y - 1) * stride + x - 1]),
+            (true, false) => i32::from(plane[y * stride + x - 1]),
+            (false, true) => i32::from(plane[(y - 1) * stride + x]),
+            (false, false) => 1 << (depth - 1),
+        };
+        let mut left = [corner; 65];
+        let mut top = [corner; 65];
+        if has_left {
+            // Within a CTU, the most significant changed coordinate determines
+            // transform order. A tie favors the vertical coordinate. Across CTUs,
+            // left references stop at the current CTU row.
+            let span = 1 << x.trailing_zeros().min(u32::from(ctu_log2));
+            let end = (y + count).min(tile.row_end).min((y | (span - 1)) + 1);
+            for (sample, row) in left[1..].iter_mut().zip(y..end) {
+                *sample = i32::from(plane[row * stride + x - 1]);
+            }
+            let last = left[end - y];
+            left[end - y + 1..=count].fill(last);
+        }
+        if has_top {
+            let span = y.trailing_zeros() + 1;
+            let end = if span <= u32::from(ctu_log2) {
+                tile.col_end.min((x | ((1 << span) - 1)) + 1)
+            } else {
+                // The previous CTU row is already reconstructed.
+                tile.col_end
+            };
+            let row = (y - 1) * stride;
+            let available = (end - x).min(count);
+            for (sample, &value) in top[1..]
+                .iter_mut()
+                .zip(&plane[row + x..row + x + available])
+            {
+                *sample = i32::from(value);
+            }
+            let last = top[available];
+            top[available + 1..=count].fill(last);
+        }
 
+        (top, left)
+    };
     let dc = (top[1..=size].iter().chain(&left[1..=size]).sum::<i32>() + size as i32)
         / (size as i32 * 2);
     let delta = mode.abs_diff(10).min(mode.abs_diff(26));

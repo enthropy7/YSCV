@@ -33,7 +33,7 @@
 //! - YCbCr to RGB8 conversion
 //!
 //! ## Limitations
-//! - Software multi-slice pictures use one tile. Independent slices start on CTU rows.
+//! - No dependent slice segments
 //!
 //! ## Error handling
 //! Malformed bitstreams return `VideoError` instead of panicking.
@@ -2390,10 +2390,7 @@ impl HevcDecoder {
             let dependent = pps.dependent_slice_segments_enabled && reader.read_bit()? != 0;
             let bits = u32::BITS - (cols * rows - 1).leading_zeros();
             let address = reader.read_bits(bits as u8)?;
-            if address == 0
-                || address >= cols * rows
-                || (!dependent && !address.is_multiple_of(cols))
-            {
+            if address == 0 || address >= cols * rows {
                 return Ok(None);
             }
             (address, dependent)

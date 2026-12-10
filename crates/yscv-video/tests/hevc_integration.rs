@@ -555,6 +555,56 @@ fn software_hevc_dependent_segments_match_hm() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[test]
+fn software_hevc_independent_slice_ctus_match_hm() -> Result<(), Box<dyn std::error::Error>> {
+    // HM 16.20 uses independent slices of two CTUs in pictures three CTUs wide.
+    // Main tests boundaries without cross-slice filters. Main 10 uses WPP,
+    // a reordered GOP, and deblocking and SAO across slice boundaries.
+    let cases: [(_, _, &[u64]); 2] = [
+        (
+            "main_independent_slice_ctus_176x144.mp4",
+            8,
+            &[
+                0xf43a779befe1af9f,
+                0xf25045088faaf3c5,
+                0x3c9cbe0ac9ab438d,
+                0x97b4683f9ac5d2a1,
+                0xd94025522a9c14eb,
+            ],
+        ),
+        (
+            "main10_independent_slice_ctus_wpp_176x144.mp4",
+            10,
+            &[
+                0x08f5cfad8d261f88,
+                0x5cb949442ebf23c7,
+                0xa8488462bf72955f,
+                0xf79c9a755742c8ba,
+                0x76dd0a7c11cc7ebe,
+                0x9cfc887c295b3c54,
+                0x250e3a0e184a26f6,
+                0x0cd2cd8a9c4e3eff,
+                0x11a5b59d6a6feb33,
+            ],
+        ),
+    ];
+    for (name, depth, expected) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, &digest) in expected.iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+            assert_eq!(
+                (frame.width, frame.height, frame.bit_depth),
+                (176, 144, depth)
+            );
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert_eq!(frame.keyframe, index == 0);
+            assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]

@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pictures with flat scaling, CABAC or CAVLC, multiple slices and 10-bit
   deblocking. Return RGB8 and RGB16.
 - **Software HEVC.** Apply deblocking and SAO across independent slice
-  boundaries on CTU rows according to the slice flags. Decode dependent
-  segments at CTU boundaries and retain reference pictures needed by higher sublayers.
+  boundaries according to the slice flags. Decode independent slices and
+  dependent segments at CTU boundaries and retain reference pictures needed
+  by higher sublayers.
 
 ### Changed
 
