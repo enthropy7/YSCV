@@ -20,6 +20,62 @@ fn cosine_similarity_slice_is_one_for_identical_vectors() {
 }
 
 #[test]
+fn cosine_similarity_is_invariant_to_embedding_scale() {
+    for magnitude in [1.0, 1e-30, 1e30] {
+        let score = cosine_similarity_slice(&[magnitude, 0.0], &[magnitude, 0.0]).unwrap();
+        assert_eq!(score, 1.0, "magnitude {magnitude}");
+    }
+}
+
+#[test]
+fn recognize_accepts_opposite_embedding_at_minimum_threshold() {
+    let mut recognizer = Recognizer::new(-1.0).unwrap();
+    recognizer
+        .enroll("alice", Tensor::from_slice(&[1.0, 0.0]))
+        .unwrap();
+    let query = Tensor::from_slice(&[-1.0, 0.0]);
+    let out = recognizer.recognize(&query).unwrap();
+    assert_eq!(out.identity.as_deref(), Some("alice"));
+    assert_eq!(out.score, -1.0);
+}
+
+#[test]
+fn indexed_search_tracks_gallery_edits() {
+    let query = Tensor::from_slice(&[1.0, 0.0]);
+    let other = Tensor::from_slice(&[0.0, 1.0]);
+    let mut recognizer = Recognizer::new(0.9).unwrap();
+    recognizer.enroll("alice", query.clone()).unwrap();
+    recognizer.enroll("bob", other.clone()).unwrap();
+    recognizer.build_index();
+
+    assert!(recognizer.remove("alice"));
+    assert!(recognizer.search_indexed(&query, 1).unwrap().is_empty());
+
+    recognizer.build_index();
+    recognizer.enroll("carol", query.clone()).unwrap();
+    assert_eq!(
+        recognizer.search_indexed(&query, 1).unwrap()[0]
+            .identity
+            .as_deref(),
+        Some("carol")
+    );
+
+    recognizer.build_index();
+    recognizer.enroll_or_replace("carol", other).unwrap();
+    assert!(recognizer.search_indexed(&query, 1).unwrap().is_empty());
+
+    recognizer.build_index();
+    recognizer.clear();
+    recognizer.enroll("dave", query.clone()).unwrap();
+    assert_eq!(
+        recognizer.search_indexed(&query, 1).unwrap()[0]
+            .identity
+            .as_deref(),
+        Some("dave")
+    );
+}
+
+#[test]
 fn recognize_returns_known_identity_above_threshold() {
     let mut recognizer = Recognizer::new(0.9).unwrap();
     recognizer

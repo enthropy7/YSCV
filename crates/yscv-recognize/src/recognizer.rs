@@ -52,6 +52,7 @@ impl Recognizer {
         }
         self.enforce_dim(embedding.len())?;
         self.entries.push(IdentityEmbedding { id, embedding });
+        self.index = None;
         Ok(())
     }
 
@@ -63,6 +64,7 @@ impl Recognizer {
         validate_embedding(&embedding)?;
         self.enforce_dim(embedding.len())?;
         let id = id.into();
+        self.index = None;
         if let Some(existing) = self.entries.iter_mut().find(|entry| entry.id == id) {
             existing.embedding = embedding;
             return Ok(());
@@ -74,6 +76,7 @@ impl Recognizer {
     pub fn remove(&mut self, id: &str) -> bool {
         if let Some(position) = self.entries.iter().position(|entry| entry.id == id) {
             self.entries.remove(position);
+            self.index = None;
             if self.entries.is_empty() {
                 self.embedding_dim = None;
             }
@@ -90,6 +93,7 @@ impl Recognizer {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.embedding_dim = None;
+        self.index = None;
     }
 
     pub fn recognize(&self, embedding: &Tensor) -> Result<Recognition, RecognizeError> {
@@ -118,7 +122,7 @@ impl Recognizer {
         }
 
         let mut best_index = None::<usize>;
-        let mut best_score = -1.0f32;
+        let mut best_score = f32::NEG_INFINITY;
         for (index, entry) in self.entries.iter().enumerate() {
             let score = cosine_similarity_prevalidated(embedding, entry.embedding.data())?;
             if score > best_score {

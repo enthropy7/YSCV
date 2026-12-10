@@ -80,8 +80,21 @@ pub(crate) fn cosine_similarity_prevalidated(a: &[f32], b: &[f32]) -> Result<f32
         }
     }
 
+    let norm_product = norm_a.sqrt() * norm_b.sqrt();
+    if norm_a.is_normal() && norm_b.is_normal() && norm_product.is_normal() && dot.is_finite() {
+        return Ok((dot / norm_product).clamp(-1.0, 1.0));
+    }
+
+    // Finite f32 components can overflow or underflow when squared in f32.
+    let (mut dot, mut norm_a, mut norm_b) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (&a, &b) in a.iter().zip(b) {
+        let (a, b) = (f64::from(a), f64::from(b));
+        dot += a * b;
+        norm_a += a * a;
+        norm_b += b * b;
+    }
     if norm_a == 0.0 || norm_b == 0.0 {
         return Ok(0.0);
     }
-    Ok(dot / (norm_a.sqrt() * norm_b.sqrt()))
+    Ok((dot / (norm_a.sqrt() * norm_b.sqrt())).clamp(-1.0, 1.0) as f32)
 }
