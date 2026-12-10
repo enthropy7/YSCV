@@ -551,6 +551,7 @@ impl HevcVaapiDecoder {
                         || sps.pcm_enabled
                         || meta.scaling_list_enabled
                         || meta.uses_long_term_refs
+                        || sps.num_short_term_ref_pic_sets != 0
                         || meta
                             .max_dpb_minus1
                             .iter()

@@ -482,6 +482,7 @@ pub(crate) struct HevcSpsMetadata {
     pub(crate) amp_enabled: bool,
     pub(crate) scaling_list_enabled: bool,
     pub(crate) uses_long_term_refs: bool,
+    short_term_sets: Vec<Vec<HevcShortTermReference>>,
     pub(crate) temporal_mvp: bool,
     #[cfg(all(target_os = "linux", feature = "vaapi"))]
     pub(crate) strong_intra_smoothing: bool,
@@ -655,9 +656,11 @@ pub(crate) fn parse_hevc_sps_with_window(
 
     let num_short_term_ref_pic_sets =
         read_ue_u8(&mut reader, "HEVC num_short_term_ref_pic_sets", 64)?;
-    // The short-term and long-term reference tables precede these flags.
-    // Leave them unknown for streams that use those tables.
-    let tail = if num_short_term_ref_pic_sets == 0 && reader.read_bit().ok() == Some(0) {
+    let mut short_term_sets = Vec::with_capacity(usize::from(num_short_term_ref_pic_sets));
+    for _ in 0..num_short_term_ref_pic_sets {
+        short_term_sets.push(read_hevc_reference_set(&mut reader, &short_term_sets, false)?.0);
+    }
+    let tail = if reader.read_bit().ok() == Some(0) {
         reader.read_bits(2).ok()
     } else {
         None
@@ -701,6 +704,7 @@ pub(crate) fn parse_hevc_sps_with_window(
             amp_enabled: _amp_enabled != 0,
             scaling_list_enabled,
             uses_long_term_refs: tail.is_none(),
+            short_term_sets,
             temporal_mvp: tail.is_some_and(|flags| flags & 2 != 0),
             #[cfg(all(target_os = "linux", feature = "vaapi"))]
             strong_intra_smoothing: tail.is_some_and(|flags| flags & 1 != 0),
@@ -902,6 +906,83 @@ pub(crate) fn read_hevc_short_term_refs(
         }
     }
     Ok((refs, negative))
+}
+
+fn read_hevc_reference_set(
+    reader: &mut BitstreamReader<'_>,
+    sets: &[Vec<HevcShortTermReference>],
+    in_slice: bool,
+) -> Result<(Vec<HevcShortTermReference>, usize), VideoError> {
+    if sets.is_empty() || reader.read_bit()? == 0 {
+        return read_hevc_short_term_refs(reader, 0);
+    }
+    let index = if in_slice {
+        reader.read_ue()? as usize
+    } else {
+        0
+    };
+    let previous = sets
+        .iter()
+        .rev()
+        .nth(index)
+        .ok_or(INVALID_HEVC_REFERENCE_SET)?;
+    let negative = reader.read_bit()? != 0;
+    let magnitude = reader.read_ue()?;
+    if magnitude >= 32768 {
+        return Err(INVALID_HEVC_REFERENCE_SET);
+    }
+    let delta = if negative { -1 } else { 1 } * (magnitude as i32 + 1);
+    let mut set = Vec::with_capacity(previous.len() + 1);
+    for difference in previous.iter().map(|reference| reference.poc).chain([0]) {
+        let used = reader.read_bit()? != 0;
+        if used || reader.read_bit()? != 0 {
+            let poc = difference
+                .checked_add(delta)
+                .ok_or(INVALID_HEVC_REFERENCE_SET)?;
+            if poc != 0 {
+                set.push(HevcShortTermReference { poc, used });
+            }
+        }
+    }
+    if set.len() > 15 {
+        return Err(INVALID_HEVC_REFERENCE_SET);
+    }
+    // Both derived lists are ordered by increasing distance from the POC.
+    set.sort_unstable_by_key(|reference| (reference.poc > 0, reference.poc.unsigned_abs()));
+    let negative = set.partition_point(|reference| reference.poc < 0);
+    Ok((set, negative))
+}
+
+fn read_slice_reference_set(
+    reader: &mut BitstreamReader<'_>,
+    sets: &[Vec<HevcShortTermReference>],
+    poc: i32,
+) -> Result<(Vec<HevcShortTermReference>, usize), VideoError> {
+    let from_sps = reader.read_bit()? != 0;
+    if !from_sps && sets.is_empty() {
+        return read_hevc_short_term_refs(reader, poc);
+    }
+    let (mut set, negative) = if from_sps {
+        let index = if sets.len() <= 1 {
+            0
+        } else {
+            let bits = usize::BITS - (sets.len() - 1).leading_zeros();
+            reader.read_bits(bits as u8)? as usize
+        };
+        let set = sets.get(index).ok_or(INVALID_HEVC_REFERENCE_SET)?;
+        (
+            set.clone(),
+            set.partition_point(|reference| reference.poc < 0),
+        )
+    } else {
+        read_hevc_reference_set(reader, sets, true)?
+    };
+    for reference in &mut set {
+        reference.poc = poc
+            .checked_add(reference.poc)
+            .ok_or(INVALID_HEVC_REFERENCE_SET)?;
+    }
+    Ok((set, negative))
 }
 
 fn read_base_settings(reader: &mut BitstreamReader<'_>) -> Option<(bool, u8, bool)> {
@@ -1998,6 +2079,7 @@ pub struct HevcDecoder {
     base_inter_sps_supported: bool,
     base_temporal_mvp: bool,
     sps_payload: Vec<u8>,
+    base_short_term_sets: Vec<Vec<HevcShortTermReference>>,
     suppress_rasl: bool,
     base_amp_enabled: bool,
     /// Decoded Picture Buffer for inter prediction reference frames.
@@ -2034,6 +2116,7 @@ impl HevcDecoder {
             base_inter_sps_supported: false,
             base_temporal_mvp: false,
             sps_payload: Vec::new(),
+            base_short_term_sets: Vec::new(),
             suppress_rasl: false,
             base_amp_enabled: false,
             dpb: super::hevc_inter::HevcDpb::new(16),
@@ -2195,10 +2278,8 @@ impl HevcDecoder {
             } else {
                 return Ok(None);
             };
-            if reader.read_bit()? != 0 {
-                return Ok(None);
-            }
-            let (references, negative_count) = read_hevc_short_term_refs(&mut reader, poc)?;
+            let (references, negative_count) =
+                read_slice_reference_set(&mut reader, &self.base_short_term_sets, poc)?;
             let temporal_mvp = self.base_temporal_mvp && reader.read_bit()? != 0;
             (poc, references, negative_count, temporal_mvp)
         };
@@ -2513,6 +2594,7 @@ impl HevcDecoder {
                 self.conformance_window = metadata.window;
                 self.base_sps_supported = metadata.main_profile && !metadata.scaling_list_enabled;
                 self.base_inter_sps_supported = !metadata.uses_long_term_refs;
+                self.base_short_term_sets = metadata.short_term_sets;
                 self.base_temporal_mvp = metadata.temporal_mvp;
                 self.base_amp_enabled = metadata.amp_enabled;
                 self.base_previous_poc = None;

@@ -426,6 +426,30 @@ fn software_hevc_cra_and_leading_pictures_match_ffmpeg() -> Result<(), Box<dyn s
     Ok(())
 }
 
+#[test]
+fn software_hevc_sps_reference_sets_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    // testsrc2 encoded by libx265. The SPS carries sets {-1} and {-1, -2},
+    // with the latter predicted from the former. P slices select both SPS
+    // indices and also predict a slice-local set from SPS index zero.
+    let expected = [
+        0xac70bb4cd32e5fd0,
+        0x048396dbfa2fed2e,
+        0xf768c5bd98b03ec3,
+        0xea86075889337a77,
+        0x87a43b62e7a38cd6,
+        0x09a87c1820cd7cb2,
+        0xf7449c4854973620,
+    ];
+    let mut reader = Mp4VideoReader::open(&fixture("main_p_sps_refs_176x144.mp4"))?;
+    for (index, digest) in expected.into_iter().enumerate() {
+        let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
+        assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+        assert_eq!(rgb_digest(&frame.rgb8_data), digest, "frame {index}");
+    }
+    assert!(reader.next_frame()?.is_none());
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with HEVC Main and Main 10 support"]

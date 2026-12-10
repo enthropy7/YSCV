@@ -44,9 +44,10 @@ independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,
 adaptive quantization groups, and luma and chroma deblocking and SAO. The
 software decoder reads WPP rows and uniform or explicit tile grids in separate
 streams. The tested streams use flat scaling and have transform skip disabled.
-Software parity tests also cover single-slice P/B pictures with explicit
-short-term references, weighted luma and chroma prediction, and full-size,
-rectangular and asymmetric inter prediction units. Motion compensation uses
+Software parity tests also cover single-slice P/B pictures with short-term
+reference sets from the SPS or slice header, weighted luma and chroma
+prediction, and full-size, rectangular and asymmetric inter prediction units.
+Motion compensation uses
 quarter-pel luma and eighth-pel chroma interpolation. This path supports
 multiple short-term references and spatial, temporal, combined and zero-motion
 merge candidates. Open GOPs can retain references across CRA pictures. When

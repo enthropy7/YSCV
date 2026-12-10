@@ -79,9 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deblocking and SAO. It also handles WPP entry points and uniform or explicit
   tile grids in single-slice pictures. FFmpeg parity tests cover 16×16, 32×32
   and 64×64 CTUs.
-- **HEVC software P/B pictures.** Parse independent P/B slices with explicit
-  short-term references. Decode full-size, rectangular and asymmetric
-  prediction blocks with fractional motion compensation, weighted luma and
+- **HEVC software P/B pictures.** Parse independent P/B slices with short-term
+  reference sets from the SPS or slice header. Decode full-size, rectangular
+  and asymmetric prediction blocks with fractional motion compensation, weighted luma and
   chroma prediction, and in-loop filters. Correct CABAC significance contexts
   for B slices. Use the signalled reference indices and spatial, temporal,
   combined and zero-motion merge candidates. Decode CRA and leading pictures
