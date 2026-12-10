@@ -41,10 +41,10 @@ the MP4 sample entry.
 
 Software HEVC has pixel parity tests for 4:2:0 Main and Main 10 IDRs with one
 independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,
-and adaptive quantization groups. The tested streams use flat scaling and have
-SAO, deblocking, transform skip, tiles and WPP disabled. The decoder returns
-RGB8 with the source bit depth. General HEVC streams still use experimental
-reconstruction.
+adaptive quantization groups, and SAO for luma and chroma. The tested streams
+use flat scaling and have deblocking, transform skip, tiles and WPP disabled.
+The decoder returns RGB8 with the source bit depth. General HEVC streams still
+use experimental reconstruction.
 
 VA-API supports progressive 4:2:0 video. H.264 uses 8-bit samples, short-term
 references and flat scaling matrices. HEVC Main and Main 10 support I/P/B

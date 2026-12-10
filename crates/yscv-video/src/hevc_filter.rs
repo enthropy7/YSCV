@@ -4,7 +4,7 @@
 //! Sample Adaptive Offset (SAO) per section 8.7.3, along with chroma-plane
 //! reconstruction utilities for 4:2:0 subsampling.
 
-use super::hevc_cabac::CabacDecoder;
+use super::hevc_cabac::{CabacDecoder, ContextModel};
 use super::hevc_decoder::HevcPredMode;
 use super::hevc_syntax::CodingUnitData;
 
@@ -932,6 +932,182 @@ pub enum SaoType {
     BandOffset,
     /// Edge offset: offsets applied based on local edge classification.
     EdgeOffset,
+}
+
+#[derive(Clone, Copy, Default)]
+enum SaoOffset {
+    #[default]
+    None,
+    Band {
+        offsets: [i8; 4],
+        position: u8,
+    },
+    Edge {
+        offsets: [i8; 4],
+        direction: u8,
+    },
+}
+
+impl SaoOffset {
+    fn read_type(cabac: &mut CabacDecoder<'_>, context: &mut ContextModel) -> SaoType {
+        if !cabac.decode_decision(context) {
+            SaoType::None
+        } else if cabac.decode_bypass() {
+            SaoType::EdgeOffset
+        } else {
+            SaoType::BandOffset
+        }
+    }
+
+    fn read(
+        cabac: &mut CabacDecoder<'_>,
+        bit_depth: u8,
+        kind: SaoType,
+        inherited_direction: Option<u8>,
+    ) -> Self {
+        if kind == SaoType::None {
+            return Self::None;
+        }
+        let limit = (1 << (bit_depth.min(10) - 5)) - 1;
+        let mut offsets = [0; 4];
+        for offset in &mut offsets {
+            while *offset < limit && cabac.decode_bypass() {
+                *offset += 1;
+            }
+        }
+        if kind == SaoType::BandOffset {
+            for offset in &mut offsets {
+                if *offset != 0 && cabac.decode_bypass() {
+                    *offset = -*offset;
+                }
+            }
+            Self::Band {
+                offsets,
+                position: cabac.decode_fl(5) as u8,
+            }
+        } else {
+            offsets[2] = -offsets[2];
+            offsets[3] = -offsets[3];
+            Self::Edge {
+                offsets,
+                direction: inherited_direction.unwrap_or_else(|| cabac.decode_fl(2) as u8),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SaoCtu([SaoOffset; 3]);
+
+impl SaoCtu {
+    /// Decode the luma and chroma offsets in H.265 7.3.8.3 syntax order.
+    pub(crate) fn read(
+        cabac: &mut CabacDecoder<'_>,
+        [merge, kind]: &mut [ContextModel; 2],
+        [luma, chroma]: [bool; 2],
+        bit_depth: u8,
+        left: Option<&Self>,
+        above: Option<&Self>,
+    ) -> Self {
+        for &neighbor in left.into_iter().chain(above) {
+            if cabac.decode_decision(merge) {
+                return neighbor;
+            }
+        }
+        let mut result = [SaoOffset::None; 3];
+        if luma {
+            let kind = SaoOffset::read_type(cabac, kind);
+            result[0] = SaoOffset::read(cabac, bit_depth, kind, None);
+        }
+        if chroma {
+            let kind = SaoOffset::read_type(cabac, kind);
+            let cb = SaoOffset::read(cabac, bit_depth, kind, None);
+            let direction = match cb {
+                SaoOffset::Edge { direction, .. } => Some(direction),
+                _ => None,
+            };
+            result[1] = cb;
+            result[2] = SaoOffset::read(cabac, bit_depth, kind, direction);
+        }
+        Self(result)
+    }
+}
+
+/// Apply SAO after reconstruction of a complete single-slice 4:2:0 picture.
+/// Keep two unfiltered scanlines so edge classification also sees the original
+/// samples across CTU boundaries.
+pub(crate) fn apply_picture_sao(
+    planes: &mut [Vec<u16>; 3],
+    luma_width: usize,
+    luma_ctu: usize,
+    bit_depth: u8,
+    params: &[SaoCtu],
+) {
+    let columns = luma_width.div_ceil(luma_ctu);
+    let max_value = (1 << bit_depth) - 1;
+    for (component, plane) in planes.iter_mut().enumerate() {
+        if params
+            .iter()
+            .all(|ctu| matches!(ctu.0[component], SaoOffset::None))
+        {
+            continue;
+        }
+        let shift = usize::from(component != 0);
+        let width = luma_width >> shift;
+        let ctu = luma_ctu >> shift;
+        let height = plane.len() / width;
+        let mut previous = vec![0; width];
+        let mut current = vec![0; width];
+        for y in 0..height {
+            let (row, below) = plane[y * width..].split_at_mut(width);
+            current.copy_from_slice(row);
+            let start = y / ctu * columns;
+            for (col, entry) in params[start..start + columns].iter().enumerate() {
+                let x = col * ctu;
+                let end = (x + ctu).min(width);
+                match entry.0[component] {
+                    SaoOffset::None => {}
+                    SaoOffset::Band { offsets, position } => {
+                        for sample in &mut row[x..end] {
+                            let band =
+                                ((*sample >> (bit_depth - 5)) as u8).wrapping_sub(position) & 31;
+                            if let Some(&offset) = offsets.get(usize::from(band)) {
+                                *sample = (i32::from(*sample) + i32::from(offset))
+                                    .clamp(0, max_value)
+                                    as u16;
+                            }
+                        }
+                    }
+                    SaoOffset::Edge { offsets, direction } => {
+                        let (a, b): (&[u16], &[u16]) = if direction == 0 {
+                            (&current, &current)
+                        } else if y > 0 && y + 1 < height {
+                            let next = &below[..width];
+                            if direction == 3 {
+                                (next, &previous)
+                            } else {
+                                (&previous, next)
+                            }
+                        } else {
+                            continue;
+                        };
+                        let dx = usize::from(direction != 1);
+                        for i in x.max(dx)..end.min(width - dx) {
+                            let center = i32::from(current[i]);
+                            let category =
+                                edge_category(center, i32::from(a[i - dx]), i32::from(b[i + dx]));
+                            if category != 0 {
+                                row[i] = (center + i32::from(offsets[usize::from(category - 1)]))
+                                    .clamp(0, max_value)
+                                    as u16;
+                            }
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
+    }
 }
 
 /// SAO parameters for a single CTU and colour component.

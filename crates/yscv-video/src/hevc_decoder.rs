@@ -2028,9 +2028,11 @@ impl HevcDecoder {
         if reader.read_ue()? != 2 || (pps.output_flag_present && reader.read_bit()? == 0) {
             return Ok(None);
         }
-        if sps.sample_adaptive_offset_enabled && reader.read_bits(2)? != 0 {
-            return Ok(None);
-        }
+        let sao = if sps.sample_adaptive_offset_enabled {
+            reader.read_bits(2)?
+        } else {
+            0
+        };
         let qp = i64::from(pps.init_qp) + i64::from(reader.read_se()?);
         let min_qp = -6 * (i64::from(sps.bit_depth_luma) - 8);
         if !(min_qp..=51).contains(&qp) {
@@ -2055,7 +2057,7 @@ impl HevcDecoder {
                 reader.read_se()?;
             }
         }
-        if pps.loop_filter_across_slices_enabled && !deblocking_disabled {
+        if pps.loop_filter_across_slices_enabled && (!deblocking_disabled || sao != 0) {
             reader.read_bit()?;
         }
         if !deblocking_disabled
@@ -2089,6 +2091,7 @@ impl HevcDecoder {
             chroma_qp_offset,
             meta.qp_delta_depth as u8,
             deblocking_disabled,
+            [sao & 2 != 0, sao & 1 != 0],
         ) else {
             return Ok(None);
         };

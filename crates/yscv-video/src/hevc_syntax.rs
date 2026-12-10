@@ -6,6 +6,7 @@
 
 use super::hevc_cabac::{CabacDecoder, ContextModel};
 use super::hevc_decoder::{HevcPps, HevcPredMode, HevcSliceType, HevcSps};
+use super::hevc_filter::{SaoCtu, apply_picture_sao};
 use super::hevc_inter::{HevcMvField, MvFieldView, parse_inter_prediction_view};
 use std::ops::{Index, IndexMut};
 
@@ -602,6 +603,7 @@ pub(crate) fn decode_intra_ctus(
     chroma_qp_offset: [i32; 2],
     qp_delta_depth: u8,
     allow_transform_split: bool,
+    sao_enabled: [bool; 2],
 ) -> Option<[Vec<u16>; 3]> {
     let ctu_log2 = sps.log2_min_cb_size + sps.log2_diff_max_min_cb_size;
     let ctu = 1 << ctu_log2;
@@ -627,13 +629,41 @@ pub(crate) fn decode_intra_ctus(
         scaled: [0; 1024],
         residual: [0; 1024],
     };
+    let has_sao = sao_enabled.contains(&true);
+    let cols = width.div_ceil(ctu);
+    let mut sao = Vec::with_capacity(if has_sao {
+        cols * height.div_ceil(ctu)
+    } else {
+        0
+    });
+    let mut sao_contexts = [153, 200].map(|init| {
+        let mut context = ContextModel::new(init);
+        context.init(slice_qp, init);
+        context
+    });
     for y in (0..height).step_by(ctu) {
         for x in (0..width).step_by(ctu) {
+            if has_sao {
+                let left = if x != 0 { sao.last() } else { None };
+                let above = y.checked_sub(ctu).and_then(|_| sao.get(sao.len() - cols));
+                let params = SaoCtu::read(
+                    &mut picture.cabac.cabac,
+                    &mut sao_contexts,
+                    sao_enabled,
+                    sps.bit_depth_luma,
+                    left,
+                    above,
+                );
+                sao.push(params);
+            }
             picture.coding_tree(x, y, ctu_log2)?;
             if picture.cabac.cabac.decode_terminate() != (y + ctu >= height && x + ctu >= width) {
                 return None;
             }
         }
+    }
+    if has_sao {
+        apply_picture_sao(&mut picture.planes, width, ctu, sps.bit_depth_luma, &sao);
     }
     Some(picture.planes)
 }

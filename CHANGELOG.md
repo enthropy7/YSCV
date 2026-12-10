@@ -75,8 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **HEVC software IDRs.** Fixed CABAC alignment, coefficient parsing,
   quantization and reconstruction for 4:2:0 Main and Main 10. The software
   path supports split coding and transform trees, clipped CTUs, directional
-  coefficient scans and adaptive quantization groups. FFmpeg parity tests
-  cover 16×16, 32×32 and 64×64 CTUs with in-loop filters disabled.
+  coefficient scans, adaptive quantization groups and luma and chroma SAO.
+  FFmpeg parity tests cover 16×16, 32×32 and 64×64 CTUs with deblocking disabled.
 - **HEVC VA-API.** Main and Main 10 streams with independent slices and
   explicit short-term references use hardware decoding. The MP4 reader
   presents I/P/B pictures in timestamp order. Weighted prediction, temporal
