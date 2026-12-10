@@ -67,7 +67,8 @@ pub fn compile_metal_plan(
     // A supported, fully-known graph needs shapes but not a CPU execution. Keep
     // the existing CPU walk for every other graph because fallback nodes may
     // need their concrete values, not merely their output dimensions.
-    let skip_cpu_prepass = std::env::var("METAL_COMPARE").is_err()
+    let compare = std::env::var("METAL_COMPARE").is_ok();
+    let skip_cpu_prepass = !compare
         && inferred.diagnostics.is_empty()
         && can_skip_cpu_shape_discovery(model, &inferred.shapes);
     let mut cpu_shapes: FxHashMap<String, Vec<usize>> = inferred
@@ -75,7 +76,9 @@ pub fn compile_metal_plan(
         .iter()
         .filter_map(|(name, shape)| shape.as_known_dims().map(|dims| (name.clone(), dims)))
         .collect();
-    let mut cpu_data: FxHashMap<String, Vec<f32>> = FxHashMap::default();
+    let mut cpu_ref: FxHashMap<String, Vec<f32>> = FxHashMap::default();
+    let mut constant_values: FxHashSet<String> = model.initializers.keys().cloned().collect();
+    constant_values.remove(input_name);
     if !skip_cpu_prepass {
         for (ni, node) in model.nodes.iter().enumerate() {
             if let Err(e) = execute_node_cpu_for_metal_compile(node, &mut env)
@@ -86,15 +89,31 @@ pub fn compile_metal_plan(
                     ni, node.op_type, node.name, e
                 );
             }
-            // Snapshot outputs that Metal will need for cpu_fallback.
+            // A Shape node depends on dimensions rather than pixel or tensor values.
+            let fixed_shape = node.op_type == "Shape"
+                && node.inputs.first().is_some_and(|name| {
+                    inferred
+                        .shapes
+                        .get(name)
+                        .and_then(TensorShape::as_known_dims)
+                        .is_some()
+                });
+            let has_constant_outputs = fixed_shape
+                || node
+                    .inputs
+                    .iter()
+                    .all(|name| name.is_empty() || constant_values.contains(name));
             for out_name in &node.outputs {
                 if out_name.is_empty() {
                     continue;
                 }
                 if let Some(t) = env.get(out_name) {
                     cpu_shapes.insert(out_name.clone(), t.shape().to_vec());
-                    if t.len() <= 1_000_000 {
-                        cpu_data.insert(out_name.clone(), t.data().to_vec());
+                    if has_constant_outputs {
+                        constant_values.insert(out_name.clone());
+                    }
+                    if compare && t.len() <= 1_000_000 {
+                        cpu_ref.insert(out_name.clone(), t.data().to_vec());
                     }
                 }
             }
@@ -152,6 +171,9 @@ pub fn compile_metal_plan(
 
     // Upload all initializer weights as f16 (halves bandwidth for non-conv weights)
     for (name, tensor) in &model.initializers {
+        if name == input_name {
+            continue;
+        }
         let data = tensor.data();
         let buf = inf.buffer_from_f32_as_f16(data);
         bufs.insert(name.clone(), buf);
@@ -176,6 +198,14 @@ pub fn compile_metal_plan(
                 eprintln!("  [metal] skip node {} {} '{}'", i, node.op_type, node.name);
             }
             continue;
+        }
+        if let Some(name) = node.inputs.iter().find(|name| {
+            !name.is_empty() && !bufs.contains_key(*name) && !constant_values.contains(*name)
+        }) {
+            return Err(OnnxError::MissingInput {
+                node: node.name.clone(),
+                input: name.clone(),
+            });
         }
         if debug_metal {
             eprintln!(
@@ -524,17 +554,27 @@ pub fn compile_metal_plan(
             &inf,
             node,
             &env,
-            &cpu_data,
+            &constant_values,
             &cpu_shapes,
             &mut bufs,
             &mut buf_shapes,
             &mut buf_nhwc,
             &mut ops,
             &mut f32_bufs,
-        )?;
+        )
+        .map_err(|source| OnnxError::AtNode {
+            node: node.name.clone(),
+            op_type: node.op_type.to_string(),
+            source: Box::new(source),
+        })?;
     }
 
     let output_names = model.outputs.clone();
+    if output_names.iter().any(|name| !bufs.contains_key(name)) {
+        return Err(OnnxError::MpsGraph {
+            reason: "recorded Metal plan did not produce all declared outputs",
+        });
+    }
 
     // Add CastF16ToF32 for each output so the host can read f32
     // (skip if the output is already f32 from the attention chain)
@@ -1003,11 +1043,6 @@ pub fn compile_metal_plan(
         InputUploadMode::CpuCastNchwToNhwc { .. } => input_name.to_string(),
         InputUploadMode::F32GpuCast => format!("{}_f32", input_name),
     };
-    let cpu_ref = if std::env::var("METAL_COMPARE").is_ok() {
-        cpu_data.clone()
-    } else {
-        FxHashMap::default()
-    };
     Ok(MetalPlan {
         inf,
         ops,
@@ -1106,55 +1141,75 @@ pub(crate) fn ensure_nhwc_metal(
     nhwc_name
 }
 
-/// Fallback: record a CPU op that will execute at runtime.
-/// During compilation, allocate the output buffer using CPU-known shapes.
-/// During execution, the CpuFallback op will download inputs, compute, and upload.
-pub(crate) fn cpu_fallback(
+/// Upload precomputed outputs only when their values are fixed for the plan.
+pub(crate) fn upload_constant_outputs(
     node: &OnnxNode,
     env: &TensorEnv,
-    cpu_data: &FxHashMap<String, Vec<f32>>,
-    cpu_shapes: &FxHashMap<String, Vec<usize>>,
+    constant_values: &FxHashSet<String>,
     bufs: &mut FxHashMap<String, Buffer>,
     shapes: &mut FxHashMap<String, Vec<usize>>,
     nhwc: &mut FxHashMap<String, bool>,
     inf: &MetalInference,
-) {
-    for out_name in &node.outputs {
-        if out_name.is_empty() {
-            continue;
-        }
-
-        // Determine output shape from CPU snapshots
-        let out_shape = if let Some(s) = cpu_shapes.get(out_name) {
-            s.clone()
-        } else if let Some(t) = env.get(out_name) {
-            t.shape().to_vec()
+) -> Result<(), OnnxError> {
+    for name in node.outputs.iter().filter(|name| !name.is_empty()) {
+        let t = env
+            .get(name)
+            .filter(|_| constant_values.contains(name))
+            .ok_or_else(|| OnnxError::UnsupportedOpType {
+                op_type: node.op_type.to_string(),
+            })?;
+        let buf = if t.is_empty() {
+            inf.output_buffer_f16(1)
         } else {
-            continue;
+            inf.buffer_from_f32_as_f16(t.try_data()?)
         };
+        bufs.insert(name.clone(), buf);
+        shapes.insert(name.clone(), t.shape().to_vec());
+        nhwc.insert(name.clone(), false);
+    }
+    Ok(())
+}
 
-        let n: usize = out_shape.iter().product();
-        if n == 0 {
-            bufs.insert(out_name.clone(), inf.output_buffer_f16(1));
-        } else {
-            // For initializer data that doesn't depend on the runtime input,
-            // we can use the pre-computed CPU data directly
-            let is_runtime_dependent = node.inputs.iter().any(|inp| {
-                !inp.is_empty()
-                    && !env.get(inp).is_some_and(|_| {
-                        // Check if input is a model initializer (constant)
-                        false // conservative: assume all are runtime-dependent
-                    })
-            });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::onnx::NodeProto;
+    use crate::tests::build_minimal_onnx_model;
+    use crate::{OnnxLoader, OptimizationLevel};
+    use yscv_tensor::Tensor;
 
-            if let Some(data) = cpu_data.get(out_name) {
-                // Use the pre-computed data for now; runtime ops will overwrite
-                bufs.insert(out_name.clone(), inf.buffer_from_f32_as_f16(data));
-            } else {
-                bufs.insert(out_name.clone(), inf.output_buffer_f16(n));
-            }
-        }
-        shapes.insert(out_name.clone(), out_shape);
-        nhwc.insert(out_name.clone(), false);
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn recorded_plan_rejects_runtime_values_without_a_metal_kernel() {
+        let model = |op| {
+            let bytes = build_minimal_onnx_model(
+                vec![NodeProto {
+                    name: Some("op".into()),
+                    op_type: Some(String::from(op)),
+                    input: vec!["x".into()],
+                    output: vec!["y".into()],
+                    ..Default::default()
+                }],
+                vec![],
+                vec!["x"],
+                vec!["y"],
+            );
+            OnnxLoader::from_bytes(&bytes)
+                .optimization_level(OptimizationLevel::Disabled)
+                .build()
+                .unwrap()
+        };
+        let input = Tensor::from_slice(&[0.4, 1.8]);
+        let result = compile_metal_plan(&model("Round"), "x", &input);
+        assert!(matches!(
+            result,
+            Err(OnnxError::AtNode { source, .. })
+                if matches!(*source, OnnxError::UnsupportedOpType { ref op_type } if op_type == "Round")
+        ));
+
+        let plan = compile_metal_plan(&model("Shape"), "x", &input).unwrap();
+        let data = [1.0, 2.0];
+        let result = super::super::run::run_metal_plan(&plan, &data).unwrap();
+        assert_eq!(result["y"].data(), &[2.0]);
     }
 }

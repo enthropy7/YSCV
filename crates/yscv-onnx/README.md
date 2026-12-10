@@ -23,9 +23,9 @@ let outputs = runner.run(&[("images", &input)])?;
 ## Capabilities
 
 - **ONNX rounding**. `Round` rounds halfway values to the nearest even integer.
+  Signed INT8 `QuantizeLinear` rounds `x / scale` before adding the zero point.
 - `Slice` supports negative strides, `Flatten` accepts negative axes, and `Expand` preserves zero-length broadcast dimensions. `TopK` keeps values and indices in tensor order along any axis. `ArgMax` and `ArgMin` honor `select_last_index` when extrema tie.
 - MPSGraph requires static `Slice` and `Expand` arguments and nonempty outputs for both operators. Use the CPU or wgpu runner for reverse slices or empty outputs.
-  Signed INT8 `QuantizeLinear` rounds `x / scale` before adding the zero point.
 - **Inference API variants**:
   - `run_onnx_model` (owned `FxHashMap<String, Tensor>`)
   - `run_onnx_model_borrowed` (borrowed `FxHashMap`)
@@ -109,7 +109,7 @@ let outputs = runner.run(&[("images", &input)])?;
 - **Quantization**: INT4 weight-only (`quantize_weights_int4`) + INT8 symmetric/asymmetric/per-channel inference support; per-tensor activation-statistics collection for PTQ via `CalibrationCollector` (install a `CalibrationScope` before running inference, read aggregated min/max with `snapshot()`); `MinMax → QuantParams` derivation in `quantize::derive` (asymmetric uint8 / symmetric int8 / per-channel int8 / per-channel int4)
 - **Fused-chain calibration**: calibration runs record local DW/PW intermediates inside zero-env fused Conv chains; normal inference keeps the streaming/no-intermediate path, while PTQ gets the activation stats needed for QLinear/QDQ coverage.
 - **LLM inference**: autoregressive `generate()` with KV-cache, top-k/top-p sampling, temperature, repetition penalty; RoPE and GroupQueryAttention for decoder-only transformers
-- **GPU inference**: wgpu (Vulkan/Metal/DX12) and native Metal/MPSGraph plan compiler with triple-buffered pipelined `submit`/`wait` API (multi-input models, f16 end-to-end, zero-alloc hot path, ~20 op kinds, automatic CPU fallback for unsupported subgraphs)
+- **GPU inference**: wgpu (Vulkan/Metal/DX12) has per-op CPU fallback. MPSGraph has a triple-buffered `submit`/`wait` API for compatible models. The recorded Metal runner uploads precomputed values only when they are fixed for the plan. Unsupported runtime operators return a compile error.
 - **Model export**: save decoded or edited source graphs to standard ONNX format; optimized graphs remain internal to executables
 - **Typed errors**: every `OnnxError` variant carries typed fields, not a pre-rendered message. Tensor, kernel and IR failures nest as `Tensor`/`Kernel`/`Ir`; a CPU node failure comes back as `AtNode { node, op_type, source }` around the op's own error; protobuf and file errors keep their source (`Decode`, `Encode`, `Io { path, source }`).
 

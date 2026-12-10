@@ -250,8 +250,8 @@ shapes must match run-time shapes exactly.
 
 MPSGraph supports ~20 op kinds natively: Conv, MatMul, Relu, Softmax,
 Resize, Concat, BatchNormalization, etc. If your model uses an
-unsupported op (e.g. some custom layer, or exotic quantization), the
-compile will fail or fall back partially.
+unsupported op (e.g. a custom layer or exotic quantization), plan
+compilation returns an error.
 
 Two fallback paths exist:
 
@@ -265,10 +265,13 @@ compatible:
 use yscv_onnx::{compile_metal_plan, run_metal_plan};
 
 let plan = compile_metal_plan(&executable, "images", &sample)?;
-let outputs = run_metal_plan(&plan, &[("images", &input_f32)])?;
+let outputs = run_metal_plan(&plan, &input_f32)?;
 ```
 
-Use when MPSGraph compile fails with "unsupported op".
+Use when MPSGraph compile fails with "unsupported op". The per-op runner
+can precompute constants and shape values that are fixed for the plan.
+Use the CPU or wgpu runner for operators that need runtime values and lack
+a Metal kernel.
 
 ### 2. CPU runner
 

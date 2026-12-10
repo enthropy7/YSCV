@@ -3,7 +3,7 @@ use ::metal::*;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
-use super::compile::{cpu_fallback, ensure_nhwc_metal, ensure_on_metal};
+use super::compile::{ensure_nhwc_metal, ensure_on_metal, upload_constant_outputs};
 use super::types::*;
 
 use crate::runner::conv::oihw_to_khwc_cout;
@@ -392,7 +392,7 @@ pub(crate) fn record_node(
     inf: &MetalInference,
     node: &OnnxNode,
     env: &TensorEnv,
-    cpu_data: &FxHashMap<String, Vec<f32>>,
+    constant_values: &FxHashSet<String>,
     cpu_shapes: &FxHashMap<String, Vec<usize>>,
     bufs: &mut FxHashMap<String, Buffer>,
     shapes: &mut FxHashMap<String, Vec<usize>>,
@@ -400,6 +400,20 @@ pub(crate) fn record_node(
     ops: &mut Vec<MetalOp>,
     f32_bufs: &mut FxHashSet<String>,
 ) -> Result<(), OnnxError> {
+    if matches!(
+        node.op_type.as_str(),
+        "Reshape" | "Expand" | "Squeeze" | "Unsqueeze" | "Slice" | "Resize"
+    ) && node
+        .inputs
+        .iter()
+        .skip(1)
+        .any(|name| !name.is_empty() && !constant_values.contains(name))
+    {
+        return Err(OnnxError::UnsupportedOpType {
+            op_type: node.op_type.to_string(),
+        });
+    }
+
     // Ensure all inputs are available
     for input_name in &node.inputs {
         if input_name.is_empty() {
@@ -737,8 +751,8 @@ pub(crate) fn record_node(
                     f16: true,
                 });
             } else {
-                // General strided concat — CPU fallback
-                cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                // A constant concat can be uploaded directly.
+                upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
             }
         }
 
@@ -1090,7 +1104,7 @@ pub(crate) fn record_node(
                         in_shape, axis, inner
                     );
                 }
-                cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
             }
         }
 
@@ -1244,7 +1258,7 @@ pub(crate) fn record_node(
                         perm, in_shape
                     );
                 }
-                cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
             }
         }
 
@@ -1310,7 +1324,7 @@ pub(crate) fn record_node(
             let in_name = &node.inputs[0];
             let out_name = &node.outputs[0];
             if in_name.is_empty() || out_name.is_empty() {
-                cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
                 return Ok(());
             }
 
@@ -1320,7 +1334,7 @@ pub(crate) fn record_node(
             } else if let Some(t) = env.get(out_name) {
                 t.shape().to_vec()
             } else {
-                cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
                 return Ok(());
             };
 
@@ -1374,13 +1388,13 @@ pub(crate) fn record_node(
                         f32_bufs.insert(out_name.clone());
                     }
                 } else {
-                    cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                    upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
                     return Ok(());
                 }
                 shapes.insert(out_name.clone(), out_shape);
                 nhwc.insert(out_name.clone(), false);
             } else {
-                cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+                upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
             }
         }
 
@@ -1394,12 +1408,8 @@ pub(crate) fn record_node(
                     return None;
                 }
                 let name = &node.inputs[idx];
-                if let Some(data) = cpu_data.get(name) {
-                    Some(data.iter().map(|&v| v as i64).collect())
-                } else {
-                    env.get(name)
-                        .map(|t| t.data().iter().map(|&v| v as i64).collect())
-                }
+                env.get(name)
+                    .map(|t| t.data().iter().map(|&v| v as i64).collect())
             };
 
             let starts = read_const(1);
@@ -1469,19 +1479,8 @@ pub(crate) fn record_node(
             });
         }
 
-        "ArgMax" | "ArgMin" | "TopK" => {
-            return Err(OnnxError::UnsupportedOpType {
-                op_type: node.op_type.to_string(),
-            });
-        }
-
-        "Gather" | "Shape" | "Cast" | "ConstantOfShape" | "Range" => {
-            cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
-        }
-
         _ => {
-            // Unknown op — CPU fallback
-            cpu_fallback(node, env, cpu_data, cpu_shapes, bufs, shapes, nhwc, inf);
+            upload_constant_outputs(node, env, constant_values, bufs, shapes, nhwc, inf)?;
         }
     }
 
