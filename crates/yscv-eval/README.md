@@ -23,6 +23,9 @@ println!("{}", report);
 | **Image quality / segmentation** | PSNR, SSIM, dice_score, mean_iou, per_class_iou |
 | **Counting / pipeline / camera** | counting metrics, pipeline benchmark thresholds, camera diagnostics validation |
 
+ROC and precision-recall curves include a single point per score threshold.
+Top-k accuracy expects one complete score row per target.
+
 ## Dataset Adapters (8)
 
 Under `src/dataset/`:

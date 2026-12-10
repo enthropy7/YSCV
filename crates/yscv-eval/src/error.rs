@@ -17,6 +17,14 @@ pub enum EvalError {
         ground_truth: usize,
         predictions: usize,
     },
+    #[error("invalid score matrix: {scores} scores for {samples} samples and {classes} classes")]
+    ScoreShapeMismatch {
+        scores: usize,
+        samples: usize,
+        classes: usize,
+    },
+    #[error("score at index {index} must be finite, got {value}")]
+    NonFiniteScore { index: usize, value: f32 },
     #[error("duration series must contain at least one item")]
     EmptyDurationSeries,
     #[error("duration series length mismatch for `{series}`: expected {expected}, got {got}")]

@@ -12,26 +12,24 @@ pub fn top_k_accuracy(
     targets: &[usize],
     k: usize,
 ) -> Result<f32, EvalError> {
-    if scores.is_empty() || num_classes == 0 {
-        return Ok(0.0);
-    }
-    let n = scores.len() / num_classes;
-    if n != targets.len() {
-        return Err(EvalError::CountLengthMismatch {
-            ground_truth: targets.len(),
-            predictions: n,
+    let n = targets.len();
+    if (num_classes == 0 && n != 0) || n.checked_mul(num_classes) != Some(scores.len()) {
+        return Err(EvalError::ScoreShapeMismatch {
+            scores: scores.len(),
+            samples: n,
+            classes: num_classes,
         });
     }
+    if n == 0 {
+        return Ok(0.0);
+    }
+    validate_finite_scores(scores)?;
 
     let mut correct = 0;
     for i in 0..n {
         let row = &scores[i * num_classes..(i + 1) * num_classes];
         let mut indices: Vec<usize> = (0..num_classes).collect();
-        indices.sort_unstable_by(|&a, &b| {
-            row[b]
-                .partial_cmp(&row[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        indices.sort_unstable_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
         if indices[..k.min(num_classes)].contains(&targets[i]) {
             correct += 1;
         }
@@ -41,23 +39,16 @@ pub fn top_k_accuracy(
 
 /// Compute ROC curve from binary classification scores and labels.
 ///
-/// Returns `(fpr, tpr, thresholds)` — sorted by decreasing threshold.
+/// Returns `(fpr, tpr, thresholds)` at distinct finite score thresholds, in
+/// decreasing order after the initial point at positive infinity.
 pub fn roc_curve(
     scores: &[f32],
     labels: &[bool],
 ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), EvalError> {
-    if scores.len() != labels.len() {
-        return Err(EvalError::CountLengthMismatch {
-            ground_truth: labels.len(),
-            predictions: scores.len(),
-        });
-    }
+    let (total_pos, thresholds) = binary_thresholds(scores, labels)?;
+    let total_neg = labels.len() - total_pos;
 
-    let n = scores.len();
-    let total_pos = labels.iter().filter(|&&l| l).count() as f32;
-    let total_neg = n as f32 - total_pos;
-
-    if total_pos == 0.0 || total_neg == 0.0 {
+    if total_pos == 0 || total_neg == 0 {
         return Ok((
             vec![0.0, 1.0],
             vec![0.0, 1.0],
@@ -65,33 +56,61 @@ pub fn roc_curve(
         ));
     }
 
-    // Sort by score descending
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_unstable_by(|&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
     let mut fpr_list = vec![0.0f32];
     let mut tpr_list = vec![0.0f32];
-    let mut thresholds = vec![f32::INFINITY];
+    let mut threshold_list = vec![f32::INFINITY];
 
-    let mut tp = 0.0f32;
-    let mut fp = 0.0f32;
-
-    for &i in &indices {
-        if labels[i] {
-            tp += 1.0;
-        } else {
-            fp += 1.0;
-        }
-        fpr_list.push(fp / total_neg);
-        tpr_list.push(tp / total_pos);
-        thresholds.push(scores[i]);
+    for (threshold, true_pos, predicted_pos) in thresholds {
+        fpr_list.push((predicted_pos - true_pos) as f32 / total_neg as f32);
+        tpr_list.push(true_pos as f32 / total_pos as f32);
+        threshold_list.push(threshold);
     }
 
-    Ok((fpr_list, tpr_list, thresholds))
+    Ok((fpr_list, tpr_list, threshold_list))
+}
+
+fn validate_finite_scores(scores: &[f32]) -> Result<(), EvalError> {
+    if let Some((index, &value)) = scores
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(EvalError::NonFiniteScore { index, value });
+    }
+    Ok(())
+}
+
+/// Return total positives and (score, true positives, predicted positives)
+/// after including every sample at each threshold.
+pub(crate) fn binary_thresholds<'a>(
+    scores: &'a [f32],
+    labels: &'a [bool],
+) -> Result<(usize, impl Iterator<Item = (f32, usize, usize)> + 'a), EvalError> {
+    if scores.len() != labels.len() {
+        return Err(EvalError::CountLengthMismatch {
+            ground_truth: labels.len(),
+            predictions: scores.len(),
+        });
+    }
+    validate_finite_scores(scores)?;
+    let total_pos = labels.iter().filter(|&&label| label).count();
+    let mut order: Vec<_> = (0..scores.len()).collect();
+    order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    let mut true_pos = 0;
+    let thresholds = (0..order.len()).filter_map(move |rank| {
+        let index = order[rank];
+        let score = scores[index];
+        true_pos += usize::from(labels[index]);
+        if order
+            .get(rank + 1)
+            .is_some_and(|&next| scores[next] == score)
+        {
+            None
+        } else {
+            Some((score, true_pos, rank + 1))
+        }
+    });
+    Ok((total_pos, thresholds))
 }
 
 /// Area under the curve using the trapezoidal rule.
@@ -294,6 +313,31 @@ pub fn psnr(img1: &[f32], img2: &[f32], max_val: f32) -> Result<f32, EvalError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tied_binary_scores_are_one_threshold() -> Result<(), EvalError> {
+        for labels in [[true, false], [false, true]] {
+            let (fpr, tpr, thresholds) = roc_curve(&[0.5, 0.5], &labels)?;
+            assert_eq!(fpr, [0.0, 1.0]);
+            assert_eq!(tpr, [0.0, 1.0]);
+            assert_eq!(thresholds, [f32::INFINITY, 0.5]);
+            assert_eq!(auc(&fpr, &tpr)?, 0.5);
+
+            let (precision, recall, thresholds) =
+                crate::precision_recall_curve(&[0.5, 0.5], &labels)?;
+            assert_eq!(precision, [0.5]);
+            assert_eq!(recall, [1.0]);
+            assert_eq!(thresholds, [0.5]);
+            assert_eq!(crate::average_precision(&[0.5, 0.5], &labels)?, 0.75);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn top_k_rejects_partial_score_rows() {
+        assert!(top_k_accuracy(&[0.1, 0.8, 0.2], 2, &[1], 1).is_err());
+        assert!(top_k_accuracy(&[0.1], 2, &[], 1).is_err());
+    }
 
     #[test]
     fn test_top_k_accuracy() {

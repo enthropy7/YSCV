@@ -229,43 +229,20 @@ pub fn f1_score(
 
 /// Compute precision-recall curve from binary classification scores and labels.
 ///
-/// Returns `(precisions, recalls, thresholds)` sorted by decreasing threshold.
+/// Returns `(precisions, recalls, thresholds)` at distinct finite score
+/// thresholds, sorted by decreasing threshold.
 pub fn precision_recall_curve(
     scores: &[f32],
     labels: &[bool],
 ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), EvalError> {
-    if scores.len() != labels.len() {
-        return Err(EvalError::CountLengthMismatch {
-            ground_truth: labels.len(),
-            predictions: scores.len(),
-        });
-    }
-
-    let n = scores.len();
-    let total_pos = labels.iter().filter(|&&l| l).count() as f32;
-
-    // Sort indices by score descending
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_unstable_by(|&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut precisions = Vec::with_capacity(n);
-    let mut recalls = Vec::with_capacity(n);
-    let mut thresholds = Vec::with_capacity(n);
-
-    let mut tp = 0.0f32;
-
-    for (rank, &i) in indices.iter().enumerate() {
-        if labels[i] {
-            tp += 1.0;
-        }
-        let predicted_pos = (rank + 1) as f32;
-        precisions.push(tp / predicted_pos);
-        recalls.push(if total_pos > 0.0 { tp / total_pos } else { 0.0 });
-        thresholds.push(scores[i]);
+    let (total_pos, counts) = crate::metrics::binary_thresholds(scores, labels)?;
+    let mut precisions = Vec::new();
+    let mut recalls = Vec::new();
+    let mut thresholds = Vec::new();
+    for (threshold, true_pos, predicted_pos) in counts {
+        precisions.push(true_pos as f32 / predicted_pos as f32);
+        recalls.push(true_pos as f32 / total_pos.max(1) as f32);
+        thresholds.push(threshold);
     }
 
     Ok((precisions, recalls, thresholds))
