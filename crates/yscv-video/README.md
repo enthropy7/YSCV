@@ -15,7 +15,7 @@ while let Some(frame) = reader.next_frame()? {
 
 | Feature | Details |
 |---------|---------|
-| **H.264 decode** | 8-bit software decoding with CAVLC, CABAC, I/P/B slices, 4x4/8x8 DCT and weighted prediction |
+| **H.264 decode** | 8-bit software I/P/B decoding and reference-tested 10-bit intra decoding |
 | **HEVC decode** | Reference-tested software decoding for Main and Main 10 IDRs and selected P/B pictures |
 | **AV1 decode** | Experimental software reconstruction and NVDEC on supported NVIDIA devices |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
@@ -38,6 +38,11 @@ come from the first numbered video track, with AAC metadata available separately
 returning a frame. When both Linux backends are enabled, it prefers an initialized
 NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
 the MP4 sample entry.
+
+Software H.264 High 10 supports progressive 4:2:0 intra pictures with flat
+scaling lists, equal Cb and Cr QP offsets, and independent slices. The decoder
+uses the source precision for prediction, transforms and deblocking and provides
+RGB8 and RGB16. CABAC supports 4×4 and 8×8 transforms. CAVLC uses 4×4 transforms.
 
 Software HEVC has pixel parity tests for 4:2:0 Main and Main 10 IDRs with one
 independent slice, 16×16 through 64×64 CTUs, split coding and transform trees,

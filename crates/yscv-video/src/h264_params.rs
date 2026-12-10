@@ -87,6 +87,10 @@ impl Sps {
 
 /// Parses an SPS NAL unit (without the NAL header byte).
 pub fn parse_sps(nal_data: &[u8]) -> Result<Sps, VideoError> {
+    parse_sps_with_transform_bypass(nal_data).map(|(sps, _)| sps)
+}
+
+pub(crate) fn parse_sps_with_transform_bypass(nal_data: &[u8]) -> Result<(Sps, bool), VideoError> {
     if nal_data.is_empty() {
         return Err(VideoError::Truncated { what: "H.264 SPS" });
     }
@@ -105,6 +109,7 @@ pub fn parse_sps(nal_data: &[u8]) -> Result<Sps, VideoError> {
     let mut scaling_list_4x4 = [[16i32; 16]; 6];
     let mut scaling_list_8x8 = [[16i32; 64]; 6];
     let mut bit_depth_chroma = 8u32;
+    let mut transform_bypass = false;
 
     // High profile extensions
     if profile_idc == 100
@@ -137,7 +142,7 @@ pub fn parse_sps(nal_data: &[u8]) -> Result<Sps, VideoError> {
         }
         bit_depth_luma = bit_depth_luma_minus8 + 8;
         bit_depth_chroma = bit_depth_chroma_minus8 + 8;
-        let _qpprime_y_zero_transform_bypass = r.read_bit()?;
+        transform_bypass = r.read_bit()? != 0;
         let seq_scaling_matrix_present = r.read_bit()?;
         if seq_scaling_matrix_present == 1 {
             let count = if chroma_format_idc != 3 { 8 } else { 12 };
@@ -220,30 +225,33 @@ pub fn parse_sps(nal_data: &[u8]) -> Result<Sps, VideoError> {
         frame_crop_bottom = r.read_ue()?;
     }
 
-    Ok(Sps {
-        profile_idc,
-        level_idc,
-        sps_id,
-        chroma_format_idc,
-        bit_depth_luma,
-        bit_depth_chroma,
-        log2_max_frame_num,
-        pic_order_cnt_type,
-        log2_max_pic_order_cnt_lsb,
-        delta_pic_order_always_zero,
-        max_num_ref_frames,
-        pic_width_in_mbs,
-        pic_height_in_map_units,
-        frame_mbs_only_flag,
-        mb_adaptive_frame_field_flag,
-        direct_8x8_inference,
-        frame_crop_left,
-        frame_crop_right,
-        frame_crop_top,
-        frame_crop_bottom,
-        scaling_list_4x4,
-        scaling_list_8x8,
-    })
+    Ok((
+        Sps {
+            profile_idc,
+            level_idc,
+            sps_id,
+            chroma_format_idc,
+            bit_depth_luma,
+            bit_depth_chroma,
+            log2_max_frame_num,
+            pic_order_cnt_type,
+            log2_max_pic_order_cnt_lsb,
+            delta_pic_order_always_zero,
+            max_num_ref_frames,
+            pic_width_in_mbs,
+            pic_height_in_map_units,
+            frame_mbs_only_flag,
+            mb_adaptive_frame_field_flag,
+            direct_8x8_inference,
+            frame_crop_left,
+            frame_crop_right,
+            frame_crop_top,
+            frame_crop_bottom,
+            scaling_list_4x4,
+            scaling_list_8x8,
+        },
+        transform_bypass,
+    ))
 }
 
 /// Parse a scaling list from the bitstream and return it.

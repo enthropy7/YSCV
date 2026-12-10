@@ -319,6 +319,14 @@ impl<'a> CabacDecoder<'a> {
         b
     }
 
+    pub(crate) fn read_pcm_data(&mut self, len: usize) -> Option<&'a [u8]> {
+        let start = self.offset;
+        let end = start.checked_add(len)?;
+        let data = self.data.get(start..end)?;
+        self.offset = end;
+        Some(data)
+    }
+
     /// Re-initialises the arithmetic engine after the I_PCM sample data
     /// (spec 9.3.1.2), resuming from the current byte-aligned position.
     pub fn reinit_after_pcm(&mut self) {

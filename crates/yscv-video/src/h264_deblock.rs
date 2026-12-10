@@ -4,6 +4,7 @@
 //! macroblock and 4x4 sub-block boundaries. Implements boundary strength
 //! computation and adaptive edge filtering per the H.264/AVC specification.
 
+use super::h264_decoder::{H264Sample, MbCtx};
 use crate::h264_motion::MotionVector;
 
 // ---------------------------------------------------------------------------
@@ -645,8 +646,8 @@ fn chroma_qp(qp_av: i32, offset: i32) -> i32 {
 /// Filters one 4-sample luma edge segment in-place (clause 8.7.2.3 / 8.7.2.4).
 /// `across` steps from q0 to p0; `along` steps between the four sample pairs.
 #[allow(clippy::too_many_arguments)]
-fn filter_luma_segment(
-    plane: &mut [u8],
+fn filter_luma_segment<S: H264Sample>(
+    plane: &mut [S],
     q0_base: usize,
     across: usize,
     along: usize,
@@ -665,47 +666,47 @@ fn filter_luma_segment(
         if q0i + 2 * across >= plane.len() {
             break;
         }
-        let p0 = plane[p0i] as i32;
-        let q0 = plane[q0i] as i32;
-        let p1 = plane[q0i - 2 * across] as i32;
-        let q1 = plane[q0i + across] as i32;
+        let p0 = plane[p0i].into();
+        let q0 = plane[q0i].into();
+        let p1 = plane[q0i - 2 * across].into();
+        let q1 = plane[q0i + across].into();
         if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
             continue;
         }
-        let p2 = plane[q0i - 3 * across] as i32;
-        let q2 = plane[q0i + 2 * across] as i32;
+        let p2 = plane[q0i - 3 * across].into();
+        let q2 = plane[q0i + 2 * across].into();
         let ap = (p2 - p0).abs() < beta;
         let aq = (q2 - q0).abs() < beta;
         if bs == 4 {
             if ap && (p0 - q0).abs() < alpha_q {
-                let p3 = plane[q0i - 4 * across] as i32;
-                plane[p0i] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-                plane[q0i - 2 * across] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
-                plane[q0i - 3 * across] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+                let p3 = plane[q0i - 4 * across].into();
+                plane[p0i] = S::clip((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+                plane[q0i - 2 * across] = S::clip((p2 + p1 + p0 + q0 + 2) >> 2);
+                plane[q0i - 3 * across] = S::clip((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
             } else {
-                plane[p0i] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+                plane[p0i] = S::clip((2 * p1 + p0 + q1 + 2) >> 2);
             }
             if aq && (p0 - q0).abs() < alpha_q {
-                let q3 = plane[q0i + 3 * across] as i32;
-                plane[q0i] = ((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3) as u8;
-                plane[q0i + across] = ((q2 + q1 + q0 + p0 + 2) >> 2) as u8;
-                plane[q0i + 2 * across] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+                let q3 = plane[q0i + 3 * across].into();
+                plane[q0i] = S::clip((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3);
+                plane[q0i + across] = S::clip((q2 + q1 + q0 + p0 + 2) >> 2);
+                plane[q0i + 2 * across] = S::clip((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
             } else {
-                plane[q0i] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+                plane[q0i] = S::clip((2 * q1 + q0 + p1 + 2) >> 2);
             }
         } else {
             let tc = tc0 + i32::from(ap) + i32::from(aq);
             let delta = (((q0 - p0) * 4 + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-            plane[p0i] = (p0 + delta).clamp(0, 255) as u8;
-            plane[q0i] = (q0 - delta).clamp(0, 255) as u8;
+            plane[p0i] = S::clip(p0 + delta);
+            plane[q0i] = S::clip(q0 - delta);
             let avg = (p0 + q0 + 1) >> 1;
             if ap {
                 let dp = ((p2 + avg - 2 * p1) >> 1).clamp(-tc0, tc0);
-                plane[q0i - 2 * across] = (p1 + dp).clamp(0, 255) as u8;
+                plane[q0i - 2 * across] = S::clip(p1 + dp);
             }
             if aq {
                 let dq = ((q2 + avg - 2 * q1) >> 1).clamp(-tc0, tc0);
-                plane[q0i + across] = (q1 + dq).clamp(0, 255) as u8;
+                plane[q0i + across] = S::clip(q1 + dq);
             }
         }
     }
@@ -2520,8 +2521,8 @@ fn filter_chroma_edge_v8(
 /// Filters one chroma edge sample pair in-place (clause 8.7.2.3/8.7.2.4 chroma:
 /// only p0/q0 change; bS==4 uses the two-tap average).
 #[allow(clippy::too_many_arguments)]
-fn filter_chroma_sample(
-    plane: &mut [u8],
+fn filter_chroma_sample<S: H264Sample>(
+    plane: &mut [S],
     q0i: usize,
     across: usize,
     bs: u8,
@@ -2532,21 +2533,21 @@ fn filter_chroma_sample(
     if bs == 0 || q0i < 2 * across || q0i + across >= plane.len() {
         return;
     }
-    let p0 = plane[q0i - across] as i32;
-    let q0 = plane[q0i] as i32;
-    let p1 = plane[q0i - 2 * across] as i32;
-    let q1 = plane[q0i + across] as i32;
+    let p0 = plane[q0i - across].into();
+    let q0 = plane[q0i].into();
+    let p1 = plane[q0i - 2 * across].into();
+    let q1 = plane[q0i + across].into();
     if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
         return;
     }
     if bs == 4 {
-        plane[q0i - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
-        plane[q0i] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+        plane[q0i - across] = S::clip((2 * p1 + p0 + q1 + 2) >> 2);
+        plane[q0i] = S::clip((2 * q1 + q0 + p1 + 2) >> 2);
     } else {
         let tc = tc0 + 1;
         let delta = (((q0 - p0) * 4 + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-        plane[q0i - across] = (p0 + delta).clamp(0, 255) as u8;
-        plane[q0i] = (q0 - delta).clamp(0, 255) as u8;
+        plane[q0i - across] = S::clip(p0 + delta);
+        plane[q0i] = S::clip(q0 - delta);
     }
 }
 
@@ -2732,6 +2733,94 @@ pub fn deblock_mb_row(
                 ];
                 let q0 = (mby * 8 + ce * 4) * stride_c + mbx * 8;
                 filter_chroma_edge_h8(u, v, q0, stride_c, &bs_h[ce * 2], a, b, &tc0e);
+            }
+        }
+    }
+}
+
+pub(crate) struct High10MbFilter {
+    pub(crate) qp: i32,
+    pub(crate) slice_first_mb: usize,
+    pub(crate) disable_idc: u32,
+    pub(crate) alpha_offset: i32,
+    pub(crate) beta_offset: i32,
+}
+
+pub(crate) fn deblock_high10_intra(
+    planes: &mut [Vec<u16>; 3],
+    ctx: &MbCtx,
+    filters: &[High10MbFilter],
+) {
+    let width = ctx.mb_w * 16;
+    for (index, filter) in filters.iter().enumerate() {
+        if filter.disable_idc == 1 {
+            continue;
+        }
+        let (mbx, mby) = (index % ctx.mb_w, index / ctx.mb_w);
+        for vertical in [true, false] {
+            let neighbor = if vertical { mbx > 0 } else { mby > 0 };
+            let neighbor = neighbor.then(|| index - if vertical { 1 } else { ctx.mb_w });
+            for (component, plane) in planes.iter_mut().enumerate() {
+                let chroma = component != 0;
+                let stride = width >> usize::from(chroma);
+                let mb_size = if chroma { 8 } else { 16 };
+                let (across, along) = if vertical { (1, stride) } else { (stride, 1) };
+                let base = mby * mb_size * stride + mbx * mb_size;
+                let map_qp = |qp: i32| {
+                    let shifted = qp + ctx.chroma_qp_index_offset;
+                    if !chroma {
+                        qp
+                    } else if shifted < 0 {
+                        shifted.max(-12)
+                    } else {
+                        chroma_qp(shifted, 0)
+                    }
+                };
+                let q = map_qp(filter.qp);
+                for edge in (0..mb_size).step_by(if !chroma && ctx.mb_tr8x8[index] { 8 } else { 4 })
+                {
+                    let (qp, strength) = if edge == 0 {
+                        let Some(p) = neighbor else { continue };
+                        if filter.disable_idc == 2 && p < filter.slice_first_mb {
+                            continue;
+                        }
+                        ((q + map_qp(filters[p].qp) + 1) >> 1, 4)
+                    } else {
+                        (q, 3)
+                    };
+                    let index_a = (qp + filter.alpha_offset).clamp(0, 51) as u8;
+                    let index_b = (qp + filter.beta_offset).clamp(0, 51) as u8;
+                    let alpha = derive_alpha(index_a) << 2;
+                    let beta = derive_beta(index_b) << 2;
+                    let tc0 = derive_tc0(index_a, strength.min(3)) << 2;
+                    let start = base + edge * across;
+                    if chroma {
+                        for i in 0..8 {
+                            filter_chroma_sample(
+                                plane,
+                                start + i * along,
+                                across,
+                                strength,
+                                alpha,
+                                beta,
+                                tc0,
+                            );
+                        }
+                    } else {
+                        for i in (0..16).step_by(4) {
+                            filter_luma_segment(
+                                plane,
+                                start + i * along,
+                                across,
+                                along,
+                                strength,
+                                alpha,
+                                beta,
+                                tc0,
+                            );
+                        }
+                    }
+                }
             }
         }
     }

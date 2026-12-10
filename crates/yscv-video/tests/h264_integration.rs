@@ -17,6 +17,52 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[test]
+fn software_h264_high10_intra_matches_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+    // libx264 testsrc2 at 5 fps. The CABAC clip has three slices per frame;
+    // the CAVLC clip uses QP 50 and 4x4 transforms. Both use deblocking.
+    let cases = [
+        (
+            "high10_i_cabac_slices_176x142.mp4",
+            [
+                (0xe30c70a2d6faf3f2, 0x460ebae727748259),
+                (0x38b23650922397b5, 0x960aa294d3e3b1d7),
+                (0xc744a5610e78c969, 0xbe8377dd0b338ce8),
+                (0xc565b114a9135c5c, 0x36d7c4c836c60b79),
+            ],
+        ),
+        (
+            "high10_i_cavlc_qp50_176x142.mp4",
+            [
+                (0xd123b8b4ab24f2c1, 0x09bebe189ffc278f4),
+                (0x59098af4125a8b31, 0x65610f9f60d6e8db),
+                (0xd7bee4e28cbb92bc, 0xd7660fe0bb3eb569),
+                (0x3e8a02a6a01aea2d, 0x4c234f635e732508),
+            ],
+        ),
+    ];
+    let hash = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    for (name, expected) in cases {
+        let mut reader = Mp4VideoReader::open(&fixture(name))?;
+        for (index, (rgb8, rgb16)) in expected.into_iter().enumerate() {
+            let frame = reader.next_frame()?.ok_or("missing High 10 frame")?;
+            assert_eq!((frame.width, frame.height, frame.bit_depth), (176, 142, 10));
+            assert_eq!(frame.timestamp_us, index as u64 * 200_000);
+            assert!(frame.keyframe);
+            let narrow = frame.rgb8_data.into_iter().fold(0xcbf29ce484222325, hash);
+            let wide = frame
+                .rgb16_data
+                .ok_or("missing RGB16 samples")?
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .fold(0xcbf29ce484222325, hash);
+            assert_eq!((narrow, wide), (rgb8, rgb16), "{name} frame {index}");
+        }
+        assert!(reader.next_frame()?.is_none());
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "vaapi", not(feature = "nvdec")))]
 #[test]
 #[ignore = "requires a VA-API render node with H.264 High support"]

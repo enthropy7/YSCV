@@ -248,6 +248,20 @@ pub fn dequant_4x4(coeffs: &mut [i32; 16], qp: i32) {
     dequant_4x4_scalar(coeffs, scale, shift);
 }
 
+pub(crate) fn dequant_4x4_at_depth(coeffs: &mut [i32; 16], qp: i32, bit_depth: u8) {
+    if bit_depth == 8 {
+        dequant_4x4(coeffs, qp);
+        return;
+    }
+    let qp = qp.clamp(0, 51 + 6 * (i32::from(bit_depth) - 8));
+    let scale = &DEQUANT_SCALE[(qp % 6) as usize];
+    let limit = i64::from(MAX_COEFF) << (bit_depth - 8);
+    for (coefficient, &factor) in coeffs.iter_mut().zip(scale) {
+        let value = (i64::from(*coefficient) * i64::from(factor)) << (qp / 6);
+        *coefficient = value.clamp(-limit, limit) as i32;
+    }
+}
+
 fn dequant_4x4_scalar(coeffs: &mut [i32; 16], scale: &[i32; 16], shift: u32) {
     for (c, &s) in coeffs.iter_mut().zip(scale) {
         *c = (c.wrapping_mul(s) << shift).clamp(-MAX_COEFF, MAX_COEFF);
@@ -463,7 +477,12 @@ const DEQUANT_SCALE_8X8: [[i32; 64]; 6] = [
 /// conforming 8-bit stream produces; the product is formed in `i64`, so any
 /// `i32` level is safe.
 pub fn dequant_8x8(coeffs: &mut [i32; 64], qp: i32) {
-    let qp = qp.clamp(0, 51);
+    dequant_8x8_at_depth(coeffs, qp, 8);
+}
+
+pub(crate) fn dequant_8x8_at_depth(coeffs: &mut [i32; 64], qp: i32, bit_depth: u8) {
+    let qp = qp.clamp(0, 51 + 6 * (i32::from(bit_depth) - 8));
+    let limit = i64::from(MAX_COEFF) << (bit_depth - 8);
     let shift = (qp / 6) as u32;
     let scale = &DEQUANT_SCALE_8X8[(qp % 6) as usize];
     for i in 0..64 {
@@ -472,7 +491,7 @@ pub fn dequant_8x8(coeffs: &mut [i32; 64], qp: i32) {
         // yields the same value the inverse transform expects.
         let qmul = (16i64 * scale[i] as i64) << shift;
         let d = (coeffs[i] as i64 * qmul + 32) >> 6;
-        coeffs[i] = d.clamp(-MAX_COEFF as i64, MAX_COEFF as i64) as i32;
+        coeffs[i] = d.clamp(-limit, limit) as i32;
     }
 }
 
