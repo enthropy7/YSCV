@@ -8,7 +8,8 @@ use super::hevc_cabac::{CabacDecoder, ContextModel};
 use super::hevc_decoder::{HevcPps, HevcPredMode, HevcSliceType, HevcSps, HevcTileRect};
 use super::hevc_filter::{SaoCtu, apply_picture_sao, deblock_picture};
 use super::hevc_inter::{
-    HevcMvField, HevcReferencePicture, MvFieldView, parse_inter_prediction_view,
+    HevcMv, HevcMvField, HevcReferencePicture, MvFieldView, interpolate_motion_block,
+    parse_inter_prediction_view,
 };
 use std::ops::{Index, IndexMut};
 
@@ -118,7 +119,8 @@ pub const CTX_COEFF_ABS_LEVEL_GREATER2: usize = 127;
 const CTX_INTRA_SPLIT_TRANSFORM_FLAG: usize = 133;
 const CTX_CU_QP_DELTA_ABS: usize = 136;
 /// Total number of CABAC context models for syntax parsing.
-pub const NUM_CABAC_CONTEXTS: usize = 149;
+pub const NUM_CABAC_CONTEXTS: usize = 150;
+const CTX_MVD_GREATER1: usize = 149;
 const CTX_MERGE_FLAG: usize = 138;
 const CTX_FIRST_MERGE_INDEX: usize = 139;
 const CTX_INTER_PRED_IDC: usize = 140;
@@ -177,7 +179,7 @@ const INIT_VALUES_I_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     154, 154,
     // merge_flag, merge_idx (unused in I slices)
     154, 154,
-    154, 154, 154, 154, 154, 154, 154, 154, 154,
+    154, 154, 154, 154, 154, 154, 154, 154, 154, 154,
 ];
 
 #[rustfmt::skip]
@@ -204,7 +206,7 @@ const INIT_VALUES_P_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     // transform split, CU QP delta and merge flags
     124, 138, 94, 154, 154, 110, 122,
     // inter_pred_idc, ref_idx, abs_mvd_greater0, mvp_flag and rqt_root_cbf
-    95, 79, 63, 31, 31, 153, 140, 168, 79,
+    95, 79, 63, 31, 31, 153, 140, 168, 79, 198,
 ];
 
 #[rustfmt::skip]
@@ -231,7 +233,7 @@ const INIT_VALUES_B_SLICE: [u8; NUM_CABAC_CONTEXTS] = [
     // transform split, CU QP delta and merge flags
     224, 167, 122, 154, 154, 154, 137,
     // inter_pred_idc, ref_idx, abs_mvd_greater0, mvp_flag and rqt_root_cbf
-    95, 79, 63, 31, 31, 153, 169, 168, 79,
+    95, 79, 63, 31, 31, 153, 169, 168, 79, 198,
 ];
 
 // ---------------------------------------------------------------------------
@@ -672,14 +674,10 @@ pub(crate) struct HevcInterSlice<'a> {
     pub(crate) active_refs: [u8; 2],
     pub(crate) mvd_l1_zero: bool,
     pub(crate) merge_region_log2: u8,
+    pub(crate) poc: i32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InterDirection {
-    List0,
-    List1,
-    Bi,
-}
+type InterMotion = [Option<HevcMv>; 2];
 
 /// Decode one independent slice in tile scan order.
 pub(crate) fn decode_base_ctus<'a>(
@@ -720,18 +718,10 @@ pub(crate) fn decode_base_ctus<'a>(
         ctu_log2,
         tile: TileBounds::full(width, height),
         inter,
-        directions: vec![None; if inter.is_some() { pixels / 16 } else { 0 }],
-        direction: InterDirection::List0,
+        motion_field: vec![[None; 2]; if inter.is_some() { pixels / 16 } else { 0 }],
+        motion: [None; 2],
         luma_coded: vec![
             false;
-            if inter.is_some() && deblock_offsets.is_some() {
-                pixels / 16
-            } else {
-                0
-            }
-        ],
-        prediction_edges: vec![
-            0;
             if inter.is_some() && deblock_offsets.is_some() {
                 pixels / 16
             } else {
@@ -878,10 +868,9 @@ struct BasePicture<'a> {
     ctu_log2: u8,
     tile: TileBounds,
     inter: Option<HevcInterSlice<'a>>,
-    directions: Vec<Option<InterDirection>>,
-    direction: InterDirection,
+    motion_field: Vec<InterMotion>,
+    motion: InterMotion,
     luma_coded: Vec<bool>,
-    prediction_edges: Vec<u8>,
     skip_blocks: Vec<bool>,
     transform_edges: Vec<u8>,
     qp_group_log2: u8,
@@ -988,16 +977,16 @@ impl<'a> BasePicture<'a> {
                     {
                         return None;
                     }
-                    self.direction = self.first_merge_direction(x, y, size, prediction);
+                    self.motion = self.first_merge_motion(x, y, size, prediction);
                 } else {
-                    self.direction = self.read_zero_motion(depth, prediction)?;
+                    self.motion = self.read_motion((x, y), size, depth, prediction)?;
                     has_residual = self
                         .cabac
                         .cabac
                         .decode_decision(&mut self.cabac.contexts[CTX_ROOT_CBF]);
                 }
-                for row in self.directions[block..].chunks_mut(stride).take(size / 4) {
-                    row[..size / 4].fill(Some(self.direction));
+                for row in self.motion_field[block..].chunks_mut(stride).take(size / 4) {
+                    row[..size / 4].fill(self.motion);
                 }
             }
         }
@@ -1006,24 +995,8 @@ impl<'a> BasePicture<'a> {
                 row[..size / 4].fill(true);
             }
         }
-        if !self.prediction_edges.is_empty() {
-            let across_tile = self.pps.loop_filter_across_tiles_enabled;
-            if y > self.tile.row_start || across_tile {
-                for block in &mut self.prediction_edges[block..block + size / 4] {
-                    *block |= 2;
-                }
-            }
-            if x > self.tile.col_start || across_tile {
-                for block in self.prediction_edges[block..]
-                    .iter_mut()
-                    .step_by(stride)
-                    .take(size / 4)
-                {
-                    *block |= 1;
-                }
-            }
-        }
         if !intra && (skip || !has_residual) {
+            self.mark_transform_edges(x, y, log2_size);
             self.reconstruct(0, (x, y), log2_size, None, false, 0)?;
             for component in 1..=2 {
                 self.reconstruct(component, (x / 2, y / 2), log2_size - 1, None, false, 0)?;
@@ -1093,27 +1066,31 @@ impl<'a> BasePicture<'a> {
             .is_some_and(|picture| picture.poc == inter.list0.poc);
         for (index, flags) in self.transform_edges.iter_mut().enumerate() {
             let tu = *flags;
-            let edges = tu | self.prediction_edges[index];
             *flags = 0;
-            let current = self.directions[index];
+            let current = self.motion_field[index];
             for (shift, offset, inside) in [
                 (0, 1, !index.is_multiple_of(width)),
                 (1, width, index >= width),
             ] {
-                if edges & (1 << shift) == 0 || !inside {
+                if tu & (1 << shift) == 0 || !inside {
                     continue;
                 }
                 let prev_index = index - offset;
-                let previous = self.directions[prev_index];
-                let strength = if current.is_none() || previous.is_none() {
+                let previous = self.motion_field[prev_index];
+                let strength = if current == [None; 2] || previous == [None; 2] {
                     2
                 } else {
-                    let residual = tu & (1 << shift) != 0
-                        && (self.luma_coded[index] || self.luma_coded[prev_index]);
-                    let same_motion = current == previous
+                    let residual = self.luma_coded[index] || self.luma_coded[prev_index];
+                    let close = |a: Option<HevcMv>, b: Option<HevcMv>| match (a, b) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.x.abs_diff(b.x) < 4 && a.y.abs_diff(b.y) < 4,
+                        _ => false,
+                    };
+                    let same_motion = (close(current[0], previous[0])
+                        && close(current[1], previous[1]))
                         || (same_refs
-                            && current != Some(InterDirection::Bi)
-                            && previous != Some(InterDirection::Bi));
+                            && close(current[0], previous[1])
+                            && close(current[1], previous[0]));
                     u8::from(residual || !same_motion)
                 };
                 *flags |= strength << (2 * shift);
@@ -1121,18 +1098,29 @@ impl<'a> BasePicture<'a> {
         }
     }
 
-    fn first_merge_direction(
+    fn motion_at(&self, x: isize, y: isize) -> Option<InterMotion> {
+        if x < self.tile.col_start as isize
+            || x >= self.tile.col_end as isize
+            || y < self.tile.row_start as isize
+            || y >= self.tile.row_end as isize
+        {
+            return None;
+        }
+        let stride = self.sps.pic_width as usize / 4;
+        let motion = self.motion_field[y as usize / 4 * stride + x as usize / 4];
+        (motion != [None; 2]).then_some(motion)
+    }
+
+    fn first_merge_motion(
         &self,
         x: usize,
         y: usize,
         size: usize,
-        prediction: HevcInterSlice<'_>,
-    ) -> InterDirection {
-        let stride = self.sps.pic_width as usize / 4;
-        let region = prediction.merge_region_log2;
+        inter: HevcInterSlice<'_>,
+    ) -> InterMotion {
+        let region = inter.merge_region_log2;
         let (x, y, size) = (x as isize, y as isize, size as isize);
-        // A1, B1, B0, A0, B2. With zero vectors and the first reference in
-        // each list, the spatial candidates differ only in prediction direction.
+        // A1, B1, B0, A0, B2.
         let neighbors = [
             (x - 1, y + size - 1),
             (x + size - 1, y - 1),
@@ -1141,76 +1129,137 @@ impl<'a> BasePicture<'a> {
             (x - 1, y - 1),
         ];
         for (nx, ny) in neighbors {
-            if nx >= self.tile.col_start as isize
-                && nx < self.tile.col_end as isize
-                && ny >= self.tile.row_start as isize
-                && ny < self.tile.row_end as isize
-                && (x >> region, y >> region) != (nx >> region, ny >> region)
-                && let Some(direction) = self.directions[ny as usize / 4 * stride + nx as usize / 4]
+            if (x >> region, y >> region) != (nx >> region, ny >> region)
+                && let Some(motion) = self.motion_at(nx, ny)
             {
-                return direction;
+                return motion;
             }
         }
-        if prediction.list1.is_some() {
-            InterDirection::Bi
-        } else {
-            InterDirection::List0
-        }
+        [
+            Some(HevcMv::default()),
+            inter.list1.map(|_| HevcMv::default()),
+        ]
     }
 
-    fn read_zero_motion(
+    fn read_motion(
         &mut self,
+        position: (usize, usize),
+        size: usize,
         depth: u8,
-        prediction: HevcInterSlice<'_>,
-    ) -> Option<InterDirection> {
+        inter: HevcInterSlice<'_>,
+    ) -> Option<InterMotion> {
         let state = &mut self.cabac;
-        let direction = if prediction.list1.is_none() {
-            InterDirection::List0
+        let (active, bi) = if inter.list1.is_none() {
+            ([true, false], false)
         } else if state
             .cabac
             .decode_decision(&mut state.contexts[CTX_INTER_PRED_IDC + usize::from(depth)])
         {
-            InterDirection::Bi
-        } else if state
-            .cabac
-            .decode_decision(&mut state.contexts[CTX_INTER_PRED_IDC + 4])
-        {
-            InterDirection::List1
+            ([true, true], true)
         } else {
-            InterDirection::List0
+            let list1 = state
+                .cabac
+                .decode_decision(&mut state.contexts[CTX_INTER_PRED_IDC + 4]);
+            ([!list1, list1], false)
         };
-        let active = [
-            !matches!(direction, InterDirection::List1),
-            !matches!(direction, InterDirection::List0),
-        ];
+        let mut motion = [None; 2];
         for (list, enabled) in active.into_iter().enumerate() {
             if !enabled {
                 continue;
             }
-            if prediction.active_refs[list] > 1
+            let state = &mut self.cabac;
+            if inter.active_refs[list] > 1
                 && state
                     .cabac
                     .decode_decision(&mut state.contexts[CTX_FIRST_REF_INDEX])
             {
                 return None;
             }
-            let infer_zero =
-                list == 1 && matches!(direction, InterDirection::Bi) && prediction.mvd_l1_zero;
-            if !infer_zero
-                && (state
+            let difference = if list == 1 && bi && inter.mvd_l1_zero {
+                HevcMv::default()
+            } else {
+                read_motion_difference(state)?
+            };
+            let index = usize::from(
+                state
                     .cabac
-                    .decode_decision(&mut state.contexts[CTX_MVD_GREATER0])
-                    || state
-                        .cabac
-                        .decode_decision(&mut state.contexts[CTX_MVD_GREATER0]))
-            {
-                return None;
-            }
-            state
-                .cabac
-                .decode_decision(&mut state.contexts[CTX_MVP_FLAG]);
+                    .decode_decision(&mut state.contexts[CTX_MVP_FLAG]),
+            );
+            let predictor = self.motion_predictors(position, size, list, inter)[index];
+            motion[list] = Some(HevcMv {
+                x: predictor.x.wrapping_add(difference.x),
+                y: predictor.y.wrapping_add(difference.y),
+            });
         }
-        Some(direction)
+        Some(motion)
+    }
+
+    fn motion_predictors(
+        &self,
+        (x, y): (usize, usize),
+        size: usize,
+        list: usize,
+        inter: HevcInterSlice<'_>,
+    ) -> [HevcMv; 2] {
+        let (x, y, size) = (x as isize, y as isize, size as isize);
+        let left = [
+            self.motion_at(x - 1, y + size),
+            self.motion_at(x - 1, y + size - 1),
+        ];
+        let above = [
+            self.motion_at(x + size, y - 1),
+            self.motion_at(x + size - 1, y - 1),
+            self.motion_at(x - 1, y - 1),
+        ];
+        let refs = [
+            inter.list0.poc,
+            inter.list1.map_or(inter.list0.poc, |picture| picture.poc),
+        ];
+        let from = |neighbors: &[Option<InterMotion>], scale: bool| {
+            neighbors.iter().flatten().find_map(|motion| {
+                [list, 1 - list].into_iter().find_map(|candidate| {
+                    let vector = motion[candidate]?;
+                    if refs[candidate] == refs[list] {
+                        Some(vector)
+                    } else if scale {
+                        let td = (i64::from(inter.poc) - i64::from(refs[candidate]))
+                            .clamp(-128, 127) as i32;
+                        let tb =
+                            (i64::from(inter.poc) - i64::from(refs[list])).clamp(-128, 127) as i32;
+                        if td == 0 {
+                            return None;
+                        }
+                        let tx = (16384 + (td.abs() >> 1)) / td;
+                        let factor = ((tb * tx + 32) >> 6).clamp(-4096, 4095);
+                        let adjust = |sample: i16| {
+                            let value = factor * i32::from(sample);
+                            (value.signum() * ((value.abs() + 127) >> 8)).clamp(-32768, 32767)
+                                as i16
+                        };
+                        Some(HevcMv {
+                            x: adjust(vector.x),
+                            y: adjust(vector.y),
+                        })
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+        let above_match = from(&above, false);
+        let (a, b) = if left.iter().any(Option::is_some) {
+            (
+                from(&left, false).or_else(|| from(&left, true)),
+                above_match,
+            )
+        } else {
+            (above_match, from(&above, true))
+        };
+        match (a, b) {
+            (Some(a), Some(b)) if a != b => [a, b],
+            (Some(a), _) | (_, Some(a)) => [a, HevcMv::default()],
+            _ => [HevcMv::default(); 2],
+        }
     }
 
     fn transform_tree(
@@ -1277,26 +1326,7 @@ impl<'a> BasePicture<'a> {
                 row[..size].fill(true);
             }
         }
-        if !self.transform_edges.is_empty() {
-            let size = 1 << (log2_size - 2);
-            let start = y / 4 * stride + x / 4;
-            // In an intra picture every marked edge already has strength 2.
-            let (left, top) = if self.inter.is_some() { (1, 2) } else { (2, 8) };
-            if y > self.tile.row_start || self.pps.loop_filter_across_tiles_enabled {
-                for block in &mut self.transform_edges[start..start + size] {
-                    *block |= top;
-                }
-            }
-            if x > self.tile.col_start || self.pps.loop_filter_across_tiles_enabled {
-                for block in self.transform_edges[start..]
-                    .iter_mut()
-                    .step_by(stride)
-                    .take(size)
-                {
-                    *block |= left;
-                }
-            }
-        }
+        self.mark_transform_edges(x, y, log2_size);
         let mode = chroma_mode.map(|_| self.modes[y / 4 * stride + x / 4]);
         self.reconstruct(
             0,
@@ -1329,6 +1359,30 @@ impl<'a> BasePicture<'a> {
             }
         }
         Some(())
+    }
+
+    fn mark_transform_edges(&mut self, x: usize, y: usize, log2_size: u8) {
+        let stride = self.sps.pic_width as usize / 4;
+        if !self.transform_edges.is_empty() {
+            let size = 1 << (log2_size - 2);
+            let start = y / 4 * stride + x / 4;
+            // In an intra picture every marked edge already has strength 2.
+            let (left, top) = if self.inter.is_some() { (1, 2) } else { (2, 8) };
+            if y > self.tile.row_start || self.pps.loop_filter_across_tiles_enabled {
+                for block in &mut self.transform_edges[start..start + size] {
+                    *block |= top;
+                }
+            }
+            if x > self.tile.col_start || self.pps.loop_filter_across_tiles_enabled {
+                for block in self.transform_edges[start..]
+                    .iter_mut()
+                    .step_by(stride)
+                    .take(size)
+                {
+                    *block |= left;
+                }
+            }
+        }
     }
 
     fn reconstruct(
@@ -1395,26 +1449,36 @@ impl<'a> BasePicture<'a> {
                     _ => &reference.cr,
                 }
             };
-            let (first, second) = match self.direction {
-                InterDirection::List0 => (component_plane(inter.list0), None),
-                InterDirection::List1 => (component_plane(inter.list1?), None),
-                InterDirection::Bi => (
-                    component_plane(inter.list0),
-                    inter.list1.map(component_plane),
-                ),
-            };
+            let references = [Some(inter.list0), inter.list1];
+            let mut prediction = [0; 4096];
+            let mut count_refs = 0;
+            for (reference, motion) in references.into_iter().zip(self.motion) {
+                let Some(motion) = motion else {
+                    continue;
+                };
+                let reference = component_plane(reference?);
+                interpolate_motion_block(
+                    reference,
+                    stride,
+                    (x, y),
+                    size,
+                    motion,
+                    luma,
+                    depth,
+                    &mut prediction[..count],
+                );
+                count_refs += 1;
+            }
+            let shift = 14 - depth + count_refs - 1;
+            let rounding = 1 << (shift - 1);
+            let max_value = (1 << depth) - 1;
             for row in 0..size {
                 let start = (y + row) * stride + x;
                 for col in 0..size {
-                    let value = residual.get(row * size + col).copied().unwrap_or(0);
-                    let i = start + col;
-                    let pred = i32::from(first[i]);
-                    let pred = if let Some(second) = second {
-                        (pred + i32::from(second[i]) + 1) >> 1
-                    } else {
-                        pred
-                    };
-                    plane[i] = (pred + value).clamp(0, (1 << depth) - 1) as u16;
+                    let index = row * size + col;
+                    let value = residual.get(index).copied().unwrap_or(0);
+                    let pred = ((prediction[index] + rounding) >> shift).clamp(0, max_value);
+                    plane[start + col] = (pred + value).clamp(0, max_value) as u16;
                 }
             }
             return Some(());
@@ -1448,6 +1512,37 @@ impl<'a> BasePicture<'a> {
         }
         Some(())
     }
+}
+
+fn read_motion_difference(state: &mut HevcSliceCabacState<'_>) -> Option<HevcMv> {
+    let greater0 = [(); 2].map(|()| {
+        state
+            .cabac
+            .decode_decision(&mut state.contexts[CTX_MVD_GREATER0])
+    });
+    let greater1 = greater0.map(|coded| {
+        coded
+            && state
+                .cabac
+                .decode_decision(&mut state.contexts[CTX_MVD_GREATER1])
+    });
+    let mut mvd = [0; 2];
+    for component in 0..2 {
+        if greater0[component] {
+            let magnitude = if greater1[component] {
+                state.cabac.decode_eg(1).checked_add(2)?
+            } else {
+                1
+            };
+            let negative = state.cabac.decode_bypass();
+            let magnitude = i32::try_from(magnitude).ok()?;
+            mvd[component] = i16::try_from(if negative { -magnitude } else { magnitude }).ok()?;
+        }
+    }
+    Some(HevcMv {
+        x: mvd[0],
+        y: mvd[1],
+    })
 }
 
 fn read_cu_qp_delta(state: &mut HevcSliceCabacState<'_>, qp_offset: i32) -> Option<i32> {

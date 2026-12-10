@@ -2190,6 +2190,7 @@ impl HevcDecoder {
                 active_refs: active,
                 mvd_l1_zero,
                 merge_region_log2,
+                poc,
             })
         } else {
             None

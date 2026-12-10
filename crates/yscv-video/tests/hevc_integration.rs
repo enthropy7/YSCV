@@ -118,13 +118,15 @@ fn software_hevc_idrs_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn software_hevc_zero_motion_gops_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
+fn software_hevc_inter_gops_match_ffmpeg() -> Result<(), Box<dyn std::error::Error>> {
     // libx265 at QP 16, predicated on zero motion with temporal MVP, weights,
     // and subpel search disabled. The gradient and both chroma planes change
     // each frame. The Main 10 clip contains five B pictures.
     let cases = [
         (
             "main_p_zero_motion_128x96.mp4",
+            128,
+            96,
             8,
             [
                 0x098768244e992bd6,
@@ -140,6 +142,8 @@ fn software_hevc_zero_motion_gops_match_ffmpeg() -> Result<(), Box<dyn std::erro
         ),
         (
             "main10_pb_zero_motion_128x96.mp4",
+            128,
+            96,
             10,
             [
                 0xfe07abee060e89db,
@@ -153,15 +157,51 @@ fn software_hevc_zero_motion_gops_match_ffmpeg() -> Result<(), Box<dyn std::erro
                 0x848096979a255877,
             ],
         ),
+        // testsrc2 with fractional motion, deblocking, and SAO.
+        (
+            "main_p_motion_160x96.mp4",
+            160,
+            96,
+            8,
+            [
+                0x9fde494460a99a0a,
+                0xe3b9cef6f31432ae,
+                0xe6d85cff03feba1f,
+                0x2bda157fcd82bb20,
+                0x0efa3aaac34ddd1d,
+                0xeb8c3f54bcb2db1f,
+                0xe14432ca7528521f,
+                0xb007d74b79ac549c,
+                0xfeab53f1164ab26b,
+            ],
+        ),
+        // Luma and chroma gradients changing at different rates, with B pictures.
+        (
+            "main_pb_motion_128x96.mp4",
+            128,
+            96,
+            8,
+            [
+                0xfa5d0312b2fefe28,
+                0x1628542bca9c7a4e,
+                0x4fc56cf1b466a416,
+                0xf53117a0655ec109,
+                0x1a8edd7c9b72d03a,
+                0x2b87f31465b4ed56,
+                0x8d019198893c25c7,
+                0x5b7678896f442f1c,
+                0x466a0d1758ac69b6,
+            ],
+        ),
     ];
-    for (name, bit_depth, digests) in cases {
+    for (name, width, height, bit_depth, digests) in cases {
         let mut reader = Mp4VideoReader::open(&fixture(name))?;
         for (index, digest) in digests.into_iter().enumerate() {
             let frame = reader.next_frame()?.ok_or("missing HEVC frame")?;
             assert_eq!(frame.timestamp_us, index as u64 * 200_000);
             assert_eq!(
                 (frame.width, frame.height, frame.bit_depth),
-                (128, 96, bit_depth)
+                (width, height, bit_depth)
             );
             assert_eq!(frame.keyframe, index == 0);
             assert_eq!(rgb_digest(&frame.rgb8_data), digest, "{name} frame {index}");

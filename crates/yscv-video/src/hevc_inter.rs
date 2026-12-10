@@ -304,6 +304,105 @@ const HEVC_LUMA_FILTER: [[i16; 8]; 4] = [
     [0, 1, -5, 17, 58, -10, 4, -1],   // Three-quarter pel
 ];
 
+/// Add one reference prediction at the internal 14-bit precision.
+pub(crate) fn interpolate_motion_block(
+    plane: &[u16],
+    stride: usize,
+    (x, y): (usize, usize),
+    size: usize,
+    motion: HevcMv,
+    luma: bool,
+    bit_depth: u8,
+    output: &mut [i32],
+) {
+    let bits = if luma { 2 } else { 3 };
+    let mask = (1 << bits) - 1;
+    let fx = (motion.x & mask) as usize;
+    let fy = (motion.y & mask) as usize;
+    let x = x as i32 + (i32::from(motion.x) >> bits);
+    let y = y as i32 + (i32::from(motion.y) >> bits);
+    let width = stride as i32;
+    let height = (plane.len() / stride) as i32;
+    let sample = |x: i32, y: i32| {
+        i32::from(plane[y.clamp(0, height - 1) as usize * stride + x.clamp(0, width - 1) as usize])
+    };
+    if fx == 0 && fy == 0 {
+        let shift = 14 - bit_depth;
+        if x >= 0 && y >= 0 && x + size as i32 <= width && y + size as i32 <= height {
+            let start = y as usize * stride + x as usize;
+            for (dst, src) in output
+                .chunks_exact_mut(size)
+                .zip(plane[start..].chunks(stride))
+            {
+                for (value, &sample) in dst.iter_mut().zip(src) {
+                    *value += i32::from(sample) << shift;
+                }
+            }
+        } else {
+            for (row, dst) in output.chunks_exact_mut(size).enumerate() {
+                let sy = y + row as i32;
+                for (col, value) in dst.iter_mut().enumerate() {
+                    *value += sample(x + col as i32, sy) << shift;
+                }
+            }
+        }
+        return;
+    }
+    let (horizontal, vertical): (&[i16], &[i16]) = if luma {
+        (&HEVC_LUMA_FILTER[fx], &HEVC_LUMA_FILTER[fy])
+    } else {
+        (
+            &super::hevc_filter::HEVC_CHROMA_FILTER[fx],
+            &super::hevc_filter::HEVC_CHROMA_FILTER[fy],
+        )
+    };
+    let shift = bit_depth - 8;
+    let radius = (horizontal.len() / 2 - 1) as i32;
+    if fx == 0 || fy == 0 {
+        for (row, dst) in output.chunks_exact_mut(size).enumerate() {
+            let sy = y + row as i32;
+            for (col, value) in dst.iter_mut().enumerate() {
+                let sx = x + col as i32;
+                let sum = if fx == 0 {
+                    motion_filter_sum(vertical, radius, |delta| sample(sx, sy + delta))
+                } else {
+                    motion_filter_sum(horizontal, radius, |delta| sample(sx + delta, sy))
+                };
+                *value += sum >> shift;
+            }
+        }
+        return;
+    }
+    let mut intermediate = [0; 64 * (64 + 7)];
+    let intermediate = &mut intermediate[..size * (size + vertical.len() - 1)];
+    for (row, dst) in intermediate.chunks_exact_mut(size).enumerate() {
+        let sy = y + row as i32 - radius;
+        for (col, value) in dst.iter_mut().enumerate() {
+            *value = motion_filter_sum(horizontal, radius, |delta| {
+                sample(x + col as i32 + delta, sy)
+            }) >> shift;
+        }
+    }
+    for (row, dst) in output.chunks_exact_mut(size).enumerate() {
+        for (col, value) in dst.iter_mut().enumerate() {
+            let sum: i32 = vertical
+                .iter()
+                .enumerate()
+                .map(|(k, &weight)| i32::from(weight) * intermediate[(row + k) * size + col])
+                .sum();
+            *value += sum >> 6;
+        }
+    }
+}
+
+fn motion_filter_sum(weights: &[i16], radius: i32, sample: impl Fn(i32) -> i32) -> i32 {
+    weights
+        .iter()
+        .enumerate()
+        .map(|(i, &weight)| i32::from(weight) * sample(i as i32 - radius))
+        .sum()
+}
+
 // ---------------------------------------------------------------------------
 // Motion compensation
 // ---------------------------------------------------------------------------
