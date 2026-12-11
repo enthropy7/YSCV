@@ -129,6 +129,15 @@ fn bench_relu_mode(c: &mut Criterion) {
             black_box(out);
         });
     });
+    group.bench_function("relu_640x480x3_sequential", |b| {
+        b.iter(|| {
+            let out = yscv_kernels::relu_with_config(
+                black_box(&input),
+                ParallelElementwiseConfig::disabled(),
+            );
+            black_box(out);
+        });
+    });
     group.bench_function("relu_640x480x3_threaded_2", |b| {
         b.iter(|| {
             let out = threaded_backend.relu(black_box(&input));
