@@ -564,6 +564,7 @@ Metal, wgpu, benches, CI scripts), with defaults and parsing rules, is
   through the pinned yscv thread pool instead of Rayon. This is useful for
   single-op CPU benches and lowers the softmax parallel threshold for the
   low-overhead pool; the default remains Rayon unless this env var is set.
+  Standalone ReLU uses its explicitly supplied Rayon pool when one is provided.
 - `YSCV_POOL_SPIN_US=<N>` — keep yscv-pool workers in a short idle spin before
   parking. Default is `0`, which is tuned for normal inference graphs. For
   tight standalone single-op microbench loops with `YSCV_POOL=yscv`, values

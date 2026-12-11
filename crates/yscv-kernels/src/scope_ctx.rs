@@ -134,6 +134,17 @@ pub(crate) fn par_chunks_mut_dispatch<F>(data: &mut [f32], chunk_size: usize, f:
 where
     F: Fn(usize, &mut [f32]) + Send + Sync,
 {
+    par_chunks_mut_dispatch_with_pool(data, chunk_size, None, f);
+}
+
+pub(crate) fn par_chunks_mut_dispatch_with_pool<F>(
+    data: &mut [f32],
+    chunk_size: usize,
+    thread_pool: Option<&rayon::ThreadPool>,
+    f: F,
+) where
+    F: Fn(usize, &mut [f32]) + Send + Sync,
+{
     if chunk_size == 0 || data.is_empty() {
         return;
     }
@@ -191,10 +202,9 @@ where
             s.par_chunks_mut_dyn(data, chunk_size, &f);
             return;
         }
-        // Fallback: rayon's global pool. Preserved for standalone uses
-        // (benches, kernel unit tests) where no runner has installed
-        // a scope.
-        if let Some(pool) = standalone_yscv_pool() {
+        if thread_pool.is_none()
+            && let Some(pool) = standalone_yscv_pool()
+        {
             if scope_seq_fastpath_enabled() && pool.num_threads() <= 1 {
                 run_seq(data);
                 return;
@@ -203,13 +213,20 @@ where
             return;
         }
         use rayon::prelude::*;
-        if scope_seq_fastpath_enabled() && rayon::current_num_threads() <= 1 {
-            run_seq(data);
-            return;
+        let mut run_rayon = || {
+            if scope_seq_fastpath_enabled() && rayon::current_num_threads() <= 1 {
+                run_seq(data);
+            } else {
+                data.par_chunks_mut(chunk_size)
+                    .enumerate()
+                    .for_each(|(i, c)| f(i, c));
+            }
+        };
+        if let Some(pool) = thread_pool {
+            pool.install(run_rayon);
+        } else {
+            run_rayon();
         }
-        data.par_chunks_mut(chunk_size)
-            .enumerate()
-            .for_each(|(i, c)| f(i, c));
     });
 }
 
@@ -242,6 +259,22 @@ fn scope_seq_fastpath_enabled() -> bool {
 mod tests {
     use super::*;
     use yscv_threadpool::YscvPool;
+
+    #[test]
+    fn chunk_dispatch_uses_explicit_pool_outside_a_scope() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("build two-thread pool");
+        let mut data = [0.0; 8];
+
+        par_chunks_mut_dispatch_with_pool(&mut data, 4, Some(&pool), |index, chunk| {
+            assert!(pool.current_thread_index().is_some());
+            chunk.fill(index as f32 + 1.0);
+        });
+
+        assert_eq!(data, [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0]);
+    }
 
     #[test]
     fn with_scope_is_none_when_uninstalled() {
