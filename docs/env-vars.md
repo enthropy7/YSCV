@@ -60,7 +60,7 @@ not appear.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `YSCV_POOL=rayon\|yscv` | `rayon` | **Exact value.** `yscv` routes `par_chunks_mut_dispatch` kernels through the pinned yscv pool instead of rayon, and lowers the softmax parallel threshold. Useful for single-op benches. |
+| `YSCV_POOL=rayon\|yscv` | `rayon` | **Exact value.** `yscv` routes standalone parallel kernels through the pinned yscv pool and lowers the softmax parallel threshold. Standalone ReLU uses its explicitly supplied Rayon pool when one is provided. Useful for single-op benches. |
 | `YSCV_POOL_AFFINITY=none\|big\|physical` | `physical` | **Exact value.** Worker pinning policy for the yscv pool. `physical` = one worker per physical core, SMT sibling left free for the submitter. `big` = P-cores / big cores only, falling back to `physical` on symmetric CPUs. Any unrecognised value means `physical`. |
 | `YSCV_POOL_SPIN_US=<N>` | `0` | Idle spin (µs) before a yscv-pool worker parks. `~200` can remove park/unpark overhead in tight single-op microbench loops; higher values regress normal inference graphs. |
 | `YSCV_POOL_SLEEPY_ROUNDS=<N>` | `32` | Steal rounds a yscv-pool worker makes in the "sleepy" state before sleeping. Raise for coarse workloads whose dispatches land further apart than the current window. |

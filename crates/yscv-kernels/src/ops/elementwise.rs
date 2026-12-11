@@ -71,9 +71,10 @@ pub fn relu_out_with_config_and_pool(
     let output_data = output.data_mut();
     if should_parallelize_len(len, config.min_parallel_elements, thread_pool) {
         let chunk_elements = parallel_chunk_elements_for_threads(len, thread_pool);
-        super::super::scope_ctx::par_chunks_mut_dispatch(
+        super::super::scope_ctx::par_chunks_mut_dispatch_with_pool(
             output_data,
             chunk_elements,
+            thread_pool,
             |chunk_idx, out_chunk| {
                 let start = chunk_idx * chunk_elements;
                 let end = start + out_chunk.len();
@@ -116,9 +117,10 @@ pub fn relu_with_config_and_pool(
     let mut output = unsafe { AlignedVec::<f32>::uninitialized(len) };
     if should_parallelize_len(len, config.min_parallel_elements, thread_pool) {
         let chunk_elements = parallel_chunk_elements_for_threads(len, thread_pool);
-        super::super::scope_ctx::par_chunks_mut_dispatch(
+        super::super::scope_ctx::par_chunks_mut_dispatch_with_pool(
             output.as_mut_slice(),
             chunk_elements,
+            thread_pool,
             |chunk_idx, out_chunk| {
                 let start = chunk_idx * chunk_elements;
                 let end = start + out_chunk.len();

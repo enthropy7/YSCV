@@ -429,3 +429,7 @@ memory access, COM-style vtable dispatch.
 170+ tests under `--features rknn`, 139 under `--features gpu`, 139 under
 `--features metal-backend`, 165+ default. Criterion benchmarks for matmul,
 conv, relu, sigmoid, pool, and KAN vs a parameter-matched MLP (`benches/kan.rs`).
+The two-thread ReLU benchmark dispatches through the `ThreadedCpuBackend`'s
+dedicated Rayon pool. The sequential ReLU case disables parallel dispatch
+for the same input. An installed inference scope takes precedence when
+running ReLU inside that scope.
