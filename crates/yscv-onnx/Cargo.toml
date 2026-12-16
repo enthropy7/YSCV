@@ -1,6 +1,6 @@
 [package]
 name = "yscv-onnx"
-description = "ONNX runtime with 128+ operators, quantization, and graph optimization"
+description = "ONNX inference with graph optimization, quantization and optional hardware backends"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

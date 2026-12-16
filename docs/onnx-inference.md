@@ -1,203 +1,126 @@
-# ONNX Inference Guide
+# ONNX inference
 
-How to run ONNX models with yscv — CPU, Metal per-op, and MPSGraph.
+Start with the CPU path to establish a reference for your model. You can
+[run a complete example without downloading weights](../crates/yscv-onnx/README.md#run-a-model-from-memory)
+or [create a Rust application](getting-started.md).
 
-## Quick Start (CPU)
+## Inspect the model
 
-```rust
-use std::collections::HashMap;
-use yscv_onnx::{OnnxLoader, run_onnx_model};
-use yscv_tensor::Tensor;
+From a repository checkout, pass a local ONNX export to the inspector.
 
-let executable = OnnxLoader::load("model.onnx").build()?;
-let input_name = executable.input_names()[0].clone();
-
-let input = Tensor::zeros(vec![1, 3, 640, 640])?;
-let mut inputs = HashMap::new();
-inputs.insert(input_name, input);
-
-let outputs = run_onnx_model(&executable, inputs)?;
+```sh
+cargo run --locked -p yscv-llm-bench --bin inspect -- model.onnx
+cargo run --locked -p yscv-llm-bench --bin inspect -- model.onnx output0
 ```
 
-CPU inference is fully optimized by default:
-- **Explicit compilation**: `OnnxLoader::build()` lowers the canonical source graph through IR, runs the optimizer by default, then constructs the execution plan and prepacked weights. Use `.optimization_level(OptimizationLevel::Disabled)` to skip IR passes and QConv scale retargeting while retaining plan-level fusion and kernel selection. `YSCV_ONNX_OPTIMIZE_OFF=1` applies only when no explicit level is selected. Use `.decode()` instead when inspecting, mutating, or exporting standard ONNX source.
-- **Multi-threaded**: All ops above 262K elements use rayon parallelism automatically
-- **SIMD**: NEON (aarch64), AVX (x86_64), SSE (x86) — runtime detected, no flags needed
-- **BLAS**: Accelerate (macOS) or OpenBLAS (Linux) for matmul and standard conv
+The first command lists input names, output names and graph counts.
+The optional second argument selects a node or output name and prints its
+immediate inputs. The inspector reads the source graph before optimization.
+Confirm the expected shapes, normalization and channel order with the exporter.
 
-When building a source model modified by `quantize_weights_int4`, select `OptimizationLevel::Disabled` to preserve its DequantizeLinear nodes and quantized initializers. An optimized build may constant-fold all-constant dequantization back into f32 weights.
+## Build once and reuse the runner
 
-No special configuration required. Just build with `--release`.
-
-For kernel-level details (fused Conv paths, asm vs intrinsics, and CPU
-A/B env toggles), see [`onnx-cpu-kernels.md`](onnx-cpu-kernels.md).
-
-## Metal GPU (macOS)
-
-Build with the `metal-backend` feature:
-```bash
-cargo run --release --features metal-backend
-```
-
-### MPSGraph (recommended — fastest)
-
-MPSGraph compiles the entire ONNX model into an optimized GPU execution plan and runs it as a single dispatch. The plan is triple-buffered by default — each `submit` lands in a different slot, so CPU can marshal frame N+1 while the GPU finishes frame N.
-
-Zero-allocation hot path: `MPSGraphTensorData` objects and their NSArray wrappers are built once at compile time, output buffers are pre-allocated f16 `StorageModeShared`, and the final `f16→f32` widening happens on the CPU via aarch64 `vcvt_f32_f16`.
-
-#### Synchronous API
+Use `yscv` as shown in [the root README](../README.md#run-inference-in-your-application).
+This example assumes a single image input named `images` with dimensions
+`[batch, channels, height, width]`. It checks the interface using zeros.
+For meaningful predictions, replace the input with preprocessed data.
 
 ```rust
-use yscv_onnx::{
-    compile_mpsgraph_plan, run_mpsgraph_plan,
-    OnnxLoader,
-};
-use yscv_tensor::Tensor;
+use yscv::prelude::*;
 
-let executable = OnnxLoader::load("model.onnx").build()?;
-let input_name = "images";
-let input_tensor = Tensor::zeros(vec![1, 3, 640, 640])?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OnnxLoader::load("model.onnx").build()?;
+    println!("inputs {:?}", model.input_names());
+    println!("outputs {:?}", model.output_names());
 
-// Compile (one-time cost, ~10-80ms). `inputs` is a slice of
-// (name, tensor) pairs — one entry per ONNX graph input.
-let plan = compile_mpsgraph_plan(&executable, &[(input_name, &input_tensor)])?;
-
-// Run — each input as a named raw f32 slice. Order doesn't matter;
-// lookup is by name. Outputs come back as a HashMap.
-let input_data = vec![0.5f32; 1 * 3 * 640 * 640];
-let outputs = run_mpsgraph_plan(&plan, &[(input_name, input_data.as_slice())])?;
-for (name, tensor) in &outputs {
-    println!("{}: {:?}", name, tensor.shape());
+    let runner = OnnxRunner::new(&model)?;
+    let input = Tensor::zeros(vec![1, 3, 640, 640])?;
+    for _ in 0..2 {
+        let outputs = runner.run(&[("images", &input)])?;
+        for name in model.output_names() {
+            let tensor = outputs.get(name).ok_or("missing model output")?;
+            println!("{name} {:?}", tensor.shape());
+        }
+    }
+    Ok(())
 }
 ```
 
-#### Pipelined (async) API — 3–5× higher throughput
-
-For sustained high-throughput (batch inference, video processing), keep multiple frames in flight:
-
-```rust
-use std::collections::VecDeque;
-use yscv_onnx::{submit_mpsgraph_plan, wait_mpsgraph_plan, InferenceHandle};
-
-// Prime the pipeline — 2 to 4 frames is usually the sweet spot.
-let mut in_flight: VecDeque<InferenceHandle> = VecDeque::new();
-let pipeline_depth = 3;
-for _ in 0..pipeline_depth {
-    in_flight.push_back(submit_mpsgraph_plan(&plan, &feeds)?);
-}
-
-// Steady state: submit a new frame and collect the oldest one.
-for _ in 0..remaining_frames {
-    let oldest = in_flight.pop_front().unwrap();
-    let outputs = wait_mpsgraph_plan(&plan, oldest)?;  // GPU is ≥ depth frames back
-    process(outputs);
-    in_flight.push_back(submit_mpsgraph_plan(&plan, &feeds)?);
-}
-
-// Drain the last in-flight frames.
-while let Some(h) = in_flight.pop_front() {
-    let outputs = wait_mpsgraph_plan(&plan, h)?;
-    process(outputs);
-}
-```
-
-Pipeline depth is set by the `YSCV_MPS_PIPELINE` env var (default `3`, clamped to `1..=8`). The plan allocates that many independent input/output buffer sets; `submit` picks the next one round-robin and only blocks if the caller has more outstanding handles than the pipeline depth (built-in back-pressure — no silent buffer aliasing).
-
-`InferenceHandle` is `#[must_use]`: drop one without calling `wait_mpsgraph_plan` and the next `submit` to that slot will transparently block waiting for the GPU before reusing its buffers.
-
-MPSGraph supports: Conv (including depthwise), Relu, Sigmoid, Exp, Identity, Constant, Add/Sub/Mul/Div, MaxPool, AvgPool, GlobalAvgPool, BatchNorm, Concat, Reshape, Flatten, Transpose, Softmax, Resize, MatMul, Split, Slice, Squeeze, Unsqueeze, Expand.
-
-### Metal Per-Op (fallback)
-
-Per-op Metal compiles the ONNX graph into a sequence of `MetalOp`s dispatched via Metal command buffers. Use this when MPSGraph doesn't support all ops in your model (e.g., dynamic reshape chains in attention blocks).
+`OnnxRunner` borrows its `OnnxExecutable`. Keep the executable alive for
+the runner's lifetime. Each `run` borrows named tensors for that call and
+returns owned tensors keyed by output name. Iterate `output_names()` when
+order matters. For multiple inputs, pass all the pairs in one slice.
 
 ```rust
-use yscv_onnx::{OnnxLoader, compile_metal_plan, run_metal_plan};
-use yscv_tensor::Tensor;
-
-let executable = OnnxLoader::load("model.onnx").build()?;
-let input_tensor = Tensor::zeros(vec![1, 3, 640, 640])?;
-
-// Compile: builds fused Metal command buffer
-let plan = compile_metal_plan(&executable, "images", &input_tensor)?;
-println!("Compiled: {} ops", plan.ops_count());
-
-// Run: input as raw f32 slice
-let input_data = vec![0.5f32; 1 * 3 * 640 * 640];
-let outputs = run_metal_plan(&plan, &input_data)?;
+let outputs = runner.run(&[("image", &image), ("mask", &mask)])?;
 ```
 
-Per-op Metal benefits:
-- Winograd F(4x4, 3x3) for 3x3 convolutions
-- MPS GEMM for 1x1 and large convolutions
-- f16 inter-op pipeline (halves memory bandwidth)
-- Fused Conv+Activation+Residual kernels
-- Supports all ONNX ops that the CPU runner supports
+## Choose the right API
 
-### Choosing a backend
+| Task | API | What to keep |
+|---|---|---|
+| Load a file or bytes | `OnnxLoader::load(path)` or `OnnxLoader::from_bytes(bytes)` | Call `build()` for execution |
+| Inspect or edit a graph | `decode()` | The source `OnnxModel` |
+| Execute an edited model | `OnnxLoader::from_model(&source).build()?` | Rebuild after further edits |
+| Use borrowed inputs | `runner.run(&[("x", &input)])` | The caller retains the input tensors |
+| Pass already prepared NHWC images | `runner.run_nhwc(&[("images", &image)], &["images"])` | The listed image tensors must already be NHWC |
+| Transfer owned inputs | `runner.run_owned(inputs)` | Takes `rustc_hash::FxHashMap<String, Tensor>` |
 
-| | MPSGraph (pipelined) | MPSGraph (sync) | Metal per-op | CPU |
-|---|---|---|---|---|
-| Speed | Fastest (0.37-3.5ms p50) | Fast (1.3-5ms) | Fast (22-47ms) | Baseline (33-124ms) |
-| Multi-input | ✅ | ✅ | ❌ (single input) | ✅ |
-| Op coverage | Most common ops | Most common ops | All ops | All ops |
-| Dynamic shapes | Static only | Static only | Static only | Dynamic |
-| Platform | macOS (Apple Silicon) | macOS (Apple Silicon) | macOS (Apple Silicon) | All |
-| Feature flag | `metal-backend` | `metal-backend` | `metal-backend` | none |
+`build()` produces an immutable snapshot. The optimized node list and
+prepacked weights can differ from the original ONNX graph. Export edits
+from the source model using `yscv_onnx::save_onnx_model_to_file`.
 
-Recommended approach: try pipelined MPSGraph first (for throughput) or sync MPSGraph (for single-shot latency); fall back to Metal per-op if compilation fails; fall back to CPU for non-macOS platforms.
+## Input and output checks
 
-## Benchmark Examples
+1. Match the names exactly. The example name `images` is model-specific.
+2. Confirm dtype, batch dimension, channel order, pixel range and layout.
+   Reshaping HWC data to CHW does not transpose the pixels.
+3. For YOLO, preserve the resize scale and padding to map boxes back to the
+   original image. See the [complete example](../examples/src/yolo_detect.rs).
+4. Compare output names, shapes and values against a reference on the same
+   input before applying postprocessing. Check finite values as well as tolerances.
 
-```bash
-# Full comparison: CPU vs Metal per-op vs MPSGraph (all models)
-cargo run --release --example bench_mpsgraph --features metal-backend
+## CPU threads
 
-# Specific model
-cargo run --release --example bench_mpsgraph --features metal-backend -- path/to/model.onnx 50
+| Constructor | Policy |
+|---|---|
+| `OnnxRunner::new(&model)` | Uses the ambient Rayon pool |
+| `OnnxRunner::with_threads(&model, 0)` | Selects performance cores when topology permits |
+| `OnnxRunner::with_threads(&model, 1)` | Sequential runner |
+| `OnnxRunner::with_threads(&model, n)` for `n >= 2` | Requests a thread count subject to the runtime's CPU and SMT limits |
 
-# wgpu YOLO benchmark
-cargo run --release --example bench_gpu --features gpu -- path/to/model.onnx
+When serving concurrent requests, measure total throughput and tail latency
+with the intended number of sessions. Separate model loading, first-run
+initialization and steady-state timing. See [CPU benchmarks](onnx-cpu-kernels.md#reproduction-commands).
+
+## Diagnose an optimization issue
+
+For a controlled comparison, build a second executable from the same
+source with IR optimizations disabled.
+
+```rust
+let source = OnnxLoader::load("model.onnx").decode()?;
+let normal = OnnxLoader::from_model(&source).build()?;
+let reference = OnnxLoader::from_model(&source)
+    .optimization_level(OptimizationLevel::Disabled)
+    .build()?;
 ```
 
-## Performance Reference (Apple M1 MacBook Air)
+Run the same inputs through both. Record the model export settings,
+input shapes, thread count and first divergent output. The
+[troubleshooting guide](troubleshooting.md#onnx-tensor-layout-mismatch)
+includes a YOLO11n layout issue and a command-line workaround.
 
-### YOLOv8n (8.7 GFLOP, 640x640 input)
+## Accelerators and coverage
 
-| Backend | Min | Speedup vs CPU |
-|---------|-----|---------------|
-| CPU | 31.7ms | — |
-| Metal per-op | 12.1ms | 2.6x |
-| **MPSGraph** | **3.5ms** | **9.1x** |
-| onnxruntime CPU | 100.8ms | 0.31x |
-| onnxruntime CoreML | 14.2ms | 2.2x |
+The [count of CPU dispatch arms](../context.md#metrics) does not imply
+complete support for every operator attribute, opset or backend. Validate
+each model on the intended device. Enabling a feature makes its API available.
+The application chooses which backend to call.
 
-### YOLO11n (6.5 GFLOP, 640x640 input)
-
-| Backend | Min | Speedup vs CPU |
-|---------|-----|---------------|
-| CPU | 34.3ms | — |
-| Metal per-op | 12.6ms | 2.7x |
-| **MPSGraph** | **5.0ms** | **6.9x** |
-| onnxruntime | FAIL | Opset 22 unsupported |
-
-### VballNetGrid (16.3 GFLOP, 432x768 input)
-
-| Backend | Min | Speedup vs CPU |
-|---------|-----|---------------|
-| CPU | 124.1ms | — |
-| Metal per-op | 47.3ms | 2.6x |
-| **MPSGraph** | **7.8ms** | **15.9x** |
-| onnxruntime CPU | 196.7ms | 0.63x |
-| onnxruntime CoreML CPU_ONLY | 8.6ms | 14.4x |
-
-## Supported ONNX Operations
-
-122 CPU operators (verified against the dispatch `match` arms in `crates/yscv-onnx/src/runner/dispatch.rs`), including Conv, ConvTranspose, MatMul, Gemm, BatchNormalization, LayerNormalization, InstanceNormalization, LpNormalization, all pooling variants (MaxPool, AveragePool, GlobalAveragePool), Relu, LeakyRelu, Sigmoid, Tanh, Gelu, Erf, HardSigmoid, Selu, Celu, ThresholdedRelu, Hardmax, Softplus, Softsign, HardSwish, Mish, Softmax, LogSoftmax, Resize, Upsample, Concat, Split, Reshape, Flatten, Transpose, Gather, GatherElements, GatherND, ScatterElements, ScatterND, Slice, Tile, Expand, Shape, Range, OneHot, NonZero, ConstantOfShape, Cast, Pad, Clip, Where, Identity, CumSum, ArgMax, ArgMin, TopK, DepthToSpace, SpaceToDepth, GridSample, RoiAlign, Compress, NonMaxSuppression, LRN, Mean, Sum, Min, Max, Mod, BitShift, IsNaN, IsInf, Sign, Round, sin/cos/tan/asin/acos/atan/sinh/cosh/asinh/acosh/atanh, Equal/Greater/Less/GreaterOrEqual/LessOrEqual, And/Or/Xor/Not, plus quantized variants (QuantizeLinear, DequantizeLinear, QLinearConv, QLinearMatMul, MatMulInteger, ConvInteger, DynamicQuantizeLinear), Einsum, ReduceMean/Sum/Max/Min/Prod/L1/L2, and the fused `Conv_Relu` / `BatchNormalization_Relu` patterns the graph optimizer emits. The Metal/MPSGraph plan compiler in `crates/yscv-onnx/src/runner/metal/record.rs` covers a smaller per-op subset (~17 distinct ops); models that fall outside the Metal subset transparently fall back to the CPU runner.
-
-## Troubleshooting
-
-- **Slow inference**: Ensure you build with `--release`. Debug builds are 10-50x slower.
-- **MPSGraph compilation fails**: Falls back to Metal per-op or CPU. Usually caused by unsupported ops like dynamic Shape→Gather→Reshape chains. Run with `RUST_LOG=debug` for details.
-- **Metal compilation fails**: Check that your model uses supported ops. Run with `METAL_DEBUG=1` for detailed op tracing.
-- **Numerical differences (Metal vs CPU)**: Expected — Metal uses f16 intermediates. Max diff < 0.05 is normal for most models.
+| Backend | Entry point |
+|---|---|
+| [wgpu](gpu-backend-guide.md) | `run_onnx_model_gpu`, or a reusable GPU plan |
+| [Apple MPSGraph](mpsgraph-guide.md) | `compile_mpsgraph_plan` and `run_mpsgraph_plan` |
+| [Apple Metal per-op](mpsgraph-guide.md#fallback-options) | `compile_metal_plan` and `run_metal_plan` |
+| [Rockchip RKNN](edge-deployment.md) | Prepare a compatible RKNN model and use the `yscv-kernels` API |

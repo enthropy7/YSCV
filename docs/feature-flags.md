@@ -9,12 +9,13 @@ the dedicated guides linked inline.
 
 ---
 
-## TL;DR — the map
+## Cargo features by crate
 
 | Crate | Features |
 |---|---|
 | `yscv-onnx` | `blas`, `gpu`, `metal-backend`, `rknn`, `profile` |
 | `yscv-kernels` | `blas`, `gpu`, `metal-backend`, `rknn`, `neon-v7` |
+| `yscv-imgproc` | `neon-v7` |
 | `yscv-detect` | `onnx` |
 | `yscv-video` | `native-camera`, `neon-v7`, `videotoolbox`, `vaapi`, `nvdec`, `media-foundation`, `hw-decode`, `rga`, `drm` |
 | `yscv-video-mpp` | `mpp` |
@@ -41,50 +42,29 @@ cargo test --workspace --features "gpu rknn native-camera"
 
 ---
 
-## Backend flags (pick what you're deploying on)
+## Backend features
 
 Enable the backend you intend to use and call its execution API.
 
 ### `blas` — BLAS-accelerated matmul
 
-The default matmul path is yscv's own hand-tuned SIMD/asm GEMM, with
-one platform exception:
+macOS links Accelerate automatically. On Linux and Windows, YSCV uses
+its own CPU kernels by default. To try OpenBLAS, install the library
+and enable `blas` on `yscv-onnx` or `yscv-kernels`.
 
-- **macOS** — `Accelerate.framework` is linked **unconditionally** (it
-  ships with the OS, zero setup — no feature flag involved). Its AMX
-  matrix accelerator is 3–13× faster than any NEON kernel on raw sgemm
-  and ~1.6–1.9× faster end-to-end on YOLOv8n/YOLO11n, so opting out
-  would only slow you down.
+- On Debian or Ubuntu, install `libopenblas-dev`. On Fedora, install `openblas-devel`.
+- On Windows, use `vcpkg install openblas:x64-windows` and set `VCPKG_ROOT`,
+  or set `OPENBLAS_PATH` to the directory containing the library.
 
-On Linux/Windows the `blas` feature (default OFF) opts in to OpenBLAS:
+```sh
+cargo build -p yscv-onnx --release
+cargo build -p yscv-onnx --release --features blas
+```
 
-- **Linux** — `libopenblas.so.0`. Install with
-  `sudo apt install libopenblas-dev` (Debian/Ubuntu) or
-  `sudo dnf install openblas-devel` (Fedora).
-- **Windows** — OpenBLAS via vcpkg. `vcpkg install openblas:x64-windows`
-  and set `OPENBLAS_PATH` or `VCPKG_ROOT` env.
-
-**Turn ON when**:
-
-- Transformer attention (`QKᵀ`, `AV` — big square-ish GEMM).
-- ResNet / ViT classification (FC 2048×1000 output).
-- LLM K/V projection, output head, any decoder step.
-- Graphs where one MatMul is tens of millions of FLOPs and there's no
-  adjacent fusion opportunity.
-- macOS anywhere — `Accelerate` + AMX is hard to beat and cheap to link.
-
-**Turn OFF when**:
-
-- Conv-heavy graphs (object detectors, Siamese trackers, U-Nets,
-  segmentation). Our blocked GEMM fuses Conv+Bias+Residual+Activation
-  in registers; BLAS can't — it writes GEMM output first, then a
-  separate pass adds bias/residual and applies activation.
-- You're on Linux / Windows with OpenBLAS 0.3.x and hit the
-  oversubscription wall — our non-BLAS path hands all work to rayon
-  and scales cleanly; OpenBLAS's internal threadpool fights rayon
-  even with `OPENBLAS_NUM_THREADS=1`.
-- You care about single-binary deployment and don't want to carry
-  `libopenblas` into a container image.
+Compare both builds with the same model, thread count and batch size.
+Large matrix products can benefit from BLAS. With small convolutions,
+fusion of bias and activation can matter more. Record both Rayon and
+OpenBLAS thread settings to identify oversubscription.
 
 Measured on the public Siamese tracker (Conv 85 %, DW 9 %, MatMul 5 %),
 Zen 4 6C/12T, 2026-04 arc state:
@@ -95,11 +75,8 @@ Zen 4 6C/12T, 2026-04 arc state:
 | yscv **with BLAS** | 13.00 ms | 8.75 ms |
 | ONNX Runtime 1.24 | 8.07 ms  | 1.74 ms |
 
-BLAS makes this workload **2.76× slower at 6T** because it breaks
-the fused-epilogue path (`row_gemm_set_parallel_fused`,
-`blocked_gemm` MR=4×24 / MR=12×32 with in-register residual+bias+
-activation) — all the R4 / R7 / R9 / A2 landings in the April arc
-only fire on the non-BLAS branch.
+These are historical results for one workload. See the
+[benchmark archive](performance-benchmarks.md) for other configurations.
 
 ### CPU dispatch inspection
 
@@ -151,8 +128,9 @@ Enable on Intel (Sapphire Rapids+) or AMD Zen 5 where ZMM is native.
 
 ### `YSCV_QUANT_FAST`
 
-`quantize_tracker --format qdq` defaults to `YSCV_QUANT_FAST=1` behavior:
-constant QDQ weight dequantizers are folded into fp32 initializers and QDQ
+This setting applies to the [tracker export benchmark](../apps/llm-bench/src/bin/quantize_tracker.rs).
+When run with `--format qdq`, the tool defaults to `YSCV_QUANT_FAST=1` behavior.
+Constant QDQ weight dequantizers are folded into fp32 initializers and QDQ
 pairs between Conv-like nodes are stripped. This keeps the exported tracker
 model runnable while restoring loader-time Conv layout normalisation and weight
 prepacking for yscv benchmarks. Regular, grouped, and depthwise Conv weights
@@ -171,64 +149,20 @@ Q/DQ boundary path while leaving standard `QLinearConv` / `QLinearMatMul`
 kernels enabled. This is a debug/measurement escape hatch, not a production
 tuning flag.
 
-On Transformer workloads the tradeoff inverts: one big sgemm per
-attention head is the bulk of the work, and an external BLAS
-(Accelerate, OpenBLAS) outperforms yscv's hand-tuned blocked GEMM there.
+### `metal-backend` on macOS
 
-```toml
-# Default CPU path
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
+Use the [Apple guide](mpsgraph-guide.md) for synchronous inference,
+pipelining and multiple inputs. Metal APIs are gated on both the feature
+and the target OS. Compile with named tensors and run MPSGraph with
+named f32 slices.
 
-# Alternative with OpenBLAS on Linux or Windows
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["blas"] }
-```
+### `gpu` for wgpu
 
-See [`performance-benchmarks.md`](performance-benchmarks.md) for the
-tracker-specific numbers. On small-channel depthwise/pointwise models
-like the tracker, the custom blocked-GEMM + streaming-fused Conv paths
-beat a generic BLAS call, so the non-BLAS build is often faster there.
-
-### `metal-backend` — Apple MPSGraph (macOS GPU, yscv's fastest backend on Apple Silicon)
-
-Enables `compile_mpsgraph_plan` / `run_mpsgraph_plan` / pipelined
-submit+wait API. Requires macOS 13+, best on Apple Silicon.
-
-**Full guide**: [`mpsgraph-guide.md`](mpsgraph-guide.md) — when to use,
-API, pipelining, troubleshooting, performance numbers.
-
-Quick example:
-```rust
-use yscv_onnx::{OnnxLoader, compile_mpsgraph_plan, run_mpsgraph_plan};
-let executable = OnnxLoader::load("model.onnx").build()?;
-let plan = compile_mpsgraph_plan(&executable, &[("images", &sample)])?;
-let outputs = run_mpsgraph_plan(&plan, &[("images", bytes)])?;
-```
-
-### `gpu` — wgpu cross-platform GPU (Linux / Windows / macOS)
-
-Vulkan / Metal / DX12 / OpenGL via `wgpu`. Works on AMD, NVIDIA, Intel,
-Apple, Adreno, Mali — single Rust binary.
-
-**Full guide**: [`gpu-backend-guide.md`](gpu-backend-guide.md) — platform
-selection, compiled plans, multi-GPU, NixOS LD setup, fp16/fp32
-toggle, troubleshooting.
-
-Quick example:
-```rust
-use yscv_onnx::{OnnxLoader, run_onnx_model_gpu};
-let executable = OnnxLoader::load("model.onnx").build()?;
-let outputs = run_onnx_model_gpu(&executable, inputs)?;
-```
-
-Runtime flags:
-- `YSCV_GPU_FP32=1` — disable opportunistic fp16 (`SHADER_F16`),
-  force every kernel + buffer through fp32. Output becomes 1-ULP
-  identical to the CPU runner; latency rises ~12-15 % on memory-bound
-  graphs. Use for accuracy A/B; ship default fp16.
-- `WGPU_BACKEND={vulkan|dx12|metal|gl}` — pin the backend (wgpu env;
-  default is "best-of"). Useful for forcing software fallback in CI.
-- `WGPU_ADAPTER_NAME=...` — pick a specific GPU when multiple are
-  visible.
+The [wgpu guide](gpu-backend-guide.md) shows one-shot inference, device
+and weight reuse, and compiled plans. `GpuBackend::new` requests a
+high-performance adapter. Set `YSCV_GPU_FP32=1` before initialization
+to disable automatic f16 selection when comparing against CPU results.
+Unset the variable to restore automatic selection.
 
 ### `rknn` — Rockchip NPU (edge deployment)
 
@@ -261,66 +195,53 @@ export LD_LIBRARY_PATH=/oem/usr/lib
 
 ## Camera capture — `native-camera`
 
-Native platform camera APIs for live capture. Wraps `nokhwa` crate
-which handles the three platforms uniformly.
+Enable this feature on `yscv-video`. On Linux, the V4L2 build uses
+bindgen, which needs libclang. Check device permissions and container
+access for the selected camera. macOS applications may need a camera
+usage description, and Windows applications need camera permission.
 
-Setup per platform:
-
-- **Linux** — V4L2 always available, no extra install. Permissions:
-  user must be in `video` group (`sudo usermod -aG video $USER`).
-- **macOS** — AVFoundation, works out of the box. On first access
-  macOS prompts for camera permission (`Info.plist` NSCameraUsageDescription
-  needed for app bundles; console apps typically prompt in Terminal).
-- **Windows** — MediaFoundation, works out of the box. UWP apps need
-  `Webcam` capability in the manifest.
-
-Setup in Cargo:
 ```toml
 yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["native-camera"] }
 ```
 
-Usage:
-```rust
-use yscv_video::{CameraConfig, V4l2Camera};  // Linux
+`CameraConfig::default()` selects device 0 at 640 × 480 and 30 frames
+per second. The camera must support the requested settings.
 
-let mut cam = V4l2Camera::open(CameraConfig {
-    device: "/dev/video0".into(),
-    width: 1280, height: 720,
-    fps: 60,
-    format: yscv_video::PixelFormat::Nv12,
-})?;
-loop {
-    let frame = cam.capture_frame()?;
-    // process frame…
+```rust
+use yscv_video::{CameraConfig, CameraFrameSource};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut camera = CameraFrameSource::open(CameraConfig::default())?;
+    if let Some(frame) = camera.next_rgb8_frame()? {
+        println!("{}x{}", frame.width(), frame.height());
+    }
+    Ok(())
 }
 ```
 
-**On Rockchip boards**: V4L2 works; for zero-copy to NPU use
-`VIDIOC_EXPBUF` to get a DMA-BUF fd, then `RknnBackend::wrap_fd` to
-bind it as an NPU input. Full recipe in [`edge-deployment.md`](edge-deployment.md).
-
----
+Without `native-camera`, `CameraFrameSource::open` returns
+`VideoError::CameraBackendDisabled` for a valid configuration.
 
 ## Hardware video decode — `videotoolbox` / `vaapi` / `nvdec` / `media-foundation`
 
-YSCV detects hardware availability at runtime. H.264 and HEVC have software
+Enable the feature for the platform. `hw-decode` is an empty Cargo feature
+and has no effect on backend selection. `HwVideoDecoder::new` checks the
+compiled backends at runtime. H.264 and HEVC have software
 fallbacks. Automatic AV1 decoding requires NVDEC. The explicit AV1 software
 path supports a subset of lossless key frames, including color and palettes.
 Unsupported frames return a decoding error.
 
 | Flag | Platform | Codecs |
 |---|---|---|
-| `videotoolbox` | macOS / iOS | H.264, HEVC, ProRes |
+| `videotoolbox` | macOS | H.264, HEVC |
 | `vaapi` | Linux | Progressive 4:2:0 H.264 Constrained Baseline/Main/High 8-bit and HEVC Main/Main 10 with explicit short-term references, weighted prediction, WPP, tiles and dependent segments |
 | `nvdec` | Linux / Windows + NVIDIA | H.264, HEVC, AV1 (Ampere+) |
 | `media-foundation` | Windows | H.264 and HEVC software fallback |
 
-Setup:
+For example, to request VA-API on Linux, use the following dependency.
+
 ```toml
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["videotoolbox"] }   # macOS
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["vaapi"] }          # Linux/Intel/AMD
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["nvdec"] }          # Linux/Windows NVIDIA
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["media-foundation"] }# Windows
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["vaapi"] }
 ```
 
 System deps per platform:
@@ -331,29 +252,36 @@ System deps per platform:
 - **NVIDIA NVDEC**: ships with the NVIDIA driver. `nvidia-smi` must work.
 - **Windows MediaFoundation**: built into Windows 10+.
 
-The hardware decoder selects an available backend:
+Check the selected decoder on the target machine. A successful H.264
+initialization may have selected the software fallback.
 
 ```rust
-use yscv_video::{VideoCodec, VideoDecoder, hw_decode::HwVideoDecoder};
+use yscv_video::{VideoCodec, hw_decode::HwVideoDecoder};
 
-let mut decoder = HwVideoDecoder::new(VideoCodec::H264)?;
-let frame = decoder.decode(packet, timestamp_us)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let decoder = HwVideoDecoder::new(VideoCodec::H264)?;
+    println!("{:?}", decoder.backend());
+    Ok(())
+}
 ```
 
-See [`video-pipeline.md`](video-pipeline.md) for container parsing
-(MP4/MKV), zero-copy decode, and performance numbers vs ffmpeg.
-
----
+See [video I/O](video-pipeline.md) for container and format limits.
 
 ## Miscellaneous flags
 
-### `neon-v7` — 32-bit ARM SIMD in `yscv-video`
+### `neon-v7` — 32-bit ARM SIMD
 
-Enabled by default. Requires nightly on 32-bit ARM for NEON intrinsics and
+Enabled by default in `yscv-video`, `yscv-imgproc` and `yscv-kernels`. Requires nightly on 32-bit ARM for NEON intrinsics and
 `target_feature`; execution still checks the cached runtime NEON capability.
 This includes the contiguous RGB8-to-BGRA8 surface conversion. AArch64 NEON
 and x86 SSSE3 do not require this feature; all paths have scalar fallbacks.
 Disable default features for stable 32-bit ARM builds without NEON.
+
+### `rga` — Rockchip raster acceleration
+
+Enable `rga` on `yscv-video` for the [RGA module](../crates/yscv-video/src/rga.rs).
+It loads `librga.so` at runtime for hardware image operations. Check
+library availability on the target board before using it.
 
 ### `drm` — Linux KMS display output (yscv-video)
 
@@ -382,8 +310,10 @@ yscv-video-mpp = { git = "https://github.com/enthropy7/YSCV", branch = "main", f
 
 ### `profile` — per-op ONNX profiling
 
-Instruments every op in the ONNX runner with wall-time measurement.
-Useful to find which op is a bottleneck.
+Enable `profile` for additional timing instrumentation in the wgpu and
+Metal runners. The CPU function `profile_onnx_model_cpu` is also available
+in the default build. It takes an executable and an owned map of input
+names to tensors.
 
 ```toml
 yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["profile"] }
@@ -400,8 +330,7 @@ use yscv_onnx::profile_onnx_model_cpu;
 profile_onnx_model_cpu(&executable, inputs)?;
 ```
 
-Overhead is small (~1% per op) but leave it off in production — the
-counters persist across runs.
+Keep profiling separate from your baseline latency measurements.
 
 Runtime knobs (no rebuild needed):
 

@@ -1,6 +1,7 @@
 # YSCV Cookbook
 
-Practical recipes for common tasks. Each recipe is self-contained — copy, paste, run.
+Run Cargo commands from a checkout of `main`. Rust fragments without a
+`main` function assume the imports and values described in their section.
 
 ## Table of Contents
 
@@ -77,8 +78,9 @@ cargo run --example image_processing -- photo.jpg ./output/
 use yscv_imgproc::{imread, imwrite, resize_bilinear, resize_nearest};
 
 let img = imread("photo.jpg")?;
-let small = resize_bilinear(&img, 320, 240)?;   // high quality
-let fast  = resize_nearest(&img, 320, 240)?;    // nearest-neighbour; fastest, lowest quality
+// Both functions take height before width for a 320 × 240 image.
+let small = resize_bilinear(&img, 240, 320)?;
+let fast = resize_nearest(&img, 240, 320)?;
 imwrite("small.png", &small)?;
 ```
 
@@ -97,7 +99,8 @@ let eroded = erode_3x3(&gray)?;
 
 ## ONNX Inference (CPU)
 
-Load any ONNX model and run inference on CPU. No GPU required. Supports 122 ONNX operators including opset 22.
+Use a model with a single input named `images`. For other signatures,
+see the [ONNX guide](onnx-inference.md).
 
 ```rust
 use yscv_onnx::{OnnxLoader, OnnxRunner};
@@ -126,173 +129,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-CPU performance vs competitors (YOLOv8n 640×640, Apple M1):
-
-| Runtime | YOLOv8n | YOLO11n | Opset 22 |
-|---------|---------|---------|----------|
-| **yscv** | **30.4ms** | **33.7ms** | Yes |
-| onnxruntime 1.19 | 37.4ms | 35.2ms* | No* |
-| tract 0.21 | 217.2ms (7× slower) | FAILED | No |
-
-\* onnxruntime requires manual opset downgrade (22→21) for YOLO11n; native opset 22 files fail. yscv handles opset 22 natively. tract fails on YOLO11n and is 7× slower on YOLOv8n.
-
----
-
 ## ONNX Inference (GPU / Metal)
 
-### Option A: wgpu backend (cross-platform)
+| Use case | Suggested path | Example |
+|---|---|---|
+| One prediction on a supported adapter | `run_onnx_model_gpu` | [One inference](gpu-backend-guide.md#one-inference) |
+| Several frames on the same GPU | Reuse the device, execution plan and weight cache | [Cached inference](gpu-backend-guide.md#reuse-a-device-and-weights) |
+| Single fixed-shape input with f16 | Compile and reuse a GPU plan | [Compiled plans](gpu-backend-guide.md#compiled-plans) |
+| Apple Silicon | Compile MPSGraph using sample tensors | [Synchronous and pipelined inference](mpsgraph-guide.md) |
 
-Works on any platform with Vulkan, Metal, or DX12.
-
-```toml
-# Cargo.toml
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
-yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
+```sh
+cargo run --release --features gpu --example bench_gpu -- model.onnx
+cargo run --release --features metal-backend --example bench_mpsgraph -- model.onnx 50
 ```
 
-```rust
-use yscv_kernels::GpuBackend;
-use yscv_onnx::{OnnxLoader, plan_gpu_execution,
-                 GpuWeightCache, run_onnx_model_gpu_cached};
-use yscv_tensor::Tensor;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let executable = OnnxLoader::load("model.onnx").build()?;
-    let gpu = GpuBackend::new()?;
-    println!("GPU: {}", gpu.adapter_name());
-
-    let plan = plan_gpu_execution(&executable);
-    let mut wc = GpuWeightCache::new();
-    let input = Tensor::from_vec(vec![1, 3, 640, 640], vec![0.5f32; 1*3*640*640])?;
-
-    // Warmup (populates weight cache)
-    let mut inputs = std::collections::HashMap::new();
-    inputs.insert("images".to_string(), input.clone());
-    let _ = run_onnx_model_gpu_cached(&gpu, &executable, inputs, &mut wc, Some(&plan));
-
-    // Timed run
-    let mut inputs = std::collections::HashMap::new();
-    inputs.insert("images".to_string(), input);
-    let start = std::time::Instant::now();
-    let outputs = run_onnx_model_gpu_cached(&gpu, &executable, inputs, &mut wc, Some(&plan))?;
-    println!("GPU inference: {:.1}ms", start.elapsed().as_secs_f64() * 1000.0);
-
-    for (name, t) in &outputs {
-        println!("{}: {:?}", name, t.shape());
-    }
-    Ok(())
-}
-```
-
-```bash
-cargo run --release --features gpu
-```
-
-### Option B: Metal MPSGraph (macOS only — yscv's fastest backend on Apple Silicon)
-
-MPSGraph compiles the entire ONNX model into a single GPU dispatch and runs it triple-buffered. For sustained inference, the pipelined API (`submit_mpsgraph_plan` + `wait_mpsgraph_plan`) lets CPU-side marshaling overlap GPU work — ~3–5× higher throughput than the sync path.
-
-> **Want the full story?** See [`mpsgraph-guide.md`](mpsgraph-guide.md)
-> — standalone guide with sync vs pipelined decision table, multi-input
-> models, full API reference, fallback strategy, and troubleshooting.
-> This cookbook section is the quick recipe; the guide is everything.
-
-```toml
-# Cargo.toml
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["metal-backend"] }
-yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["metal-backend"] }
-```
-
-**Single-shot latency (sync):**
-
-```rust
-use yscv_onnx::{
-    compile_mpsgraph_plan, run_mpsgraph_plan,
-    OnnxLoader,
-};
-use yscv_tensor::Tensor;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let executable = OnnxLoader::load("model.onnx").build()?;
-    let input_name = "images".to_string();
-    let input = Tensor::from_vec(vec![1, 3, 640, 640], vec![0.5f32; 1*3*640*640])?;
-
-    // Compile the graph once (10-80ms depending on model).
-    // Pipeline depth is controlled by YSCV_MPS_PIPELINE (default 3).
-    let plan = compile_mpsgraph_plan(&executable, &[(input_name.as_str(), &input)])?;
-
-    // Sync run — submit + wait in one call. Multi-input models pass
-    // multiple (name, &[f32]) pairs; lookup is by name.
-    let input_data = vec![0.5f32; 1 * 3 * 640 * 640];
-    let outputs =
-        run_mpsgraph_plan(&plan, &[(input_name.as_str(), input_data.as_slice())])?;
-    for (name, t) in &outputs {
-        println!("{}: {:?}", name, t.shape());
-    }
-    Ok(())
-}
-```
-
-**Sustained throughput (pipelined):**
-
-```rust
-use std::collections::VecDeque;
-use yscv_onnx::{
-    compile_mpsgraph_plan, submit_mpsgraph_plan, wait_mpsgraph_plan, InferenceHandle,
-};
-
-let plan = compile_mpsgraph_plan(&executable, &[(name, &input)])?;
-let feeds = [(name, input_data.as_slice())];
-
-// Prime the pipeline — 2 or 3 in-flight frames is the sweet spot.
-let depth = 3;
-let mut in_flight: VecDeque<InferenceHandle> = (0..depth)
-    .map(|_| submit_mpsgraph_plan(&plan, &feeds))
-    .collect::<Result<_, _>>()?;
-
-// Steady state: wait on oldest, submit new — GPU is always busy.
-for _ in 0..1000 {
-    let oldest = in_flight.pop_front().unwrap();
-    let outputs = wait_mpsgraph_plan(&plan, oldest)?;
-    // … consume outputs …
-    in_flight.push_back(submit_mpsgraph_plan(&plan, &feeds)?);
-}
-// Drain.
-while let Some(h) = in_flight.pop_front() {
-    let _ = wait_mpsgraph_plan(&plan, h)?;
-}
-```
-
-The plan allocates `YSCV_MPS_PIPELINE` independent buffer-sets (default `3`, clamped `1..=8`). If the caller tries to submit more outstanding frames than the pipeline depth, `submit_mpsgraph_plan` transparently blocks on the oldest slot's previous command buffer — built-in back-pressure, no buffer aliasing.
-
-```bash
-cargo run --release --features metal-backend
-# Override pipeline depth:
-YSCV_MPS_PIPELINE=4 cargo run --release --features metal-backend
-```
-
-### Option C: Metal per-op (fallback for unsupported models)
-
-If MPSGraph doesn't support all ops in your model, use the per-op Metal backend:
-
-```rust
-use yscv_onnx::{OnnxLoader, compile_metal_plan, run_metal_plan};
-use yscv_tensor::Tensor;
-
-let executable = OnnxLoader::load("model.onnx").build()?;
-let input = Tensor::from_vec(vec![1, 3, 640, 640], vec![0.5f32; 1*3*640*640])?;
-
-let plan = compile_metal_plan(&executable, "images", &input)?;
-let outputs = run_metal_plan(&plan, &vec![0.5f32; 1*3*640*640])?;
-```
-
-Metal performance *(measured on Apple M1, pending re-measurement)*: 3.5ms on YOLOv8n, 5.0ms on YOLO11n, 7.8ms on VballNet (MPSGraph) — faster than ORT CoreML on YOLOv8n (14.2ms) and on VballNet (8.6ms) in those runs. CoreML failed entirely on YOLO11n.
-
----
+The second command requires macOS. Check output parity with the CPU
+reference before measuring sustained throughput.
 
 ## YOLO Object Detection
 
-End-to-end detection from image to bounding boxes. Works with YOLOv8 and YOLO11 ONNX models.
+Start with a YOLOv8 ONNX export. The example also has a YOLO11 decoder.
+Check the [known layout mismatch](troubleshooting.md#onnx-tensor-layout-mismatch)
+if a YOLO11 model fails with optimization enabled.
 
 ### Get a model
 
@@ -313,72 +171,15 @@ For shape mismatches, see [troubleshooting](troubleshooting.md#onnx-tensor-layou
 cargo run --example yolo_detect -- yolov8n.onnx photo.jpg
 ```
 
-The model format (v8 vs v11) is auto-detected from the output tensor shape.
+The example selects a decoder based on output shape. Different exports
+can share the same output layout.
 
-### YOLOv8 vs YOLO11: which model to use
+### Check the detection contract
 
-| | YOLOv8n | YOLO11n |
-|---|---------|---------|
-| Architecture | Standard Conv blocks | DWConv + C2PSA attention |
-| FLOPs | 8.7 GFLOP | 6.5 GFLOP |
-| Parameters | 3.2M | 2.6M |
-| CPU inference | 31.7ms | 34.3ms |
-| MPSGraph | 3.5ms | 5.0ms |
-| ORT compatible | Yes | No (opset 22) |
-
-**Use YOLOv8n** when you need maximum compatibility (ORT, CoreML, TensorRT all support it) or lower latency on both CPU and GPU.
-
-**Use YOLO11n** when you want better accuracy per FLOP. YOLO11n uses C2PSA (cross-stage partial + spatial attention) and depthwise separable convolutions — fewer parameters with better feature extraction. Slightly slower than v8n despite fewer FLOPs because attention blocks (MatMul Q*K^T + Softmax) are memory-bound. Only yscv can run it — ORT and tract crash on opset 22.
-
-Both models produce identical output format `[1, 84, 8400]` — 80 COCO classes + 4 bbox coords, 8400 anchor positions across 3 scales (80x80 + 40x40 + 20x20). The `decode` function auto-detects the format.
-
-### Choosing a backend
-
-```
-MPSGraph (3.5ms)  →  Metal per-op (12.1ms)  →  CPU (31.7ms)
-   fastest              fallback                always works
-```
-
-| Backend | When to use |
-|---------|-------------|
-| **MPSGraph** | Default choice on macOS. Compiles entire model into one GPU dispatch. yscv's fastest backend on Apple Silicon (3.5ms YOLOv8n, *measured on M1, pending re-measurement*). Requires `--features metal-backend`. |
-| **Metal per-op** | Fallback when MPSGraph compilation fails (e.g. dynamic reshape chains, unsupported ops). Still 2.6x faster than CPU. Same feature flag. |
-| **CPU** | No feature flags needed. Works everywhere. Relative speed vs ORT is model+hardware dependent (see `performance-benchmarks.md` for current measured matrices). Best for Linux/Windows servers, CI, or when GPU isn't available. |
-| **wgpu** | Cross-platform GPU via Vulkan/Metal/DX12. Use `--features gpu`. Slower than Metal-native on macOS but works on all platforms with GPU. |
-
-For ONNX CPU kernel routing details (fused Conv paths, asm vs intrinsics,
-and runtime A/B env toggles), see
-[`onnx-cpu-kernels.md`](onnx-cpu-kernels.md).
-
-**Recommended pattern:**
-
-```rust
-// Try MPSGraph → Metal per-op → CPU
-#[cfg(feature = "metal-backend")]
-{
-    match compile_mpsgraph_plan(&executable, &[("images", &input)]) {
-        Ok(plan) => { /* fastest path */ },
-        Err(_) => {
-            let plan = compile_metal_plan(&executable, "images", &input)?;
-            /* metal per-op fallback */
-        }
-    }
-}
-
-#[cfg(not(feature = "metal-backend"))]
-{
-    let outputs = run_onnx_model(&executable, inputs)?;  // CPU
-}
-```
-
-### Detection quality notes
-
-All backends produce equivalent detections (±1-2 at confidence threshold boundary):
-- Metal/MPSGraph use f16 intermediates — may detect ±1 object vs CPU at the 0.25 confidence edge
-- CPU uses f32 with platform BLAS (Accelerate on macOS, OpenBLAS on Linux) — minor floating-point differences vs ORT are expected and not a bug
-- DFL (Distribution Focal Loss) in the bbox decoder amplifies small numerical differences exponentially, so bbox coordinates can differ by ~30px between runtimes while detecting the same objects
-
----
+Verify the exported input shape and output layout, class count, label
+order and whether the model already includes NMS. Compare boxes on the
+same image before tuning confidence thresholds. Keep the letterbox scale
+and offsets so boxes can be mapped to the original image.
 
 ## Preprocessing
 
@@ -399,7 +200,9 @@ For YOLO, use `yscv_detect::letterbox_preprocess` as shown in the
 
 ### Decode MP4 frames (H.264 / HEVC / AV1)
 
-Decode any H.264, HEVC, or AV1 MP4 file. The decoder auto-detects the codec from the MP4 container.
+The reader selects a decoder from the MP4 container. Check the
+[codec coverage](../crates/yscv-video/README.md) for the stream's
+profile, bit depth and chroma format.
 
 ```rust
 use yscv_video::Mp4VideoReader;
@@ -420,135 +223,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The decoder handles:
-- **MP4 container**: avcC/hvcC parameter set extraction, stbl/stco/stsz sample table navigation
-- **MKV/WebM container**: EBML demuxer with track/cluster parsing
-- **H.264**: Baseline (CAVLC), Main (CABAC), High (CABAC + 8x8 transform), I/P/B slices, weighted prediction, sub-MB partitions, deblocking, SIMD IDCT (NEON + SSE2)
-- **HEVC**: Main, Main10 (10-bit, u16 DPB), I/P/B slices, branchless CABAC, BS=0 deblock skip, SAO, CTU quad-tree, tiles parsing, chroma residual
-- **AV1**: OBU parser, intra + inter prediction (8-tap Lanczos MC), CDEF, reference frame management, deblocking
-- **SIMD**: 29 NEON blocks (aarch64) + 31 SSE2 blocks (x86_64) — full cross-architecture coverage
-- **Annex B**: raw H.264/HEVC stream parser
+Measure decoding on your own file with the [decode benchmark](../examples/src/bench_video_decode.rs).
 
-Performance (Apple M-series, single-threaded, vs ffmpeg `-threads 1`, best of 5):
-
-| Video | yscv | ffmpeg | Speedup |
-|-------|------|--------|---------|
-| H.264 Baseline 1080p (300 frames) | 324ms | 519ms | **1.60×** |
-| H.264 High 1080p (300 frames) | 332ms | 760ms | **2.28×** |
-| Real camera H.264 1080p60 (1100 frames) | 1187ms | 5372ms | **4.52×** |
-| **HEVC Main 1080p P/B (300 frames)** | **575ms** | **806ms** | **1.40×** |
-| **HEVC Main 1080p P/B (600 frames)** | **1288ms** | **1808ms** | **1.40×** |
-| HEVC Main 1080p I-only (180 frames) | 1538ms | 1483ms | 0.97× |
-
-All HEVC with **full color** (chroma MC + YUV420→RGB). Memory: **27MB RSS** for 41MB file.
-
-**How to reproduce:**
-```bash
-# Build
-cargo build --release --example bench_video_decode
-
-# H.264 benchmark
-cargo run --release --example bench_video_decode -- your_video.mp4
-
-# HEVC benchmark
-cargo run --release --example bench_video_decode -- your_hevc.mp4
-
-# Compare with ffmpeg
-ffmpeg -threads 1 -benchmark -i your_video.mp4 -f null -
-
-# Luma-only (fair vs ffmpeg -f null, skips post-processing)
-cargo run --release --example bench_video_decode -- your_video.mp4 --luma-only
-
-# Hardware decode (macOS VideoToolbox)
-cargo run --release --features videotoolbox --example bench_video_decode -- your_video.mp4 --hw
+```sh
+cargo run --release --example bench_video_decode -- video.mp4
 ```
 
-### Camera capture (requires `native-camera` feature)
+### Camera capture
 
-```toml
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["native-camera"] }
-```
-
-```rust
-use yscv_video::Camera;
-
-let mut cam = Camera::open(0)?;  // device index
-loop {
-    let frame = cam.capture()?;
-    // process frame...
-}
-```
-
-Supported: V4L2 (Linux), AVFoundation (macOS), MediaFoundation (Windows).
-
----
+Enable [`native-camera`](feature-flags.md#camera-capture--native-camera)
+and open a `CameraFrameSource` using a `CameraConfig`. For stored files,
+prefer `Mp4VideoReader` so camera dependencies stay optional.
 
 ## Cross-Compilation and Deployment
 
-### Static binary (no dependencies)
+Use `cargo check` to verify Rust code against a target. To link a runnable
+program, install a compatible linker and any native dependencies for
+the target, then build the specific application or example.
 
-```bash
-# Linux x86_64 (musl for fully static)
-cargo build --release --target x86_64-unknown-linux-musl
-
-# macOS Apple Silicon
-cargo build --release --target aarch64-apple-darwin
-
-# Linux ARM64 (Raspberry Pi, Graviton)
-cargo build --release --target aarch64-unknown-linux-gnu
-
-# Windows
-cargo build --release --target x86_64-pc-windows-msvc
+```sh
+rustup target add aarch64-unknown-linux-gnu
+cargo check --target aarch64-unknown-linux-gnu -p yscv
+cargo build --release --target aarch64-unknown-linux-gnu --example yolo_detect
 ```
 
-The result is a single binary with zero runtime dependencies. No Python, no Docker, no shared libraries.
-
-### Per-platform optimization
-
-The project includes `.cargo/config.toml` with per-target CPU flags:
-
-| Target | CPU flag | SIMD |
-|--------|---------|------|
-| macOS ARM | `apple-m1` | NEON |
-| Linux ARM (Graviton) | `neoverse-n1` | NEON |
-| Linux/Windows x86_64 | `x86-64-v3` | AVX2 |
-| Intel Mac | `haswell` | AVX2 + FMA |
-
-All SIMD dispatch is automatic at runtime — the binary includes all code paths and selects the fastest one.
-
-### Deploy to edge devices
-
-```bash
-# Cross-compile for Raspberry Pi 4
-cross build --release --target aarch64-unknown-linux-gnu
-
-# Copy single binary
-scp target/aarch64-unknown-linux-gnu/release/my_app pi@192.168.1.100:~/
-```
-
----
+The example binary is under `target/aarch64-unknown-linux-gnu/release/examples/`.
+Keep the target CPU generic for mixed Linux fleets. Runtime dispatch
+selects available CPU instructions. Check the shared libraries on the
+target, especially for BLAS, video acceleration and NPU deployments.
+See [edge deployment](edge-deployment.md) for Rockchip.
 
 ## Feature Flags Reference
 
-| Flag | What | When to use | Platforms |
-|------|------|-------------|-----------|
-| *(default)* | CPU-only, Accelerate BLAS on macOS | Most cases | All |
-| `gpu` | wgpu GPU compute (Vulkan/Metal/DX12) | Cross-platform GPU inference | All |
-| `metal-backend` | Metal-native GPU pipeline | yscv's fastest backend on Apple Silicon | macOS only |
-| `native-camera` | Real camera capture | Live video processing | All |
-| `blas` | OpenBLAS matmul (macOS always uses Accelerate, no flag) | Big square GEMMs on Linux/Windows | Linux / Windows |
+Set features on the [crate that provides them](feature-flags.md).
+In a workspace command you can qualify a feature with its package.
 
-Combine features as needed:
-
-```bash
-# Metal GPU + camera
-cargo build --release --features "metal-backend,native-camera"
-
-# wgpu GPU + OpenBLAS matmul (Linux/Windows)
-cargo build --release --features "gpu,blas"
+```sh
+cargo check -p yscv-onnx --features gpu
+cargo check -p yscv-detect --features onnx
+cargo check -p yscv-video-mpp --features mpp
 ```
-
----
 
 ## INT4 Quantization
 
@@ -580,96 +294,26 @@ INT4 quantization maps each weight channel to [-8, 7] with per-channel scale and
 
 ## LLM Text Generation
 
-Generate text from a decoder-only transformer model (GPT-2, LLaMA, Mistral) with KV-cache and sampling:
+Use [the decoder benchmark](../apps/llm-bench/README.md) for model
+preparation, tokenizer inputs and separate prefill and decode measurements.
+The `generate` callback receives the token sequence and expects all logits
+flattened in sequence order. A model that returns only last-token logits
+needs a compatible decoding loop.
 
-```rust
-use yscv_onnx::{GenerateConfig, OnnxLoader, generate, run_onnx_model};
-use yscv_tensor::Tensor;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let executable = OnnxLoader::load("gpt2.onnx").build()?;
-
-    // Tokenize your prompt (use your tokenizer of choice)
-    let prompt_tokens: Vec<u32> = vec![15496, 11, 616, 1438, 318]; // "Hello, my name is"
-
-    let config = GenerateConfig {
-        max_tokens: 100,
-        temperature: 0.8,
-        top_k: 50,
-        top_p: 0.9,
-        eos_token_id: Some(50256),    // GPT-2 EOS token
-        repetition_penalty: 1.2,
-    };
-
-    // Generate tokens autoregressively
-    let generated = generate(
-        &prompt_tokens,
-        &config,
-        |tokens| {
-            // Run the ONNX model for each step
-            let input = Tensor::from_vec(
-                vec![1, tokens.len()],
-                tokens.iter().map(|&t| t as f32).collect(),
-            )?;
-            let mut inputs = std::collections::HashMap::new();
-            inputs.insert("input_ids".to_string(), input);
-            let outputs = run_onnx_model(&executable, inputs)?;
-            let logits = outputs.into_values().next()
-                .expect("model should produce at least one output");
-            Ok(logits.data().to_vec())
-        },
-    )?;
-
-    println!("Generated {} tokens: {:?}", generated.len(), generated);
-    Ok(())
-}
+```sh
+cargo run -p yscv-llm-bench --bin inspect -- model.onnx
+cargo run --release -p yscv-llm-bench --bin yscv-llm-bench -- --model model.onnx --input-ids prompt.json --max-tokens 64 --warmup 2
 ```
 
-The `generate()` function supports:
-- **Temperature scaling**: `< 1.0` for sharper distributions, `> 1.0` for more randomness
-- **Top-k sampling**: keep only the k most probable next tokens
-- **Top-p (nucleus) sampling**: keep tokens until cumulative probability exceeds p
-- **Repetition penalty**: penalize tokens that have already appeared
-- **EOS stopping**: stop when the end-of-sequence token is generated
-
----
+Use the tokenizer for the exact model revision. For comparisons, keep the
+prompt, thread count and generated-token budget fixed.
 
 ## AV1 Video Decode
 
-Decode AV1 video frames from an OBU bitstream. The decoder handles both intra (key) frames and inter frames with motion-compensated prediction.
-
-```rust
-use yscv_video::Mp4VideoReader;
-use std::path::Path;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // AV1 streams are typically in MP4 (av01 codec) or MKV/WebM containers
-    let mut reader = Mp4VideoReader::open(Path::new("video_av1.mp4"))?;
-    println!("Codec: {:?}", reader.codec());  // Av1
-
-    let mut frame_count = 0;
-    while let Some(frame) = reader.next_frame()? {
-        println!(
-            "Frame {}: {}x{} keyframe={} bit_depth={}",
-            frame_count, frame.width, frame.height,
-            frame.keyframe, frame.bit_depth
-        );
-        // frame.rgb8_data is Vec<u8> (RGB8, width * height * 3 bytes)
-        frame_count += 1;
-    }
-    println!("Total: {frame_count} AV1 frames decoded");
-    Ok(())
-}
-```
-
-The AV1 decoder supports:
-- **Intra prediction**: DC, vertical, horizontal, smooth, paeth modes
-- **Inter prediction**: single-reference motion compensation with 8-tap Lanczos sub-pixel filter
-- **CDEF**: directional enhancement filter with primary + secondary filtering
-- **Reference frames**: 8-slot buffer with `refresh_frame_flags` management
-- **show_existing_frame**: instant output from reference buffer without re-decode
-
----
+The explicit software decoder supports a subset of lossless AV1 key
+frames. Automatic AV1 decoding requires NVDEC. Do not assume a parsed
+container implies every contained frame can be decoded. See
+[video I/O](video-pipeline.md) for error handling and tested formats.
 
 ## Benchmarking
 
@@ -705,33 +349,8 @@ python benchmarks/python/bench_kernels.py   # vs PyTorch
 python benchmarks/python/bench_opencv.py    # vs OpenCV
 ```
 
-### Apple M-series (measured April 2026, pending re-measurement)
-
-These were measured on Apple-Silicon hardware on an earlier date; treat them as
-provisional pending re-measurement. The current, freshly-measured CPU figures
-are in [docs/performance-benchmarks.md](performance-benchmarks.md).
-
-| What | yscv | Competitor | Speedup |
-|------|------|-----------|---------|
-| YOLOv8n CPU | 30.4ms | onnxruntime 37.4ms | 1.2x |
-| YOLOv8n MPSGraph | 3.5ms | CoreML 15.5ms | 4.4x |
-| YOLO11n CPU | 33.7ms | onnxruntime 35.2ms* | 1.0x |
-| H.264 decode 1080p60 (1100 frames) | 1187ms | ffmpeg 5372ms | 4.5x |
-| H.264 High 1080p (300 frames) | 332ms | ffmpeg 760ms | 2.3x |
-| HEVC 1080p P/B (300 frames) | 575ms | ffmpeg 806ms | 1.4x |
-| HEVC 1080p P/B (600 frames) | 1288ms | ffmpeg 1808ms | 1.4x |
-| sigmoid 921K | 0.217ms | PyTorch 1.296ms | 6.0x |
-| resize nearest u8 | 0.048ms | OpenCV 0.157ms | 3.3x |
-
-### Orange Pi Zero 3 (Cortex-A53, Siamese tracker)
-
-On this edge-ARM target yscv is faster than ORT on the same tracker. The
-current measured figures (commit `d8d43ea`, ORT 1.26.0) are 321 ms / 1T and
-101 ms / 4T — yscv 1.5–1.6× faster than ORT. See
-[docs/performance-benchmarks.md](performance-benchmarks.md) for the current
-tables, methodology, and reproduction commands.
-
----
+For recorded results, metadata and measurement limitations, see
+[the benchmark archive](performance-benchmarks.md).
 
 ## Edge Pipeline
 
@@ -923,201 +542,38 @@ Throughput depends on frame size, the detector model, and the host; the ring-buf
 
 ## Rockchip NPU (RKNN)
 
-Real-time NPU inference on Rockchip SoCs (RK3588 / RK3576 / RK3566 / RV1106 /
-RV1103) via the `rknn` feature. The binary compiles on any platform; the NPU
-path activates at runtime when `librknnrt.so` is present (devices ship it
-with rknn-toolkit2-lite).
-
-### Enable the feature
+Enable `rknn` on `yscv-kernels`. This example reads a converted single-input
+model and a raw 640 × 640 RGB image with three interleaved uint8 channels.
+Use a model converted for this shape, layout and preprocessing. JPEG and
+PNG files need decoding and resizing before this step.
 
 ```toml
 [dependencies]
 yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["rknn"] }
 ```
 
-### Single-context inference
-
 ```rust
-use yscv_kernels::{rknn_available, RknnBackend};
+use yscv_kernels::{RknnBackend, rknn_available};
 
-if !rknn_available() {
-    eprintln!("Not on a Rockchip device — falling back to CPU");
-    return;
-}
-
-let model = std::fs::read("yolov8n.rknn")?;
-let rknn = RknnBackend::load(&model)?;
-let outputs = rknn.run(&[&rgb_frame_bytes])?;
-// outputs is Vec<Tensor> matching the model's output count
-```
-
-### Multi-core RK3588 (3 NPU cores in parallel)
-
-Synchronous round-robin (one frame per call, blocks until that core returns):
-
-```rust
-use yscv_kernels::{ContextPool, NpuCoreMask};
-
-let pool = ContextPool::new(
-    &model,
-    &[NpuCoreMask::Core0, NpuCoreMask::Core1, NpuCoreMask::Core2],
-)?;
-for frame in frames {
-    let _outputs = pool.dispatch_roundrobin(&[("images", frame)])?;
-}
-```
-
-### Pipelined RK3588 (submit/wait, overlap all 3 NPU cores)
-
-Same pattern as the MPSGraph pipelined API on Apple Silicon —
-`RknnPipelinedPool` pre-allocates an `RknnMem` per input + output per
-slot, exposes non-blocking `submit` and blocking `wait`:
-
-```rust
-use std::collections::VecDeque;
-use yscv_kernels::{NpuCoreMask, RknnInferenceHandle, RknnPipelinedPool};
-
-let pool = RknnPipelinedPool::new(
-    &model,
-    &[NpuCoreMask::Core0, NpuCoreMask::Core1, NpuCoreMask::Core2],
-)?;
-
-// Prime the pipeline.
-let mut in_flight: VecDeque<RknnInferenceHandle> = VecDeque::new();
-for frame in frames.by_ref().take(pool.slot_count()) {
-    in_flight.push_back(pool.submit(&[("images", &frame)])?);
-}
-
-// Steady state: wait on oldest, submit new — every NPU core stays hot.
-for frame in frames {
-    let oldest = in_flight.pop_front().unwrap();
-    let outputs = pool.wait(oldest)?;
-    consume(outputs);
-    in_flight.push_back(pool.submit(&[("images", &frame)])?);
-}
-
-// Drain.
-while let Some(h) = in_flight.pop_front() {
-    let _ = pool.wait(h)?;
-}
-```
-
-`RknnInferenceHandle` is `#[must_use]`. Submitting more outstanding
-frames than the pool has slots is safe: `submit` transparently waits
-on the oldest slot's previous `AsyncFrame` before reusing its buffers.
-
-
-### Zero-copy V4L2 → NPU (camera straight into NPU buffer)
-
-```rust
-use yscv_video::V4l2Camera;
-
-let mut cam = V4l2Camera::open("/dev/video0", 1280, 720,
-                                yscv_video::V4l2PixelFormat::Nv12)?;
-cam.start_streaming()?;
-
-let (idx, _slice) = cam.capture_frame_indexed()?;
-let fd = cam.export_dmabuf(idx)?;        // VIDIOC_EXPBUF
-let virt = cam.buffer_mut(idx)?;
-let mem = rknn.wrap_fd(fd, virt, 0)?;    // rknn_create_mem_from_fd
-rknn.bind_input_by_name(&mem, "images")?;
-rknn.run_bound()?;                         // no memcpy at all
-```
-
-### Async pipelining (overlap CPU & NPU work)
-
-```rust
-let handle = rknn.run_async_bound(/*frame_id=*/ 42)?;
-// CPU runs tracking / overlay / encoding while NPU computes…
-let outputs = rknn.wait(handle)?;
-```
-
-`AsyncFrame::Drop` waits if you forget to call `wait()` — no leaks even on
-panic paths.
-
-### On-chip SRAM for hot intermediate tensors (RK3588 / RK3576)
-
-```rust
-let mem_info = rknn.mem_size()?;
-if mem_info.sram_free_bytes >= 1_048_576 {
-    let scratch = rknn.alloc_sram(1 << 20)?;     // 1 MB on-chip
-    rknn.bind_internal_mem(&scratch)?;            // skips DDR for hot tensors
-}
-```
-
-### Custom op with a Rust callback
-
-For ops not in the RKNN built-in set:
-
-```rust
-use yscv_kernels::{CustomOp, CustomOpHandler, CustomOpContext, CustomOpTensor};
-use std::sync::Arc;
-
-struct ArgmaxOp;
-impl CustomOpHandler for ArgmaxOp {
-    fn compute(
-        &self,
-        _ctx: &mut CustomOpContext<'_>,
-        ins: &[CustomOpTensor<'_>],
-        outs: &[CustomOpTensor<'_>],
-    ) -> Result<(), yscv_kernels::KernelError> {
-        // SAFETY: SDK guarantees buffers are CPU-mapped for callback duration.
-        let src: &[f32] = unsafe {
-            let bytes = ins[0].as_bytes();
-            std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4)
-        };
-        let dst: &mut [i32] = unsafe {
-            let bytes = outs[0].as_bytes_mut();
-            std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut i32, bytes.len() / 4)
-        };
-        let argmax = src.iter().enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as i32).unwrap_or(0);
-        dst[0] = argmax;
-        Ok(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if !rknn_available() {
+        return Err("RKNN runtime unavailable".into());
     }
+    let model = std::fs::read("yolov8n.rknn")?;
+    let rgb = std::fs::read("image.rgb")?;
+    if rgb.len() != 640 * 640 * 3 {
+        return Err("expected one 640 x 640 RGB8 image".into());
+    }
+    let backend = RknnBackend::load(&model)?;
+    let outputs = backend.run(&[&rgb])?;
+    for tensor in outputs {
+        println!("{:?}", tensor.shape());
+    }
+    Ok(())
 }
-
-let op = CustomOp::cpu("Argmax").with_handler(Arc::new(ArgmaxOp));
-let _registration = rknn.register_custom_ops(vec![op])?;
-// Hold _registration alive for the rest of the RknnBackend lifetime.
 ```
 
-Up to 16 simultaneous Rust handlers per process. Pure OpenCL kernels (no
-Rust callback) have no slot limit — drop `with_handler(...)` and use
-`with_kernel_source(...)` instead.
-
-### Performance profiling
-
-```rust
-let rknn = RknnBackend::load_with_perf(&model)?;
-rknn.run(&[&rgb])?;
-let perf = rknn.perf_detail()?;
-for op in &perf.per_op {
-    println!("{:>6}us  {} ({})", op.duration_us, op.name, op.op_type);
-}
-println!("total: {} us", perf.total_us);
-```
-
-### On-device ONNX → RKNN compilation (limited)
-
-`librknn_api.so` (toolkit2-lite) supports only **fp16** or **int8 with
-calibration** on-device. For full configuration (target SoC, mean/std,
-asymmetric quant) use the offline Python `rknn-toolkit2` on the host.
-
-```rust
-use yscv_kernels::{compile_onnx_to_rknn, RknnCompileConfig};
-
-// fp16 — no calibration needed
-let bytes = compile_onnx_to_rknn(&onnx_model, &RknnCompileConfig::default())?;
-std::fs::write("model.rknn", bytes)?;
-
-// int8 with calibration (one preprocessed image path per line in dataset.txt)
-let cfg = RknnCompileConfig {
-    dataset_path: Some("./calibration.txt".into()),
-};
-let bytes = compile_onnx_to_rknn(&onnx_model, &cfg)?;
-```
-
-See [docs/edge-deployment.md](edge-deployment.md) for the full RKNN guide
-including MPP zero-copy, dynamic-shape matmul for LLM inference, and core
-allocation strategies.
+Check each output against the original ONNX model with the same image.
+For sustained throughput, use the [bounded submit/wait loop](edge-deployment.md#pipelined-inference).
+The [deployment guide](edge-deployment.md) covers buffer ownership,
+memory limits, profiling, custom operators and model conversion.

@@ -1,6 +1,6 @@
 # yscv-kernels
 
-CPU and GPU compute backends with SIMD dispatch and BLAS integration. Powers all neural network operations in yscv.
+CPU and GPU kernels with runtime SIMD dispatch, BLAS integration and optional hardware backends.
 
 Use `dispatch_report()` for the full CPU dispatch snapshot, or
 `cpu_dispatch_report()` when you only need standalone single-op SIMD/backend
@@ -11,10 +11,10 @@ paths.
 | Backend | Platform | How |
 |---------|----------|-----|
 | CPU (SIMD) | All | NEON, SSE2/SSE4, AVX/AVX2/FMA, AVX-512 runtime dispatch |
-| CPU (BLAS) | All | MKL, Arm PL, or fallback |
+| CPU (BLAS) | macOS, Linux, Windows | Accelerate on macOS, optional OpenBLAS on Linux and Windows |
 | GPU (wgpu) | All | Vulkan, Metal, DX12 via wgpu |
 | GPU (Metal) | macOS | Native MPSGraph for Apple Silicon |
-| NPU (RKNN) | Rockchip | Native librknnrt.so (librknnmrt.so on RV1103/RV1106) via dlopen, full SDK 2.4.3a0 |
+| NPU (RKNN) | Rockchip | Native librknnrt.so (librknnmrt.so on RV1103/RV1106) via runtime loading |
 
 ## Key Operations
 
@@ -225,15 +225,13 @@ Multiplatform: AVX (8-wide), NEON (4-wide), scalar.
 
 ## Features
 
-```toml
-[features]
-blas = []            # BLAS matmul (default)
-mkl = []             # Intel MKL
-armpl = []           # Arm Performance Libraries
-gpu = []             # wgpu GPU acceleration
-metal-backend = []   # macOS Metal (MPSGraph)
-rknn = []            # Rockchip NPU (RK3588 / RK3576 / RV1106 / etc.)
-```
+| Feature | Purpose |
+|---|---|
+| `neon-v7` (default) | NEON on 32-bit ARM with nightly Rust |
+| `blas` | Opt in to OpenBLAS on Linux and Windows |
+| `gpu` | wgpu compute backend |
+| `metal-backend` | Native Metal on macOS |
+| `rknn` | Rockchip NPU runtime |
 
 ## RKNN backend (Rockchip NPU)
 
@@ -300,7 +298,7 @@ if rknn_available() {
     // Single-core
     let rknn = RknnBackend::load(&model)?;
     let outputs = rknn.run(&[&rgb_frame])?;
-    // Or multi-core round-robin (RK3588: scales near-linearly to 3 cores)
+    // Or multi-core round-robin on RK3588
     let pool = ContextPool::new(
         &model,
         &[NpuCoreMask::Core0, NpuCoreMask::Core1, NpuCoreMask::Core2],
@@ -313,7 +311,9 @@ if rknn_available() {
 
 ### Zero-copy paths
 
-Three ways to feed data without CPU memcpy:
+All three imports are unsafe. Keep the underlying mapping valid and
+prevent the producer from reusing it until the device has finished
+reading it. A DMA-BUF descriptor alone cannot guarantee this.
 
 | Source | API | Use case |
 |--------|-----|----------|
@@ -321,8 +321,8 @@ Three ways to feed data without CPU memcpy:
 | Rockchip MPP block | `unsafe { rknn.wrap_mb_blk(blk, offset) }` | H.264/HEVC decode → NPU |
 | Physical address | `rknn.wrap_phys(phys, virt)` | Custom DMA pools |
 
-Bind the result via `bind_input_by_name(&mem, "images")` and use
-`run_bound()` for inference with no data movement.
+Verify the format and stride, bind the input and output allocations,
+then call `run_bound()`.
 
 ### Async + multi-core orchestration
 
@@ -338,8 +338,9 @@ let outputs = rknn.wait(handle)?;
 `AsyncFrame` is `#[must_use]`; dropping without `wait()` debug-warns
 and silently discards the outputs.
 
-Multi-core pipelined (overlap all NPU cores — on RK3588 this is a ~3×
-throughput win over sync `dispatch_roundrobin`):
+For pipelined inference, keep at most `slot_count()` outstanding handles.
+This fragment assumes an iterator of prepared input byte vectors and
+a `consume` function for the resulting tensors.
 
 ```rust,ignore
 use std::collections::VecDeque;
@@ -351,19 +352,20 @@ let pool = RknnPipelinedPool::new(
 )?;
 
 let mut in_flight: VecDeque<RknnInferenceHandle> = VecDeque::new();
-for _ in 0..pool.slot_count() {
-    in_flight.push_back(pool.submit(&[("images", &frame_bytes)])?);
+for frame in frames {
+    if in_flight.len() == pool.slot_count() {
+        let oldest = in_flight.pop_front().ok_or("missing inference handle")?;
+        consume(pool.wait(oldest)?);
+    }
+    in_flight.push_back(pool.submit(&[("images", &frame)])?);
 }
-for next_frame in stream {
-    let oldest = in_flight.pop_front().unwrap();
-    consume(pool.wait(oldest)?);
-    in_flight.push_back(pool.submit(&[("images", &next_frame)])?);
+while let Some(handle) = in_flight.pop_front() {
+    consume(pool.wait(handle)?);
 }
 ```
 
-Each pipeline slot pre-allocates + pre-binds one `RknnMem` per graph
-input and output, so the hot path is `memcpy` + `rknn_run_async` —
-no allocations, no binding setup per frame.
+Each pipeline slot preallocates device input and output buffers. Collect
+each result before its slot is reused.
 
 ### Custom ops with Rust callbacks
 
@@ -426,9 +428,12 @@ memory access, COM-style vtable dispatch.
 
 ## Tests
 
-170+ tests under `--features rknn`, 139 under `--features gpu`, 139 under
-`--features metal-backend`, 165+ default. Criterion benchmarks for matmul,
-conv, relu, sigmoid, pool, and KAN vs a parameter-matched MLP (`benches/kan.rs`).
+```sh
+cargo test -p yscv-kernels --lib
+cargo test -p yscv-kernels --lib --features gpu
+cargo bench -p yscv-kernels --bench kernels_cpu_ops
+```
+
 The two-thread ReLU benchmark dispatches through the `ThreadedCpuBackend`'s
 dedicated Rayon pool. The sequential ReLU case disables parallel dispatch
 for the same input. An installed inference scope takes precedence when

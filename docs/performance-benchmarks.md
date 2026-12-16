@@ -3,10 +3,12 @@
 Measured CPU-inference and single-operation benchmarks for yscv, compared
 against ONNX Runtime, PyTorch, NumPy, OpenCV, and ffmpeg.
 
-**Last updated**: 2026-06-16 · **commit** `fa80f66`
+**Historical results.** The June 16, 2026 snapshot covers commit `fa80f66`.
+Earlier results are dated separately. Use the corresponding source revision
+for the original harnesses and remeasure your model before deployment.
 
 This document has two parts. The **CPU sections** (Siamese tracker, single-op)
-are the current measurement focus: fixed hardware, pinned competitor versions,
+use fixed hardware, pinned competitor versions,
 isolated per-op processes, regenerable from a script in the repo. They cover
 three hosts — AMD Ryzen 5 7500F (Zen 4), Orange Pi Zero 3 (Cortex-A53), and
 Apple M1. The **Metal / video** sections below them are retained for reference
@@ -313,7 +315,7 @@ were measured on earlier dates with older tooling and are individually marked
 ## Activations (vs PyTorch 2.8, CPU 1-thread) — macOS, measured Apr 2026, pending re-measurement
 
 > Current Zen 4 single-thread activation numbers are in the
-> [single-operation compute](#single-operation-compute-zen-4-1-thread) section
+> [single-operation compute](#single-operation-compute-1-thread) section
 > above; this macOS table is retained for reference only.
 
 | Operation | yscv | PyTorch | Ratio | Status |
@@ -510,7 +512,11 @@ The pipelined API (`submit_mpsgraph_plan` + `wait_mpsgraph_plan`) triple-buffers
 | yscv `--pipeline 4` | 0.56 ms | 0.64 ms | 1776 |
 | onnxruntime CoreML MLProgram | 1.62 ms | 1.98 ms | 617 |
 
-Depth 2 is the throughput sweet spot (4.4× vs ORT CoreML); depth 4 trades raw p50 for the tightest tail (p99 = 0.64 ms). Pipeline depth is chosen via `YSCV_MPS_PIPELINE` env var (default 3, clamped 1..=8). The API itself is safe regardless: `submit_mpsgraph_plan` back-pressures if the caller has more outstanding handles than the pipeline depth.
+In this sample, depth 2 gave the best throughput and depth 4 gave the
+lowest p99. `YSCV_MPS_PIPELINE` defaults to 3 slots, clamped to 1 through 8.
+[Wait for each result](mpsgraph-guide.md#pipelined-mode) before reusing its
+slot. Waiting for the GPU to finish a command alone does not preserve the
+previous output buffer.
 
 ### Siamese Tracker — Full Backend Comparison (Apple M1)
 
@@ -689,12 +695,9 @@ Two takeaways:
   WGSL with no MMA path). Closing this requires either a vendor
   Vulkan extension wgpu doesn't expose or a separate `cuda-backend`.
 
-For Conv-heavy small-batch graphs like this tracker, the CPU runner
-(3.05 ms) beats wgpu (5.25 ms) on the same host — GPU launch latency
-dominates the actual compute. wgpu starts to win above batch ≥ 4 or
-inference ≥ 30 ms on CPU. See
-[`gpu-backend-guide.md`](gpu-backend-guide.md#performance-vs-ort-cuda-ep)
-for the full positioning matrix and `YSCV_GPU_FP32` env-flag docs.
+On this host the CPU runner took 3.05 ms and wgpu took 5.25 ms for this
+tracker. Check the [wgpu precision settings](gpu-backend-guide.md#numerical-precision)
+and measure the crossover for your own workload.
 
 ### Latest rerun (2026-04-25, post-R10 correctness fix)
 

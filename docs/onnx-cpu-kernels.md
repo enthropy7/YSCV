@@ -129,30 +129,22 @@ reads see [`env-vars.md`](env-vars.md).
 | `YSCV_NO_ARM_LOW_K_BLOCKED=1` | unset | Disable ARM low-k blocked matmul route. |
 | `YSCV_ARM_LOW_K_BLOCKED_MIN_WORK_FMAS=<N>` | 65536 | Low-k blocked matmul activation threshold. |
 
-## Reproduction commands (tracker)
+## Reproduction commands
 
-```bash
-cd onnx-fps
+The public `bench_tracker` binary accepts named input shapes for a local
+ONNX file. Change the names and dimensions to match your export. Use
+separate `--input` arguments for multi-input graphs.
 
-for t in 1 2 3 4; do
-  ./target/release/onnx-fps \
-    --model ../model.onnx \
-    --input input.1:1x3x128x128 \
-    --input input.249:1x3x256x256 \
-    --iters 200 --threads "$t" --text \
-    | grep -E '^Threads:|^p50:|^avg:'
+```sh
+cargo run -p yscv-llm-bench --bin inspect -- model.onnx
+cargo build --release -p yscv-llm-bench --bin bench_tracker
+for threads in 1 2 4; do
+  ./target/release/bench_tracker --model model.onnx \
+    --input images:1x3x640x640 --iters 200 --threads "$threads" --json
 done
 ```
 
-```bash
-cd onnx-fps
-
-for t in 1 2 3 4; do
-  python3 ./bench_ort_onnx_fps.py \
-    --model ../model.onnx \
-    --input input.1:1x3x128x128 \
-    --input input.249:1x3x256x256 \
-    --iters 200 --threads "$t" --text \
-    | grep -E '^Threads:|^p50:|^avg:'
-done
-```
+Record the commit, model revision, build flags, CPU, thread count and
+runtime overrides. Compare at least three runs per configuration and
+report both median and minimum. Historical measurements that used
+external harnesses are in the [benchmark archive](performance-benchmarks.md).

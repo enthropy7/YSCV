@@ -1,24 +1,56 @@
 # yscv-onnx
 
-Pure Rust ONNX runtime. 122 CPU operators, graph optimization, multi-thread CPU dispatch, optional wgpu cross-platform GPU (Vulkan / Metal / DX12) and Apple MPSGraph backends.
+Run ONNX models on the CPU or enable a hardware backend. Compile once with
+`OnnxLoader::build` and reuse an `OnnxRunner` for repeated CPU inference.
 
-```rust,ignore
-use yscv_onnx::*;
+## Run a model from memory
 
-let executable = OnnxLoader::load("yolov8n.onnx").build()?;
+This example creates a one-node ReLU graph, exports it to ONNX bytes
+and runs it. It needs no external model or image.
 
-// Multi-threaded (default, all CPU cores):
-let runner = OnnxRunner::new(&executable)?;
+```rust
+use yscv_onnx::{
+    OnnxExportGraph, OnnxExportNode, OnnxExportValueInfo,
+    OnnxLoader, OnnxRunner, export_onnx_model,
+};
+use yscv_tensor::Tensor;
 
-// Explicit thread count (6 physical cores is optimal for Ryzen):
-let runner = OnnxRunner::with_threads(&executable, 6)?;
-
-// Single-threaded:
-let runner = OnnxRunner::with_threads(&executable, 1)?;
-
-let input = Tensor::from_vec(vec![1, 3, 640, 640], image_data)?;
-let outputs = runner.run(&[("images", &input)])?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let value = |name: &str| OnnxExportValueInfo {
+        name: name.into(),
+        shape: vec![1, 3],
+    };
+    let graph = OnnxExportGraph {
+        nodes: vec![OnnxExportNode {
+            name: "activation".into(),
+            op_type: "Relu".into(),
+            inputs: vec!["x".into()],
+            outputs: vec!["y".into()],
+            attributes: vec![],
+        }],
+        inputs: vec![value("x")],
+        outputs: vec![value("y")],
+        initializers: vec![],
+        int64_initializers: vec![],
+        opset_version: 13,
+    };
+    let bytes = export_onnx_model(&graph, "yscv", "relu")?;
+    let executable = OnnxLoader::from_bytes(&bytes).build()?;
+    let runner = OnnxRunner::new(&executable)?;
+    let input = Tensor::from_vec(vec![1, 3], vec![-2.0, 0.0, 3.0])?;
+    let outputs = runner.run(&[("x", &input)])?;
+    assert_eq!(outputs["y"].data(), &[0.0, 0.0, 3.0]);
+    Ok(())
+}
 ```
+
+For a file, use `OnnxLoader::load("model.onnx").build()?`. Inspect
+`input_names()` and `output_names()` on the executable and match the
+input shape, layout and normalization used when exporting your model.
+
+`OnnxRunner::new` uses the ambient Rayon pool. For an explicit policy,
+`OnnxRunner::with_threads(&executable, 1)` selects sequential execution.
+A value of `0` requests automatic selection based on CPU topology.
 
 ## Capabilities
 
@@ -115,12 +147,17 @@ let outputs = runner.run(&[("images", &input)])?;
 
 ## Features
 
-```toml
-[features]
-gpu = []             # wgpu GPU inference
-metal-backend = []   # macOS Metal (MPSGraph)
+| Feature | Use |
+|---|---|
+| `gpu` | wgpu inference |
+| `metal-backend` | Metal and MPSGraph on macOS |
+| `blas` | Enable BLAS through `yscv-kernels` |
+| `rknn` | Expose Rockchip runtime support in `yscv-kernels` |
+| `profile` | Enable profiling instrumentation |
+
+## Checks
+
+```sh
+cargo test -p yscv-onnx
+cargo test -p yscv-onnx --doc
 ```
-
-## Tests
-
-166+ tests covering all 128 operator dispatch arms, shape inference, graph optimization, quantization, fusion, and model loading.

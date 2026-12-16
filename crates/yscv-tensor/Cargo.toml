@@ -1,6 +1,6 @@
 [package]
 name = "yscv-tensor"
-description = "SIMD-accelerated tensor library with f32/f16/bf16 support and 80+ operations"
+description = "N-dimensional tensors with SIMD dispatch, broadcasting and f32/f16/bf16 storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

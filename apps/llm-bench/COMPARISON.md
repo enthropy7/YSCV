@@ -4,6 +4,9 @@ End-to-end LLM inference comparison: same ONNX model, same prompt, same
 generation parameters (greedy / top-k=1), measured the same way (warmup
 discarded, prefill and decode timed separately).
 
+These measurements describe the benchmark configuration below. The
+current dispatch paths are documented in the [kernel guide](../../docs/onnx-cpu-kernels.md).
+
 ## Setup
 
 - **CPU**: AMD Zen 4, 12 logical threads
@@ -92,8 +95,7 @@ TLlama Q/K/V 2048×2048): 1333 µs/op → **241 µs/op**, effective weight BW
 1.6 GB/s → **8.7 GB/s**. The end-to-end win is smaller than the kernel
 win because GEMVs are only ~60% of decode time on this graph; the
 remaining 40% (attention scores, RoPE, residuals, RMSNorm) is still
-fp32 and is what Phase 2 / Phase 3 of the plan
-(`/home/null/.claude/plans/hashed-hopping-falcon.md`) target.
+fp32 in this measurement.
 
 ## Why the gap
 

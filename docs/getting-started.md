@@ -9,7 +9,7 @@ cargo new vision-demo
 cd vision-demo
 ```
 
-Add these dependencies to `Cargo.toml`. The `yscv` prelude supplies
+Replace the empty `[dependencies]` section of `Cargo.toml` with this one. The `yscv` prelude supplies
 inference types. Import image functions from `yscv_imgproc`.
 
 ```toml
@@ -18,9 +18,11 @@ yscv = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
 yscv-imgproc = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
 ```
 
-## Step 2 — First program: image processing
+## Step 2 — Process an image
 
-`src/main.rs`:
+Copy an RGB JPEG to `vision-demo/input.jpg`. Replace `src/main.rs` with
+the following program and run it from the project root. It writes a
+blurred grayscale image to `output.png`.
 
 ```rust
 use yscv_imgproc::{gaussian_blur_3x3, imread, imwrite, rgb_to_grayscale};
@@ -44,7 +46,8 @@ See [the image processing recipes](cookbook.md#image-processing) for more transf
 
 ## Step 3 — Run a pre-trained ONNX model
 
-For a YOLOv8 ONNX export, check that the input name is `images` and
+Save your YOLOv8 ONNX export as `vision-demo/yolov8n.onnx` and replace
+`src/main.rs` with the program below. Check that the input name is `images` and
 the shape is `[1, 3, 640, 640]`. This example runs one zero-filled input
 to check the model interface.
 
@@ -80,10 +83,10 @@ and [Rockchip](edge-deployment.md) guides for model setup and execution.
 | If you want to... | Read |
 |---|---|
 | Browse image-processing ops | [Image processing](cookbook.md#image-processing) |
-| Decode video faster than ffmpeg | [docs/video-pipeline.md](video-pipeline.md) |
+| Decode video and check codec limits | [docs/video-pipeline.md](video-pipeline.md) |
 | Cross-compile for ARM Linux | [docs/cookbook.md §cross-compilation](cookbook.md#cross-compilation-and-deployment) |
 | Understand the architecture | [docs/architecture.md](architecture.md) |
 | Compare against PyTorch / OpenCV / ORT | [docs/performance-benchmarks.md](performance-benchmarks.md) |
 | Wire up a custom NPU op | [docs/edge-deployment.md §custom ops](edge-deployment.md) |
 | See what's still missing | [docs/ecosystem-capability-matrix.md](ecosystem-capability-matrix.md) |
-| Things broken? | [docs/troubleshooting.md](troubleshooting.md) |
+| Diagnose errors | [docs/troubleshooting.md](troubleshooting.md) |

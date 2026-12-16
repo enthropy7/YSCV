@@ -1,6 +1,6 @@
 [package]
 name = "yscv-imgproc"
-description = "180+ SIMD-accelerated image processing operations for u8 and f32"
+description = "Image processing and preprocessing for u8 images and f32 tensors"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

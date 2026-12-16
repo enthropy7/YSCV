@@ -1,13 +1,18 @@
 # yscv-tensor
 
-SIMD-accelerated tensor library. 159 `Tensor` operations in `ops/`, f32/f16/bf16 support, NumPy-style broadcasting, 32-byte aligned memory.
+N-dimensional tensors with f32, f16 and bf16 storage. Use the fallible
+arithmetic methods when your application accepts variable input shapes.
 
-```rust,ignore
+```rust
 use yscv_tensor::Tensor;
 
-let a = Tensor::from_vec(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?;
-let b = Tensor::ones(vec![2, 3]);
-let c = (&a + &b)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let a = Tensor::from_vec(vec![2, 3], vec![1., 2., 3., 4., 5., 6.])?;
+    let b = Tensor::ones(vec![2, 3])?;
+    let c = a.add(&b)?;
+    assert_eq!(c.data(), &[2., 3., 4., 5., 6., 7.]);
+    Ok(())
+}
 ```
 
 ## Features
@@ -16,21 +21,16 @@ let c = (&a + &b)?;
 - **Broadcasting**: automatic shape expansion following NumPy rules
 - **SIMD**: runtime dispatch for NEON (aarch64) and SSE2/AVX (x86_64)
   through cached `yscv-cpu` feature detection
-- **Aligned memory**: 32-byte aligned allocations for AVX
+- **Aligned memory**: `AlignedVec` allocations are aligned to at least 64 bytes
 - **Operations**: arithmetic, matmul, transpose, reshape, slice, gather, scatter, reduce, clamp, pad, concat, split, topk, sort
 
 Gather and scatter use tensor coordinates for smaller index shapes. Index
 tensors must have the same rank as the indexed tensor. Gather returns zero
 for invalid index values, scatter skips them, and scatter-add reports an error.
 
-## Optional Features
+## Checks
 
-```toml
-[features]
-mkl = []      # Intel MKL BLAS backend
-armpl = []    # Arm Performance Libraries backend
+```sh
+cargo test -p yscv-tensor
+cargo bench -p yscv-tensor --bench tensor_elementwise_modes
 ```
-
-## Tests
-
-207 tests covering shapes, broadcasting, dtypes, edge cases.

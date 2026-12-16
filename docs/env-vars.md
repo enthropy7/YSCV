@@ -247,7 +247,7 @@ Requires the `profile` Cargo feature where noted. See
 
 | Variable | Default | Effect |
 |---|---|---|
-| `YSCV_GPU_FP32=1` | unset (f16 when supported) | Force f32 compute instead of `SHADER_F16`. fp16 carries 1–2 % drift on Conv-heavy graphs — invisible after detection NMS, but it matters for bit-level checks against CPU/ORT. |
+| `YSCV_GPU_FP32=1` | unset (f16 when supported) | Presence disables automatic `SHADER_F16` selection. Unset the variable to restore automatic selection. |
 | `FORCE_F32_CONV=1` | unset | Force the f32 `conv_gemm` pipeline for conv dispatch. **Unprefixed name.** |
 | `USE_V2_CONV=1` | unset | Select the v2 conv pipeline when `oc > 48`. **Unprefixed name.** |
 
@@ -258,7 +258,7 @@ Cargo feature. They will not show up in `runtime_config_report()`.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `YSCV_MPS_PIPELINE=1` | unset | Enable the MPSGraph pipeline. See [`mpsgraph-guide.md`](mpsgraph-guide.md). |
+| `YSCV_MPS_PIPELINE=<N>` | `3` | Number of MPSGraph slots allocated per plan, clamped to 1 through 8. See [`mpsgraph-guide.md`](mpsgraph-guide.md). |
 | `METAL_DEBUG=1` | unset | General Metal compile/record tracing, including softmax shape decisions and in-place aliasing counts. |
 | `MPSGRAPH_DEBUG=1` | unset | Trace MPSGraph op construction during graph build. |
 | `METAL_COMPARE=1` | unset | Keep the CPU reference pre-pass and compare every Metal buffer against it. Also forces the CPU shape-discovery walk that is otherwise skipped for fully-known graphs. |

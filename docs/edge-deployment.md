@@ -1,70 +1,39 @@
-# Edge Deployment: Memory Budget
+# Edge deployment
 
-Memory budget for the `FramePipeline` ring buffer at common edge
-resolutions. All numbers assume **4 ring slots** (the recommended default for
-3-stage capture/process/output with 1 spare).
+## Budget the frame buffers
 
-## YUV420 capture (1.5 bytes/pixel)
+[`FramePipeline`](../crates/yscv-video/src/frame_pipeline.rs) preallocates
+`capacity` slots of `max_frame_bytes` bytes each. A three-stage pipeline
+can start with four slots. Choose a positive capacity and budget for the
+largest frame that can arrive. Include row padding and all planes.
 
-| Resolution  | Pixels     | Bytes/frame | 4 slots  | 8 slots  |
-|-------------|------------|-------------|----------|----------|
-| 640x480     |    307 200 |      460 KB |   1.8 MB |   3.6 MB |
-| 1280x720    |    921 600 |     1.35 MB |   5.4 MB |  10.8 MB |
-| 1920x1080   |  2 073 600 |     3.04 MB |  12.2 MB |  24.3 MB |
-| 3840x2160   |  8 294 400 |    12.15 MB |  48.6 MB |  97.2 MB |
+For tightly packed 8-bit frames with even dimensions, planar YUV420
+and NV12 use `width × height × 3 / 2` bytes. RGB8 uses `width × height × 3`.
+The table shows only the pixel buffers, in MiB (1,048,576 bytes).
 
-## NV12 capture (1.5 bytes/pixel)
-
-Same as YUV420 -- identical byte count, different plane layout.
-
-## RGB8 (3 bytes/pixel, post-conversion or direct capture)
-
-| Resolution  | Pixels     | Bytes/frame | 4 slots  | 8 slots  |
-|-------------|------------|-------------|----------|----------|
-| 640x480     |    307 200 |      900 KB |   3.6 MB |   7.2 MB |
-| 1280x720    |    921 600 |     2.70 MB |  10.8 MB |  21.6 MB |
-| 1920x1080   |  2 073 600 |     6.08 MB |  24.3 MB |  48.6 MB |
-| 3840x2160   |  8 294 400 |    24.30 MB |  97.2 MB | 194.4 MB |
-
-## Sizing the `max_frame_bytes` parameter
-
-Pass the **largest** frame size your pipeline will encounter:
-
-```
-max_frame_bytes = width * height * bytes_per_pixel
-```
-
-For a YUV420 pipeline at 720p:
+| Resolution | NV12, 4 slots | NV12, 8 slots | RGB8, 4 slots | RGB8, 8 slots |
+|---|---:|---:|---:|---:|
+| 640 × 480 | 1.76 | 3.52 | 3.52 | 7.03 |
+| 1280 × 720 | 5.27 | 10.55 | 10.55 | 21.09 |
+| 1920 × 1080 | 11.87 | 23.73 | 23.73 | 47.46 |
+| 3840 × 2160 | 47.46 | 94.92 | 94.92 | 189.84 |
 
 ```rust
-let pipeline = FramePipeline::new(4, 1280 * 720 * 3 / 2);
+use yscv_video::{FramePipeline, PipelineDetection};
+
+fn main() {
+    let bytes_per_slot = 1280 * 720 * 3 / 2;
+    let _pipeline = FramePipeline::new(4, bytes_per_slot);
+    println!("pixel buffers {} bytes", 4 * bytes_per_slot);
+    println!("bytes per detection {}", std::mem::size_of::<PipelineDetection>());
+}
 ```
 
-For an RGB8 pipeline at 1080p:
-
-```rust
-let pipeline = FramePipeline::new(4, 1920 * 1080 * 3);
-```
-
-## Detection storage
-
-Each `PipelineDetection` is 24 bytes (bbox: 4xf32 + score: f32 + class_id:
-usize). The per-slot `Vec<PipelineDetection>` starts empty and grows on first
-use; after warmup it stays at peak capacity with no further allocations.
-
-For YOLO workloads the typical peak is 20-100 detections per frame (< 2.4 KB),
-negligible relative to frame data.
-
-## Recommended configurations
-
-| Class             | Resolution | Slots | Total RAM  |
-|-------------------|------------|-------|------------|
-| Low-power (e.g. Raspberry Pi 4, small Rockchip) | 640x480    | 4     |     1.8 MB |
-| Mid-range edge AI | 1280x720   | 4     |     5.4 MB |
-| High-end edge AI  | 1920x1080  | 4     |    12.2 MB |
-| Desktop GPU       | 3840x2160  | 8     |    97.2 MB |
-| 256 MB RAM class  | 640x480    | 3     |     1.4 MB |
-| Multi-core NPU SoC (RK3588 etc.) | 1920x1080 | 4 | 12.2 MB |
+Detection storage grows with each slot's vector capacity. The size of
+`PipelineDetection` depends on the target because `class_id` is a `usize`.
+Also budget for the camera, conversion scratch space, model weights,
+activations and encoder buffers. See the [edge example](../examples/src/edge_pipeline.rs)
+for the complete capture, processing and output stages.
 
 ## CPU build tuning for ARM SBCs
 
@@ -89,13 +58,12 @@ performance on the table. On an Orange Pi Zero 3 (Cortex-A53) this alone is
 
 ## 32-bit ARM (ARMv7 / Cortex-A7)
 
-The section above is aarch64. On **32-bit ARM** (`target_arch = "arm"`, e.g. the
-Cortex-A7 core) NEON is a separate story: the intrinsics and the
-arm `target_feature` are both unstable, so the NEON kernels are gated behind the
-`neon-v7` feature (default-on for `yscv-imgproc`, `yscv-kernels`, `yscv-video`)
-and need a **nightly** compiler. Unlike aarch64, NEON is not in the ARMv7
-baseline and there is no runtime NEON check on this arch — it is a compile-time
-commitment — so enable it explicitly for a NEON-capable board:
+On 32-bit ARM, the default `neon-v7` feature in `yscv-imgproc`,
+`yscv-kernels` and `yscv-video` requires nightly. The
+[CPU detector](../crates/yscv-cpu/src/detect_arm.rs) reads the Linux
+hardware capabilities at runtime. Building the entire binary with
+`+neon` can also emit NEON outside guarded kernels. Use this build
+only for a known NEON-capable target with a matching cross-linker.
 
 ```bash
 # Tuned ARMv7 NEON build (Cortex-A7):
@@ -103,16 +71,14 @@ RUSTFLAGS="-C target-feature=+neon -C target-cpu=cortex-a7" \
   cargo +nightly build --release --target armv7-unknown-linux-gnueabihf
 ```
 
-Without `+neon` the gated inline asm fails to build (`register class ... requires
-the neon target feature`); the `neon-v7` code is otherwise inert on non-NEON
-targets. This path is exercised on CI (a nightly `armv7-unknown-linux-gnueabihf`
-`cargo check`) so it cannot rot unnoticed.
+[CI](../.github/workflows/ci.yml) checks the ARMv7 path in `yscv-imgproc`
+and `yscv-kernels` using nightly and `-C target-feature=+neon`.
 
-## Rockchip NPU acceleration (`rknn` feature)
+## Rockchip NPU acceleration
 
-Enable with `--features rknn` on `yscv-kernels`. Binary runs everywhere: on
-non-Rockchip hosts the NPU path is inert (no link-time dependency on
-`librknnrt.so`, it is resolved via `dlopen` at startup).
+Enable `rknn` on `yscv-kernels`. The runtime library is loaded dynamically.
+Start with the [single-input application](cookbook.md#rockchip-npu-rknn).
+The following fragments assume an existing model and prepared inputs.
 
 ### Runtime detection
 
@@ -129,10 +95,9 @@ if rknn_available() {
 }
 ```
 
-`ContextPool` creates one `RknnBackend` per core mask and cheaply dispatches
-frames round-robin across them. On RK3588 this gives near-linear scaling
-across 3 NPU cores; on RV1106 the single-core pool still exposes the same
-API.
+`ContextPool` creates a context per core mask and dispatches calls
+round-robin. The example uses three cores on RK3588. Check the target
+runtime before using core masks.
 
 ### RV1103 / RV1106 (32-bit ARM, uClibc-ng)
 
@@ -162,12 +127,13 @@ uClibc folds `librt` and `libutil` into libc while std still passes
 `-lrt -lutil`; if the link stops there, add `-L` to a directory holding empty
 `librt.a` / `libutil.a` stubs.
 
-### Pipelined submit/wait (overlap CPU marshaling with NPU compute)
+### Pipelined inference
 
-`dispatch_roundrobin` picks a free core but then *blocks* until that core
-completes. For maximum throughput, use `RknnPipelinedPool` — it
-pre-allocates an `RknnMem` per input / output per slot, pins each slot to
-a physical core, and exposes non-blocking `submit` + `wait`:
+`dispatch_roundrobin` blocks until the selected context finishes.
+`RknnPipelinedPool` provides separate submit and wait calls. The loop
+below assumes `frames` yields prepared byte vectors and `consume` handles
+each output vector. Wait for the oldest result before reusing its slot.
+Drain the queue after the last input, even for a short stream.
 
 ```rust
 use std::collections::VecDeque;
@@ -178,69 +144,45 @@ let pool = RknnPipelinedPool::new(
     &[NpuCoreMask::Core0, NpuCoreMask::Core1, NpuCoreMask::Core2],
 )?;
 
-// Prime the pipeline, then steady-state submit new frame + collect oldest.
 let mut in_flight: VecDeque<RknnInferenceHandle> = VecDeque::new();
-for _ in 0..pool.slot_count() {
-    in_flight.push_back(pool.submit(&[("images", &frame_bytes)])?);
+for frame in frames {
+    if in_flight.len() == pool.slot_count() {
+        let oldest = in_flight.pop_front().ok_or("missing inference handle")?;
+        consume(pool.wait(oldest)?);
+    }
+    in_flight.push_back(pool.submit(&[("images", &frame)])?);
 }
-loop {
-    let oldest = in_flight.pop_front().unwrap();
-    let outputs = pool.wait(oldest)?;  // another core is running meanwhile
-    let new = next_frame();
-    in_flight.push_back(pool.submit(&[("images", &new)])?);
-    consume(outputs);
+while let Some(handle) = in_flight.pop_front() {
+    consume(pool.wait(handle)?);
 }
 ```
 
-`RknnInferenceHandle` is `#[must_use]`; over-submitting (more outstanding
-handles than the pool's slot count) is safe — `submit` transparently
-waits on the oldest slot's previous `AsyncFrame` before reusing its
-memory. The pool is `Sync` and fine to share across capture / post-process
-threads.
+### Camera buffers and DMA-BUF
 
-### Zero-copy V4L2 → NPU
+A [V4L2 frame guard](../crates/yscv-video/src/v4l2.rs) holds the dequeued
+buffer until the guard is dropped. Dropping it lets the camera reuse the
+memory. A saved buffer index or file descriptor alone cannot preserve the
+frame. For a first integration, convert or copy the pixels into an owned
+model input while the guard is live, then release the frame.
 
-DMA-BUF is the critical latency/memory win on 256 MB boards. The kernel
-driver writes a frame directly into a physical page, and we hand that page
-to the NPU without any CPU copy:
-
-```rust
-use yscv_kernels::RknnBackend;
-use yscv_video::V4l2Camera;
-
-let (idx, _) = camera.capture_frame_indexed()?;
-let fd = camera.export_dmabuf(idx)?;          // VIDIOC_EXPBUF
-let virt = camera.buffer_mut(idx)?;
-let mem = rknn.wrap_fd(fd, virt, 0)?;         // rknn_create_mem_from_fd
-rknn.bind_input_by_name(&mem, "images")?;
-rknn.run_bound()?;                             // no memcpy, NPU reads camera page
-```
-
-Pair this with preallocated output `RknnMem` buffers (`rknn.alloc_mem(sz)` +
-`bind_output_by_name`) so **no** heap traffic happens per frame.
+Direct sharing requires compatible pixel format, stride, dimensions and
+synchronization. [`RknnBackend::wrap_fd`](../crates/yscv-kernels/src/rknn/backend.rs)
+is unsafe. A device-specific integration must keep the descriptor and
+mapping valid, prevent writes by the camera during the entire read and
+complete all device access before requeuing. Use the copying path if
+the integration cannot guarantee that lifetime.
 
 ### SRAM for hot tensors
 
-RK3588 and RK3576 have on-chip SRAM the NPU can address directly. Allocate
-hot intermediate tensors there to skip DDR bandwidth:
-
-```rust
-let scratch = rknn.alloc_sram(1 << 20)?;   // 1 MB
-rknn.bind_internal_mem(&scratch)?;
-```
-
-Check availability with `RknnBackend::mem_size()` before requesting:
-
-```rust
-let mem = rknn.mem_size()?;
-if mem.sram_free_bytes > needed {
-    // safe to allocate
-}
-```
+If the runtime exposes SRAM, check `rknn.mem_size()?` for
+`internal_bytes` and `sram_free_bytes`. Use `alloc_sram` and
+`bind_internal_mem` only when the complete required buffer fits.
+Keep bound memory alive until the context has finished using it.
+Handle allocation failures even after checking the reported capacity.
 
 ### Async pipeline (overlapped execution)
 
-Submit frame N while frame N−1 is still running on another core:
+After binding inputs and outputs, overlap CPU work with a device request.
 
 ```rust
 let frame_id = 42;
@@ -249,8 +191,9 @@ let handle = rknn.run_async_bound(frame_id, /*deadline_ms=*/ 5)?;
 let outputs = rknn.wait(handle)?;
 ```
 
-`AsyncFrame` implements `Drop`; forgetting to `wait()` is still safe (the
-handle blocks on drop) but yields a debug warning.
+Call `wait` explicitly before reusing buffers. Dropping `AsyncFrame`
+discards the result and emits a warning in debug builds. Its destructor
+does not wait for the NPU.
 
 ### Performance profiling
 
@@ -262,7 +205,7 @@ let rknn = RknnBackend::load_with_perf(&bytes)?;
 rknn.run(&[&rgb])?;
 let perf = rknn.perf_detail()?;
 for op in &perf.per_op {
-    println!("{:>4}us  {}  ({})", op.duration_us, op.name, op.op_type);
+    println!("{:>4}us  {}", op.duration_us, op.op_name);
 }
 println!("total: {}us", perf.total_us);
 ```
@@ -274,24 +217,15 @@ println!("total: {}us", perf.total_us);
 | Single stream, lowest latency           | `Core0`                    |
 | Two independent streams                 | `Core0` + `Core1`          |
 | Detect + ReID + classify pipeline       | one core per stage         |
-| Batched throughput                      | `All` + `set_batch_core_num(3)` |
+| Batched throughput                      | `set_batch_core_num(3)` on a compatible runtime |
 
-### MPP zero-copy (hardware-decoded video → NPU)
+### External media buffers
 
-When you decode H.264/HEVC through Rockchip MPP, the resulting frame already
-lives in NPU-addressable memory. Skip the V4L2 path entirely and wrap the
-MPP block directly:
-
-```rust
-let mb_blk: *mut c_void = mpp_buffer_get_mpp_buffer(buf); // from MPP SDK
-// SAFETY: mb_blk is a valid MB_BLK; the MPP buffer outlives `mem`.
-let mem = unsafe { rknn.wrap_mb_blk(mb_blk, /*offset=*/ 0)? };
-rknn.bind_input_by_name(&mem, "images")?;
-rknn.run_bound()?;
-```
-
-Same zero-copy guarantees as DMA-BUF, but for the H.264 → NPU pipeline
-instead of camera → NPU.
+`RknnBackend::wrap_mb_blk` expects a valid block from a compatible external
+media runtime. Keep its owner alive throughout device access and verify
+the tensor layout. [`yscv-video-mpp`](../crates/yscv-video-mpp/README.md)
+provides H.264 encoding from NV12 DMA-BUF input. It does not supply a
+decoder or these media block handles.
 
 ### Dynamic-shape matmul (LLM batching, attention)
 
@@ -324,47 +258,22 @@ println!("scale[0..4] = {:?}, zp[0..4] = {:?}", &q.scale[..4.min(q.scale.len())]
 
 ### Custom operators with Rust callbacks
 
-Operators not covered by the RKNN op set can be implemented as a custom op
-with either an embedded OpenCL kernel, a Rust callback, or both. Up to
-`MAX_CUSTOM_OP_SLOTS` (= 16) Rust handlers may be active per process.
+See [the callback interfaces](../crates/yscv-kernels/src/rknn/custom_op.rs)
+for `CustomOpHandler`, `CustomOpContext` and `CustomOpTensor`. Register
+a CPU handler using `CustomOp::cpu(name).with_handler(handler)` and
+`register_custom_ops`. Retain the registration throughout inference.
 
-```rust
-use yscv_kernels::{CustomOp, CustomOpHandler, CustomOpContext, CustomOpTensor, CustomOpTarget};
-use std::sync::Arc;
-
-struct MyDecoder;
-impl CustomOpHandler for MyDecoder {
-    fn compute(
-        &self,
-        _ctx: &mut CustomOpContext<'_>,
-        ins: &[CustomOpTensor<'_>],
-        outs: &[CustomOpTensor<'_>],
-    ) -> Result<(), yscv_kernels::KernelError> {
-        // SAFETY: SDK guarantees buffers are CPU-mapped and live for this call.
-        let src = unsafe { ins[0].as_bytes() };
-        let dst = unsafe { outs[0].as_bytes_mut() };
-        // … your op logic …
-        dst[..src.len()].copy_from_slice(src);
-        Ok(())
-    }
-}
-
-let op = CustomOp::cpu("MyDecoder")
-    .with_handler(Arc::new(MyDecoder));
-let _registration = rknn.register_custom_ops(vec![op])?;
-// Hold _registration alive for the lifetime of the RknnBackend.
-```
-
-For pure OpenCL ops (no Rust callback), drop `with_handler(...)` and pass
-`with_kernel_source(/* OpenCL C string */)` instead.
+Check the input and output count, element type, layout and byte sizes
+before accessing buffers. Limit views to the callback lifetime and
+respect the mapping and aliasing requirements of the runtime. A device
+with the mini runtime may lack the required custom operator functions.
 
 ### On-device ONNX → RKNN compilation (limitations)
 
-The on-device `librknn_api.so` (rknn-toolkit2-lite) exposes only
-`rknn_init / rknn_build / rknn_export_rknn`. There is **no SDK function**
-to set `target_platform`, `quantized_dtype`, channel `mean_values` /
-`std_values`, output node list, or per-op precision overrides — those live
-exclusively in the **offline host-side Python toolkit2**:
+The [YSCV conversion helper](../crates/yscv-kernels/src/rknn/compile.rs)
+accepts an optional calibration dataset. For target selection, input
+normalization or per-op precision settings, convert on the host. Adapt
+this example to your model and toolkit version.
 
 ```python
 from rknn.api import RKNN

@@ -1,29 +1,45 @@
-# yscv Ecosystem Capability Matrix
+# YSCV capability matrix
 
-This inventory covers the public Rust inference and vision libraries.
+Use this page to choose a crate and identify what to test on the target
+device. The links describe the development branch. For changes since the
+published release, see [migration notes](api-stability.md#migrating-from-020).
 
-## Status Legend
-- `Implemented`: production-ready baseline exists in workspace crates with tests.
-- `Partial`: baseline exists but parity/scale/perf is incomplete.
-- `Planned`: no production-grade implementation yet.
+## Inference and numerical operations
 
-## Capability Matrix
-| Area | Python Parity Target | Status | yscv Surface Today | Primary Gap To Close |
-| --- | --- | --- | --- | --- |
-| Tensor core and layout | NumPy tensor creation/layout/broadcast/reduction baseline | Implemented | `yscv-tensor` (159 ops on `Tensor` in `ops/`: creation, broadcast, add/sub/mul/div/pow/min/max elementwise, neg/abs/exp/ln/sqrt/reciprocal/sign/floor/ceil/round/clamp/scale/add_scalar unary, sum/mean/max_value/min_value/argmax/argmin/var/std_dev + axis reductions, transpose_2d/permute/unsqueeze/squeeze/cat/stack/select/narrow shape ops, eq/gt/lt/all_finite comparisons, where_cond/masked_fill/scatter/gather/scatter_add/topk/triu/tril/eye/repeat advanced ops, FP16/BF16 native dtype storage) | — |
-| CPU numeric kernels | NumPy/SciPy/PyTorch CPU operator runtime | Implemented | `yscv-kernels` (adaptive + configurable threaded CPU matmul, elementwise/relu/sigmoid/gelu/silu/mish/dropout, softmax/log-softmax/logsumexp/layer-norm/rms-norm/group-norm/batch-norm, NHWC pooling/convolution/depthwise-conv/separable-conv/deformable-conv/transposed-conv, scaled dot-product attention, embedding lookup; **GPU backend** via wgpu: tiled matmul, elementwise, relu, sigmoid, softmax, conv2d, pooling, batch_norm, layer_norm, transpose compute shaders; GPU buffer pool; multi-device scheduling) | Deepen SIMD/zero-copy hot-path coverage |
-| Kolmogorov–Arnold layers | efficient-kan / pykan B-spline KAN inference | Partial | `yscv-kernels` `KanLinear` (cubic B-spline KAN on a uniform grid, efficient-kan parameters; active-basis evaluation, NEON / AVX / SSE4.1 / scalar, bitwise identical across paths; `kan_sensor` example with a `.kan` weight format) | ONNX import, INT8 |
-| Image processing primitives | OpenCV/scikit-image/Pillow core transforms | Implemented | `yscv-imgproc` (183 free public functions in `ops/`: grayscale/HSV/BGR/LAB/YUV conversions, nearest+bilinear resize, box/Gaussian/median/bilateral blur, morphology suite, Sobel/Laplacian/Canny edges, binary/Otsu/adaptive thresholding, connected-component labeling, template matching (SSD+NCC), contour detection, filter2d, pad/crop, histogram+equalize+CLAHE, flip/rotate, affine+perspective warp, Harris/FAST corners, Hough lines/circles, Gaussian pyramid, distance transform, integral image, NMS, ORB/SIFT/SURF/BRIEF descriptors, Lucas-Kanade+Farneback optical flow, watershed, HOG descriptors, convex hull, min-area rect, homography (4pt DLT + RANSAC), ellipse fitting, Douglas-Peucker, inpainting, camera calibration, stereo matching, drawing primitives) | — |
-| Video/Camera I/O | OpenCV-like cross-platform capture and frame pipeline | Implemented | `yscv-video` (native camera I/O via `nokhwa` (V4L2/AVFoundation/MediaFoundation); H.264 software decoder: 8-bit Baseline/Main/High, I/P/B slices, CAVLC, CABAC, motion compensation, deblocking, weighted prediction and scaling lists, reference-tested High 10 progressive 4:2:0 I/P/B pictures with short-term references and flat scaling lists; reference-tested software HEVC Main/Main 10 IDRs with split coding and transform trees, 4×4 transform skip, 16×16 to 64×64 CTUs, deblocking, SAO, WPP and tiles, reference-tested open GOPs with CRA and leading pictures, independent slices and dependent segments at CTU boundaries with cross-slice deblocking and SAO, reference-tested P/B pictures with multiple short-term and long-term references from the SPS or slice header, spatial and temporal motion predictors, fractional motion, weighted prediction, and full-size, rectangular or asymmetric prediction blocks, reference-tested software AV1 lossless monochrome and 4:2:0, 4:2:2 and 4:4:4 key frames at 8/10/12 bits, with 64×64 and 128×128 superblocks, multiple tiles, chroma-from-luma prediction, palettes and intra block copy, unsupported software AV1 frames return errors, experimental reconstruction for other HEVC streams; hardware decode backends: VideoToolbox, VA-API for progressive H.264 Constrained Baseline/Main/High 8-bit and HEVC Main/Main 10 4:2:0 with explicit short-term references, weighted prediction, WPP, tiles and dependent segments, NVDEC, MediaFoundation; MP4 + MKV/WebM container parsing; streaming `Mp4VideoReader` + `FrameStream`; audio metadata for AAC/ALAC/Opus/Vorbis/MP3/FLAC; YUV420→RGB8 BT.601 conversion with NEON+SSE2+AVX2 paths; checked strided RGB8/BGRA8/RGB565 surfaces with cached nearest-neighbor plans and SSSE3/NEON contiguous conversion; latest-frame broadcast with independent readers, timestamps and close/deadline semantics) | — |
-| Rockchip video encoding | Hardware H.264 output | Partial | `yscv-video-mpp` accepts NV12 DMA-BUF frames with the `mpp` feature | Verify encoded streams on supported boards |
-| Detection runtime | Practical object/face detection baseline | Implemented | `yscv-detect` (full YOLOv8 + YOLOv11 ONNX inference pipelines: `detect_yolov8_from_rgb`, `decode_yolov8_output`, `decode_yolov11_output`, `yolov8_coco_config`, `yolov11_coco_config`, `letterbox_preprocess`; `ModelDetector` config with `postprocess_detections` and `preprocess_rgb8_for_model`; heatmap detection (`detect_from_heatmap`); NMS hard/soft/batched; anchor generation; RoI pool/align; scratch buffer reuse; `detect_people_from_rgb8` / `detect_faces_from_rgb8` helpers) | — |
-| Model portability | ONNX import compatibility | Implemented | `yscv-onnx` (122 CPU op match arms in `runner/dispatch.rs` covering opset 22; quantized runtime ops, trig/hyperbolic, logical, activation, spatial, misc; NCHW<->NHWC conversion; graph optimizer with Conv+ReLU/BN+ReLU fusion; dynamic shape; `OnnxDtype` enum with Float32/Float16/Int8/UInt8/Int32/Int64/Bool, `OnnxTensorData` with quantize/dequantize; CPU perf varies by model/hardware: ~1.07× behind ORT single-thread on x86 Zen 4 and ~1.5-1.6× faster than ORT on the Orange Pi Zero 3 (Cortex-A53) Siamese tracker (see `performance-benchmarks.md`); supports YOLO11n opset 22 where onnxruntime/tract fail) | — |
-| Inference deployment | Graph optimization and quantization | Implemented | `yscv-onnx` graph fusion, constant folding and quantized ONNX execution | Model packaging/export tooling |
-| Accelerator backends | CUDA/Metal/Vulkan/other acceleration parity track | Implemented | `yscv-kernels` `gpu` feature: wgpu compute backend (Vulkan/Metal/DX12) with tiled matmul, elementwise, activation, conv2d, pooling, batch_norm, layer_norm, softmax, transpose shaders; multi-device scheduling (`MultiGpuBackend`, `SchedulingStrategy::RoundRobin/DataParallel/Manual`); GPU buffer pool; **Metal-native pipeline** (`metal-backend` feature): compiled execution plans with tiled f16 conv GEMM (BM=64, BN=64, BK=16, 16 accumulators/thread), f16 weight pre-packing (half bandwidth), parallel softmax with shared-memory reduction, fast_divmod im2col, zero-cost buffer aliasing, fused command buffers; **MPSGraph pipelined `submit`/`wait` API** (triple-buffered by default via `YSCV_MPS_PIPELINE`, multi-input models, f16 end-to-end with NEON `vcvt_f32_f16` widening, zero ObjC allocs in hot path — measured ~4.4× ORT CoreML throughput on the Siamese tracker, Apple M1) | f16 inter-op buffers, further CoreML parity |
-| API/release governance | Semver policy + compatibility notes + publish automation | Implemented | `docs/api-stability.md` (stability tiers, semver policy, release checklist, publish order), `CHANGELOG.md`, `scripts/publish.sh` (dependency-ordered publish), `scripts/bump-version.sh` | — |
-| Reference apps | Rust inference and benchmarks | Implemented | `apps/bench`, `apps/llm-bench` and 16 examples including `yolo_detect` | Expand real-world examples |
+| Task | Entry point | What to check |
+|---|---|---|
+| Start a CPU application | [`yscv::prelude`](../crates/yscv/README.md) | Import image, video and detection APIs from their own crates. |
+| Load and run ONNX | [`OnnxLoader` and `OnnxRunner`](onnx-inference.md) | Check names, shapes, data types, opset and operator attributes against a known input and output. |
+| Check operator support | [CPU dispatch](../crates/yscv-onnx/src/runner/dispatch.rs) | The count of dispatch entries does not establish full coverage of an opset. Check the relevant operator implementation and tests. |
+| Edit or quantize a model | [`yscv-onnx`](../crates/yscv-onnx/README.md) | Edit the decoded model and build another executable. Validate quantized outputs against a floating-point reference. |
+| Run a decoder with cached keys and values | [KV cache](../crates/yscv-onnx/src/runner/kv_cache.rs) and [LLM benchmark](../apps/llm-bench/README.md) | Match the export's cache names and shapes. Measure prefill and token generation separately. |
+| Create and transform tensors | [`yscv-tensor`](../crates/yscv-tensor/README.md) | Verify layout, strides and broadcast dimensions. Reshaping alone preserves element order. |
+| Use matrix, convolution, attention or spline kernels | [`yscv-kernels`](../crates/yscv-kernels/README.md) | Check CPU dispatch and input dimensions. `KanLinear` supports cubic splines on a uniform grid for inference. |
+| Tune parallel execution | [`yscv-cpu`](../crates/yscv-cpu/README.md) and [`yscv-threadpool`](../crates/yscv-threadpool/README.md) | Measure the intended number of sessions and application threads. A larger pool can increase latency. |
 
-## Update Protocol
-- After every feature change, update this matrix if coverage status/gaps changed.
-- Do not mark `Implemented` without executable evidence (tests/benchmarks/repro run).
-- Keep `context.md` and `AGENTS.md` aligned with this matrix.
+## Images, detection and video
+
+| Task | Entry point | What to check |
+|---|---|---|
+| Decode, resize and transform images | [`yscv-imgproc`](../crates/yscv-imgproc/README.md) | Match channel order, pixel range and tensor layout to the model. |
+| Decode YOLO outputs, apply NMS or extract regions | [`yscv-detect`](../crates/yscv-detect/README.md) | Check output layout and undo letterboxing. Enable `onnx` to run the model through the detection helpers. |
+| Read video files or camera frames | [`yscv-video`](video-pipeline.md) | Test the actual container, codec profile, bit depth and frame types. Camera capture needs `native-camera`. |
+| Decode AV1 | [Codec coverage](../crates/yscv-video/README.md#capabilities) | The software path supports a subset of lossless key frames. The hardware path requires a compatible NVDEC device. |
+| Encode H.264 on Rockchip | [`yscv-video-mpp`](../crates/yscv-video-mpp/README.md) | Enable `mpp` on 64-bit Linux. Verify NV12 DMA-BUF input, the MPP library and the encoded stream on the board. |
+
+## Optional inference backends
+
+| Backend | Configuration | Validation |
+|---|---|---|
+| BLAS | [Accelerate or OpenBLAS](feature-flags.md#backend-features) | Compare with the default CPU path at the same batch size and thread count. |
+| wgpu | [`gpu`](gpu-backend-guide.md) | Confirm adapter selection, operator coverage, precision and end-to-end latency including transfers. |
+| Metal and MPSGraph | [`metal-backend`](mpsgraph-guide.md) on macOS | Compile the target input shapes and compare all named outputs with CPU results. |
+| Rockchip RKNN | [`rknn`](edge-deployment.md) | Use a compatible converted model and device runtime. Check the API subset supported by the board. |
+
+## Verification
+
+Run the [quickstart](../QUICKSTART.md) for a model-free smoke test. Use
+[the examples](../examples/README.md) with representative inputs and
+[the release checklist](api-stability.md#release-checklist) for workspace
+checks. When changing coverage, update the relevant row, link the test
+or runnable example and record any target-specific limits.

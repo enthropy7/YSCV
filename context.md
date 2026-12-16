@@ -3,8 +3,7 @@
 Current state of the yscv framework.
 
 Project priority is CPU inference on edge devices (Cortex-A SBCs,
-low-power x86, drone boards). Other backends — wgpu, MPSGraph, RKNN,
-BLAS — are opt-in extensions and keep widening. See
+low-power x86). GPU and RKNN backends are opt-in. See
 [`README.md`](README.md) and [`AGENTS.md`](AGENTS.md) for the rules
 and PR workflow.
 
@@ -26,22 +25,27 @@ yscv workspace
 └── yscv                 ← Facade re-exporting cpu, tensor, kernels and onnx
 ```
 
+## Verification
+
+Run `cargo test --workspace` for the local test total. Target and feature
+selection affect which tests run. `bash scripts/check-doc-counts.sh`
+checks the API and shader counts below against source.
+
 ## Metrics
 
 | Metric | Value |
 |--------|-------|
-| Tests | **1,669 passing**, 19 ignored (Linux host, `cargo test --workspace`) |
 | ONNX operators | **122** |
 | Tensor methods | **159** |
 | Imgproc ops | **183** |
 | WGSL + Metal shaders | **61 + 4** |
-| SAFETY-commented unsafe blocks | **256** |
+| Unsafe blocks in the ten files checked by `scripts/check-safety-comments.sh` | **256** |
 | Fuzz targets | **5** |
 
 ## Build
 
 - Edition 2024, MSRV 1.94
 - Release: `lto = "thin"`, `codegen-units = 1`
-- BLAS: Accelerate (macOS), OpenBLAS (Linux)
+- BLAS uses Accelerate on macOS and optional OpenBLAS on Linux and Windows
 - GPU: wgpu (Vulkan/Metal/DX12) + Metal-native
 - NPU: RKNN (Rockchip, `--features rknn`)

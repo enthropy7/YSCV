@@ -54,8 +54,9 @@ YSCV_ALLOW_SMT=1                    let `OnnxRunner::with_threads(N)` go above p
 
 Full semantics and every other yscv env var: [`docs/env-vars.md`](../../docs/env-vars.md).
 
-## Status
+## Integration
 
-Library; no `cargo run` entry point. Used internally by `yscv-onnx::OnnxRunner`
-when `YSCV_POOL=yscv` is set; otherwise inactive. See `crates/yscv-onnx/README.md`
-for the consumer-facing knob.
+Kernels and `OnnxRunner` use the scope interface in default builds.
+`AmbientRayonScope` delegates to Rayon. `YSCV_POOL=yscv` selects the
+custom pool for supported paths. See the [runner guide](../../docs/onnx-inference.md#cpu-threads)
+for thread count selection.

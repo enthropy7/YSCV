@@ -2,14 +2,18 @@
 
 Object detection pipeline: YOLOv8/v11 decoding, NMS, heatmap detection, ROI pooling, and anchor generation.
 
-```rust,ignore
-use yscv_detect::*;
+The example keeps the higher-scoring box when two detections overlap.
 
-let detections = detect_people_from_rgb8(width, height, &rgb_data, 0.5, 3, 0.45, 100)?;
-for det in &detections {
-    println!("{}: {:.0}% at ({}, {}, {}, {})",
-        det.label, det.score * 100.0, det.x, det.y, det.w, det.h);
-}
+```rust
+use yscv_detect::{BoundingBox, Detection, non_max_suppression};
+
+let bbox = BoundingBox { x1: 0.0, y1: 0.0, x2: 40.0, y2: 20.0 };
+let candidates = [
+    Detection { bbox, score: 0.6, class_id: 0 },
+    Detection { bbox, score: 0.9, class_id: 0 },
+];
+let kept = non_max_suppression(&candidates, 0.5, 100);
+assert_eq!(kept, vec![candidates[1]]);
 ```
 
 ## Features
@@ -21,13 +25,13 @@ for det in &detections {
 - **Anchors**: multi-scale anchor generation for SSD/Faster R-CNN
 - **Scratch buffers**: zero-alloc detection with reusable scratch objects
 
-## Optional Features
+## ONNX integration
 
-```toml
-[features]
-onnx = []  # ONNX model inference via yscv-onnx
+Enable `onnx` for `detect_yolov8_from_rgb` and `detect_yolov8_onnx`.
+The RGB helper takes interleaved f32 values in `[0, 1]`, with height
+before width. It applies letterboxing and converts the input to NCHW.
+For raw model outputs, use `decode_yolov8_output` or `decode_yolov11_output`.
+
+```sh
+cargo test -p yscv-detect --features onnx
 ```
-
-## Tests
-
-60 tests covering decoding, NMS edge cases, ROI alignment.

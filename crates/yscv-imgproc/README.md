@@ -1,14 +1,19 @@
 # yscv-imgproc
 
-183 SIMD-accelerated image processing functions (free `pub fn` items in `src/ops/`) for f32 and u8 images.
+Image processing for f32 tensors and u8 images. The `ops` modules expose
+183 public functions, including color conversion, resizing and filtering.
 
-```rust,ignore
-use yscv_imgproc::*;
+```rust
+use yscv_imgproc::{resize_bilinear, rgb_to_grayscale};
+use yscv_tensor::Tensor;
 
-let img = imread("photo.jpg")?;
-let edges = canny(&rgb_to_grayscale(&img)?, 50.0, 150.0)?;
-let blurred = gaussian_blur_3x3(&img)?;
-let resized = resize_bilinear(&img, 224, 224)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let image = Tensor::from_vec(vec![1, 2, 3], vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?;
+    let gray = rgb_to_grayscale(&image)?;
+    let scaled = resize_bilinear(&gray, 2, 4)?;
+    assert_eq!(scaled.shape(), &[2, 4, 1]);
+    Ok(())
+}
 ```
 
 ## Operations
@@ -31,10 +36,9 @@ let resized = resize_bilinear(&img, 224, 224)?;
 
 `warp_affine` and `warp_perspective` sample through the last row and column, including single-pixel images. Coordinates outside the source pixel centers use the requested border value.
 
-## Performance
+## Checks
 
-All hot paths have NEON (aarch64) and SSE2/AVX (x86_64) SIMD. GCD parallel dispatch on macOS, rayon on Linux/Windows.
-
-## Tests
-
-254 tests. Criterion benchmarks for grayscale, resize, blur, morphology, sobel.
+```sh
+cargo test -p yscv-imgproc
+cargo bench -p yscv-imgproc --bench imgproc_ops
+```

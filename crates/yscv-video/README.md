@@ -1,13 +1,19 @@
 # yscv-video
 
-H.264, HEVC, and AV1 video decoders, MP4/MKV container parsers, hardware decode, and camera input. Pure Rust, no FFmpeg.
+Decode video, read MP4/MKV containers and capture camera frames.
+Software decoding runs in Rust without FFmpeg. Hardware backends use
+platform libraries and drivers.
 
-```rust,ignore
+```no_run
+use std::path::Path;
 use yscv_video::Mp4VideoReader;
 
-let mut reader = Mp4VideoReader::open("video.mp4")?;
-while let Some(frame) = reader.next_frame()? {
-    // frame.rgb8_data: Vec<u8>, frame.width, frame.height
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut reader = Mp4VideoReader::open(Path::new("video.mp4"))?;
+    while let Some(frame) = reader.next_frame()? {
+        println!("{}x{} at {} µs", frame.width, frame.height, frame.timestamp_us);
+    }
+    Ok(())
 }
 ```
 
@@ -20,7 +26,7 @@ while let Some(frame) = reader.next_frame()? {
 | **AV1 decode** | Reference-tested NVDEC Main 8/10-bit on RTX 4090 and software reconstruction of monochrome and color lossless key frames |
 | **MP4 parse** | Streaming moov-only reader, O(1) memory per frame |
 | **MKV parse** | EBML demuxer with frame index |
-| **HW decode** | VideoToolbox (macOS), VA-API (Linux, H.264 Constrained Baseline/Main/High and HEVC Main/Main 10), NVDEC, MediaFoundation |
+| **HW decode** | VideoToolbox (macOS), VA-API (Linux), NVDEC (NVIDIA) |
 | **Camera** | Live capture via Nokhwa (optional) |
 | **Audio** | AAC/ALAC/Opus/Vorbis/MP3/FLAC codec detection |
 | **Color** | YUV420→RGB8 with NEON/SSE2 SIMD |
@@ -150,29 +156,32 @@ instead of pre-rendered text, so a caller can branch on the kind of failure:
 | `Camera`, `CameraFallback` | `nokhwa` capture failures (feature `native-camera`) |
 | `Unavailable`, `DecodePanicked`, `MavlinkCrcMismatch` | a stream or worker is not ready, a decoder panicked, a MAVLink frame failed its CRC |
 
-## Performance
-
-- H.264 decode: ~4.5x faster than ffmpeg (1080p real camera, Apple M-series) *(measured Apr 2026, pending re-measurement)*
-- HEVC decode: ~1.4x faster than ffmpeg (P/B frames, full color) *(measured Apr 2026, pending re-measurement)*
-- NEON and x86 SIMD kernels use `#[target_feature]` dispatch through cached
-  `yscv-cpu` feature detection, including SSSE3/NEON byte-surface conversion.
-
 ## Features
 
-```toml
-[features]
-videotoolbox = []      # macOS HW decode
-vaapi = []             # Linux HW decode
-nvdec = []             # NVIDIA HW decode
-media-foundation = []  # Windows HW decode
-native-camera = []     # Live camera input
-```
+The default build includes `neon-v7`. For 32-bit ARM with stable Rust,
+disable default features. Enable optional features on `yscv-video` as needed.
+
+| Task | Features |
+|---|---|
+| Live camera capture | `native-camera` |
+| Hardware decoding | `videotoolbox`, `vaapi`, `nvdec` |
+| Windows Media Foundation with software fallback | `media-foundation` |
+| Rockchip raster acceleration | `rga` |
+| Linux display output | `drm` |
+
+Select a platform feature and use `Mp4VideoReader::open_hw`. The empty
+`hw-decode` feature alone enables no backend. Inspect `hw_backend()` to
+check which decoder opened.
+
+Hardware H.264 encoding via Rockchip MPP is available separately in
+`yscv-video-mpp` with the `mpp` feature.
 
 ## Tests
 
-355 default-feature library tests covering decode correctness, container parsing,
-surface/reference pixel parity, SIMD tails, clipping, overflow, independent frame
-readers, close/wakeup races and timeout deadlines.
+```sh
+cargo test -p yscv-video
+cargo test -p yscv-video --features native-camera --lib
+```
 
 Software HEVC reference checks run with the default test suite. Run the
 hardware reference checks on Linux with a VA-API render node.
