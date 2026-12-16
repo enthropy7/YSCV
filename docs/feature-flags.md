@@ -163,7 +163,8 @@ Set this to `0` before model construction to keep eligible symmetric QDQ
 matrix products and convolutions as separate operations. With optimization
 enabled, the default plan can apply a single composite multiplier after
 accumulation. A per-channel bias must use the product of the activation
-and weight scales. Shared convolution outputs stay in floating point.
+and weight scales. Depthwise convolution requires one input and one
+output per group. Shared convolution outputs stay in floating point.
 
 The default also combines eligible `DequantizeLinear → [Relu] →
 QuantizeLinear` boundaries. Use `quant_runtime_stats()` to count these

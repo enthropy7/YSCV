@@ -83,7 +83,8 @@ The runner keeps shared values available to their other consumers.
 The optimizer can turn symmetric activation pairs around `MatMul` into
 `QLinearMatMul`. It can also use `QLinearConv` for a single-consumer
 chain with symmetric output-channel weights and a compatible integer
-bias. Set `YSCV_QUANT_INT8_FAST=0` before building to disable these
+bias. This applies to dense convolutions and to depthwise convolutions
+with one output channel per input channel. Set `YSCV_QUANT_INT8_FAST=0` before building to disable these
 rewrites. Softmax feeding quantization directly or through a transpose
 uses a higher-precision normalization on CPU.
 

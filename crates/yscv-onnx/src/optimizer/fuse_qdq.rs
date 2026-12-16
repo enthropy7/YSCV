@@ -113,10 +113,20 @@ fn conv(graph: &Graph, q: &Node, conv: &Node, sy: f32) -> Option<Node> {
     let [Some(x), Some(w), rest @ ..] = conv.inputs.as_slice() else {
         return None;
     };
+    let [weight, ws, wz] = per_channel(graph, *w)?;
+    let weights = graph.constant(weight)?;
+    let &[oc, ic, kh, kw] = weights.shape() else {
+        return None;
+    };
     if conv.outputs.len() != 1
         || rest.len() > 1
         || !conv.attributes.iter().all(|(key, attr)| match (key, attr) {
-            (Attr::Group, OnnxAttribute::Int(1)) => true,
+            // @enthropy7, 2026-12-16. A multiplier-one depthwise
+            // kernel has one input and one output per group. It uses
+            // the same per-output scale and integer bias as dense Conv.
+            (Attr::Group, OnnxAttribute::Int(g)) => {
+                *g == 1 || (ic == 1 && usize::try_from(*g) == Ok(oc))
+            }
             (Attr::Dilations, OnnxAttribute::Ints(d)) => d == &[1, 1],
             (Attr::Strides | Attr::KernelShape, OnnxAttribute::Ints(d)) => {
                 d.len() == 2 && d.iter().all(|&v| v > 0)
@@ -142,11 +152,6 @@ fn conv(graph: &Graph, q: &Node, conv: &Node, sy: f32) -> Option<Node> {
     if scale != qs || zero != qz {
         return None;
     }
-    let [weight, ws, wz] = per_channel(graph, *w)?;
-    let weights = graph.constant(weight)?;
-    let &[oc, ic, kh, kw] = weights.shape() else {
-        return None;
-    };
     let scales = graph.constant(ws)?.data();
     if weights.is_empty()
         || scales.len() != oc

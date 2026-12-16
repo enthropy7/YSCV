@@ -2114,9 +2114,11 @@ fn qdq_conv_respects_scales_and_fanout() -> Result<(), Box<dyn std::error::Error
         qdq_node("DequantizeLinear", &["quant", "sy", "z"], "dq"),
         qdq_node("Relu", &["dq"], "out"),
     ];
-    let build = |scales, outputs| {
+    let build = |group, scales, outputs| {
+        let mut graph = nodes.clone();
+        graph[4].attribute.push(make_int_attr("group", group));
         let bytes = build_minimal_onnx_model(
-            nodes.clone(),
+            graph,
             vec![
                 scalar_init("sx", 0.5),
                 scalar_init("sy", 0.125),
@@ -2134,20 +2136,29 @@ fn qdq_conv_respects_scales_and_fanout() -> Result<(), Box<dyn std::error::Error
     };
     let fused =
         |model: &crate::OnnxExecutable| model.nodes().iter().any(|n| n.op_type == "QLinearConv");
-    let x = Tensor::from_vec(vec![1, 1, 1, 2], vec![1., -1.])?;
-    for (s, expected, can_fuse) in [
-        (0.125, [0.875, 0., 0., 1.5], true),
-        (0.25, [1., 0., 0., 1.5], false),
-    ] {
-        let model = build(vec![s, 0.25], vec!["out"])?;
-        assert_eq!(
-            fused(&model),
-            can_fuse && crate::runner::quant_int8_fast_enabled()
-        );
-        let y = crate::OnnxRunner::new(&model)?.run(&[("x", &x)])?;
-        assert_eq!(y["out"].data(), expected);
+    for group in [1, 2] {
+        let x = Tensor::from_vec(vec![1, group, 1, 2], [1., -1.].repeat(group))?;
+        for (s, expected, can_fuse) in [
+            (0.125, [0.875, 0., 0., 1.5], true),
+            (0.25, [1., 0., 0., 1.5], false),
+        ] {
+            let model = build(group as i64, vec![s, 0.25], vec!["out"])?;
+            assert_eq!(
+                fused(&model),
+                can_fuse && crate::runner::quant_int8_fast_enabled()
+            );
+            let y = crate::OnnxRunner::new(&model)?.run(&[("x", &x)])?;
+            assert_eq!(y["out"].data(), expected);
+        }
+        assert!(!fused(&build(
+            group as i64,
+            vec![0.125, 0.25],
+            vec!["out", "dq"]
+        )?));
     }
-    assert!(!fused(&build(vec![0.125, 0.25], vec!["out", "dq"])?));
+    // A group count that disagrees with the output channel count
+    // must not enter the depthwise path.
+    assert!(!fused(&build(3, vec![0.125, 0.25], vec!["out"])?));
     Ok(())
 }
 
