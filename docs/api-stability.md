@@ -50,9 +50,9 @@ For `yscv-onnx`, the loading and execution boundary is part of the public API: `
 ## Release checklist
 
 1. Review public API changes, migration instructions, the [capability matrix](ecosystem-capability-matrix.md), [project context](../context.md) and [agent instructions](../AGENTS.md). Record the release in [CHANGELOG.md](../CHANGELOG.md).
-2. In a clean checkout, set the shared package version with `bash scripts/bump-version.sh <version>`. The script updates package versions only. It can report success even when internal dependency requirements are incompatible.
-3. For a minor version change before 1.0, update the `version` requirement next to each YSCV `path` dependency under both `crates/` and `apps/`. For example, a package at `0.3.0` cannot satisfy `version = "0.2"`. Keep optional flags and paths intact. Align `EXPECTED_VERSION` in `scripts/check-doc-counts.sh`.
-4. Regenerate `Cargo.lock` with `cargo check --workspace`. Review the diff for unexpected dependency upgrades. Run the checks below from the repository root.
+2. From a clean checkout with Python 3 and Cargo, run `bash scripts/bump-version.sh <version>`. The script aligns the shared version, YSCV path dependency requirements and `EXPECTED_VERSION` in `scripts/check-doc-counts.sh`.
+3. Review the manifest and lockfile changes. The script runs full `cargo metadata` to resolve dependencies and refresh `Cargo.lock`. Check for unexpected upgrades.
+4. Run the checks below from the repository root.
 5. Check the packaged files and verify the tag, changelog and manifests agree before publishing.
 
 ```sh

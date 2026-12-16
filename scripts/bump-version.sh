@@ -14,6 +14,7 @@ if [[ $# -ne 1 ]]; then
     exit 1
 fi
 
+cd "$(dirname "$0")/.."
 VERSION="$1"
 
 # Validate semver format
@@ -23,60 +24,63 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 # Check CHANGELOG entry exists
-if ! grep -q "## \[$VERSION\]" CHANGELOG.md && ! grep -q "## \[Unreleased\]" CHANGELOG.md; then
+if ! grep -Fq "## [$VERSION]" CHANGELOG.md && ! grep -q "## \[Unreleased\]" CHANGELOG.md; then
     echo "Error: CHANGELOG.md has no entry for [$VERSION] or [Unreleased]." >&2
     echo "Add a changelog entry before bumping." >&2
     exit 1
 fi
 
-echo "Bumping all crates to version $VERSION"
+# Updating the shared version alone breaks path dependencies on a minor
+# bump. Resolve the entire graph and restore the old files on failure.
+python3 - "$VERSION" <<'PY'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
 
-# Update workspace version in root Cargo.toml
-sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
-rm -f Cargo.toml.bak
+version = sys.argv[1]
+series = version.rsplit(".", 1)[0]
+requirement = version if series == "0.0" else series
+originals = {}
 
-# Verify all crate Cargo.toml files inherit or match the workspace version
-ERRORS=0
-for toml in crates/*/Cargo.toml apps/*/Cargo.toml; do
-    [[ -f "$toml" ]] || continue
-    # Crates using workspace inheritance have: version.workspace = true
-    if grep -q 'version\.workspace\s*=\s*true' "$toml" 2>/dev/null; then
-        continue
-    fi
-    # Crates with explicit version — update them
-    if grep -q '^version = ' "$toml"; then
-        CURRENT=$(grep '^version = ' "$toml" | head -1 | sed 's/version = "\(.*\)"/\1/')
-        if [[ "$CURRENT" != "$VERSION" ]]; then
-            sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" "$toml"
-            rm -f "${toml}.bak"
-            echo "  Updated $toml ($CURRENT → $VERSION)"
-        fi
-    fi
-done
 
-# Final verification: cargo metadata must show uniform version
-MISMATCHED=$(cargo metadata --no-deps --format-version 1 2>/dev/null \
-    | python3 -c "
-import json, sys
-meta = json.load(sys.stdin)
-bad = [p['name'] + '=' + p['version'] for p in meta['packages']
-       if p['version'] != '$VERSION' and p['name'].startswith('yscv')]
-print('\n'.join(bad))
-" 2>/dev/null || true)
+def update(path, pattern, value, *, required=False):
+    text = path.read_text()
+    new, count = re.subn(pattern, lambda m: m[1] + value + '"', text, flags=re.MULTILINE)
+    if required and count != 1:
+        raise SystemExit(f"Expected a single version in {path}")
+    if new != text:
+        originals[path] = text
+        path.write_text(new)
+    return count
 
-if [[ -n "$MISMATCHED" ]]; then
-    echo "" >&2
-    echo "Error: The following crates do not match version $VERSION:" >&2
-    echo "$MISMATCHED" >&2
-    ERRORS=1
-fi
 
-if [[ "$ERRORS" -ne 0 ]]; then
-    echo "" >&2
-    echo "Version bump completed with errors. Fix the above and retry." >&2
-    exit 1
-fi
-
-echo ""
-echo "Updated workspace Cargo.toml to version $VERSION"
-echo "Run 'cargo check --workspace' to verify."
+try:
+    update(Path("Cargo.toml"), r'(^version = ")[^"]+"', version, required=True)
+    update(Path("scripts/check-doc-counts.sh"), r'(^EXPECTED_VERSION=")[^"]+"',
+           version, required=True)
+    # Match the workspace's inline dependency tables with a path and
+    # version in either order. Leave external dependencies untouched.
+    internal = (r'(^yscv(?:-[\w-]+)?\s*=\s*\{(?=[^}]*\bpath\s*=)'
+                r'[^}]*?\bversion\s*=\s*")[^"]+"')
+    manifests = [*Path("crates").glob("*/Cargo.toml"),
+                 *Path("apps").glob("*/Cargo.toml"), Path("examples/Cargo.toml")]
+    deps = sum(update(path, internal, requirement) for path in manifests)
+    lock = Path("Cargo.lock")
+    originals[lock] = lock.read_text()
+    result = subprocess.run(["cargo", "metadata", "--format-version", "1"],
+                            stdout=subprocess.PIPE)
+    if result.returncode:
+        raise SystemExit("Cargo resolution failed. Restoring version files.")
+    graph = json.loads(result.stdout)
+    members = set(graph["workspace_members"])
+    for package in graph["packages"]:
+        if package["id"] in members and package["version"] != version:
+            raise SystemExit(f"Version mismatch in {package['manifest_path']}")
+    print(f"Verified {len(members)} packages at {version} and {deps} internal version requirements.")
+except BaseException:
+    for path, text in originals.items():
+        path.write_text(text)
+    raise
+PY
