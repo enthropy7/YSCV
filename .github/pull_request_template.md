@@ -1,4 +1,4 @@
-By submitting this contribution, I accept the [YSCV Contributor License Agreement 1.0](https://github.com/enthropy7/YSCV/blob/main/CLA.md).
+By submitting this contribution, I accept the [YSCV Contributor License Agreement 1.0](https://github.com/enthropy7/YSCV/blob/5923994c20256922d9c0d4eec419574815b3fa9b/CLA.md).
 The grant permits commercial use and sublicensing by @enthropy7, including
 use in proprietary products, regardless of the outcome of this review.
 
