@@ -1,5 +1,7 @@
 # API Stability and Release Policy
 
+<!-- YSCV Community licensing update by @enthropy7, 2026-12-16. -->
+
 This document explains how yscv handles versioning, what stability guarantees each crate provides, and the process for publishing releases.
 
 ## Versioning
@@ -9,6 +11,14 @@ All workspace crates follow [Semantic Versioning 2.0](https://semver.org/). Duri
 Packages inherit their version from the root `Cargo.toml`. Between tags
 the manifest may still show the last release while `main` contains
 breaking changes. Pin a commit for reproducible builds.
+
+## License boundary
+
+Use the Git revision and the notices in the specific artifact. The last
+Apache baseline is `9b41e240744a332411b27c13c2067bc6c8606503`. The
+[Community terms](../LICENSE) cover new authorized material after it.
+A version bump or repackaging cannot revoke earlier grants. Check
+`LICENSE`, `LICENSE-APACHE` and `NOTICE` in every package before publication.
 
 ## Migrating from 0.2.0
 

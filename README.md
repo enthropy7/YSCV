@@ -1,10 +1,12 @@
 # YSCV
 
+<!-- YSCV Community licensing update by @enthropy7, 2026-12-16. -->
+
 [![Crates.io](https://img.shields.io/crates/v/yscv)](https://crates.io/crates/yscv)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20ARM64-lightgrey)
 ![MSRV](https://img.shields.io/badge/MSRV-1.94-blue?logo=rust)
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange?logo=rust)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Community License 1.0](https://img.shields.io/badge/Community_License-1.0-blue.svg)](LICENSE)
 
 YSCV runs ONNX models in Rust, with a focus on CPU inference on ARM and
 x86 devices. It also provides separate libraries for image processing,
@@ -111,9 +113,19 @@ see the [reproduction commands](docs/onnx-cpu-kernels.md) and
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for
-the workflow, numerical checks and performance evidence expected in a PR.
+All contributions are subject to the [Contributor License Agreement](CLA.md).
+Contributors retain copyright and authorize commercial use and sublicensing,
+including use in proprietary products. [Contribution guidelines](CONTRIBUTING.md)
+cover submission, confirmation and technical review.
 
 ## License
 
-[Apache License 2.0](LICENSE).
+The [Apache 2.0 baseline](https://github.com/enthropy7/YSCV/tree/9b41e240744a332411b27c13c2067bc6c8606503)
+and earlier releases keep their original licenses. See [NOTICE](NOTICE).
+
+The [YSCV Community License](LICENSE) permits noncommercial personal,
+educational and research use of new material. Modifications, including
+local changes, require submission within 30 calendar days and before
+distribution.
+
+For commercial licensing or evaluation, [contact @enthropy7](https://github.com/enthropy7/YSCV/issues/new?template=licensing.md).

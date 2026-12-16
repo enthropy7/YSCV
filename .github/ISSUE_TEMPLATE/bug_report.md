@@ -1,26 +1,21 @@
 ---
 name: Bug report
-about: Found a Bug? Report it.
+about: Report a reproducible defect in YSCV
 title: ''
 labels: ''
 assignees: ''
-
 ---
 
-**Describe the bug**
-What's wrong? 
+## Observed behavior
 
-**To Reproduce**
-Steps to reproduce the behavior:
+## Expected behavior
 
-for example: i ran Yolo or _model-name_ on my ArmV8 Raspberry Pi, happened *something*.
+## Steps to reproduce
 
-**Expected behavior**
-what should have been executed?
+<!-- Include a minimal example and the affected version or commit.
+Submit proposed patches by pull request under the YSCV CLA 1.0.
+https://github.com/enthropy7/YSCV/blob/main/CLA.md -->
 
-**Screenshots**
-if applicable, add screenshots to help explain your problem.
+## Environment
 
-**please complete the following information**
- - OS: 
- - CPU arch and name:
+<!-- Operating system, architecture, toolchain and relevant feature flags. -->

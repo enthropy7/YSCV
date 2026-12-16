@@ -1,81 +1,74 @@
-# yscv — Agent and Contributor Guide
+# Contributing to YSCV
 
-This document describes what the yscv project is, how it works, and the rules for making changes. It is written for both human contributors and AI coding agents.
+<!-- YSCV Community licensing update by @enthropy7, 2026-12-16. -->
 
-## What is yscv?
+YSCV focuses on CPU inference on ARM and x86. Contributions should
+address a reproducible defect, a measured performance limitation or a
+specific inference workload.
 
-YSCV runs ONNX models in Rust. The project focuses on CPU inference,
-image processing, video decoding and object detection.
+## Submission terms
 
-## Project shape
+Every contribution is subject to the [Contributor License Agreement](CLA.md).
+Contributors retain copyright and grant @enthropy7 the right to use and
+sublicense their work for any purpose, including proprietary products.
+The grant takes effect upon submission, irrespective of the review outcome.
+Contributors must obtain any necessary permissions in advance.
 
-The workspace has ten library crates, two benchmark apps (`apps/bench`
-and `apps/llm-bench`) and 16 examples. Run `cargo test --workspace` for
-the default suite. CI also checks feature combinations and benchmarks.
+Submit complete patches by pull request. Section 5 of the [Community
+License](LICENSE) requires submission of modifications, including local
+changes, within 30 calendar days and before distribution. Issues are for
+reports and discussion. Proposed patches in issues or reviews remain
+subject to the agreement.
 
-See [the crate map](README.md#choose-a-crate) for responsibilities and
-[the architecture guide](docs/architecture.md) for dispatch boundaries.
+## Confirmation on GitHub
 
-## Performance philosophy
+Each contributor must confirm the agreement once per version. After
+reading it, post the following line as a separate comment on the first
+pull request.
 
-Use runtime CPU feature detection. SIMD changes need NEON, AVX/SSE and
-scalar coverage. Measure the shapes affected by the change and validate
-outputs against the reference implementation. The release profile uses
-thin LTO with one code generation unit.
+```text
+I agree to the YSCV CLA 1.0
+```
 
-## Project priorities (read this first)
+The check uses the GitHub account ID and the original, unedited comment.
+It covers the submitter and linked commit authors. Keep the comment in
+place. If a commit lacks an associated account, link its email to the
+correct account and comment `recheck` on the pull request.
 
-CPU inference on ARM boards and low-power x86 devices is the priority.
-Measure changes on a representative target. The
-[benchmark guide](docs/onnx-cpu-kernels.md#reproduction-commands)
-describes the public harness. Accelerators remain opt-in.
+Identify all co-authors and third-party material in the pull request.
+Reviewers verify any additional authors and applicable permissions before
+[approval](GOVERNANCE.md). Do not include identity documents or private
+contact information.
 
-Within that target, three things matter, in order:
+For security-sensitive fixes, use GitHub private reporting when available.
+Record acceptance in the confidential submission. If private reporting is
+unavailable, file a notice without sensitive details under Section 5.
 
-1. **Blazing fast.** Anything that lands on a hot path needs SIMD
-   coverage (NEON + AVX/SSE + scalar fallback), runtime feature
-   detection, and a measured win over the previous code on the
-   shape range it targets. "It compiles and the test passes" is
-   not enough for an inference loop.
-2. **Minimal code.** Smallest correct change. Iterators over hand
-   loops where the compiler vectorises them; no unwrap, no dead
-   code, no `#[allow(dead_code)]` shortcuts. New abstractions only
-   if they earn their keep — three similar lines beat a premature
-   trait family.
-3. **New functionality is welcome** — but only with the full kit:
-   correctness tests (unit + integration where shapes vary),
-   criterion microbench against a known baseline, and at least one
-   end-to-end use case (a public model or a runnable example). Fancy code without a
-   workload that exercises it accumulates dead weight.
+## Preparing a change
 
-## Rules for making changes
+- Add a regression test for a fix. For numerical code, compare against
+  a reference across the affected shapes. Include a runnable example or
+  a real model for new features.
+- Measure hot paths before and after the change on the same hardware.
+  Report the workload, min and median over at least three runs. See the
+  [benchmark guide](docs/onnx-cpu-kernels.md#reproduction-commands).
+- Use runtime detection for SIMD. Provide NEON, AVX/SSE and scalar paths.
+  Keep accelerators optional and the main path free of Python or C++
+  runtimes. Limit unsafe code to measured hot paths, document the safety
+  invariants and run Miri. Use `thiserror` for error enums.
+- Document public APIs and behavior in the same commit. Update the
+  [capability matrix](docs/ecosystem-capability-matrix.md) and
+  [counts](context.md) as needed. Preserve notices and mark modified
+  files with the author, date and nature of the change.
 
-For the full local checks and commit format, see [AGENTS.md](AGENTS.md).
+## Local checks
 
-Every change should follow this workflow:
+```sh
+cargo fmt
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+bash scripts/check-doc-counts.sh
+```
 
-1. **Confirm scope** — understand what you are changing and why.
-2. **Implement minimally** — make the smallest correct change. Do not over-engineer.
-3. **Test** — add or update tests. New logic needs tests. Performance code needs benchmarks.
-4. **Document** — if behavior or public APIs changed, update docs in the same commit.
-5. **Update capability matrix** — if a new capability was added, update `docs/ecosystem-capability-matrix.md`.
-6. **Check freshness** — verify that `AGENTS.md` and `context.md` still reflect reality.
-
-### Technical constraints
-
-- No Python bindings or Python runtime in the main path.
-- `unsafe` is allowed only on measured hot paths, must include `SAFETY` comments, and must pass `cargo +nightly miri test`.
-- Use `thiserror` for error enums. Do not hand-write `Display`/`Error` impls.
-- Public APIs must be documented.
-- Prefer Rust-native implementations over C/C++ wrappers.
-
-### Quality gate
-
-- New logic must have tests (unit, integration, or golden-file where relevant).
-- Performance-sensitive code should have benchmarks.
-- Core numerical operators need reference-parity tests against documented formulas.
-- Public API changes require documentation updates.
-
-## Capability tracking
-
-See [the capability matrix](docs/ecosystem-capability-matrix.md) for current coverage and gaps.
+See [AGENTS.md](AGENTS.md) for additional platform checks, performance
+evidence, commit format and disclosure of substantial agent assistance.

@@ -1,0 +1,40 @@
+name: Contributor agreement
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  agreement:
+    if: >-
+      github.repository == 'enthropy7/YSCV' &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event.issue.pull_request &&
+        (contains(github.event.comment.body, 'I agree to the YSCV CLA') ||
+         contains(github.event.changes.body.from, 'I agree to the YSCV CLA') ||
+         github.event.comment.body == 'recheck')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+    steps:
+      # Both events provide the default branch SHA. Never run a PR's code here.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /CLA.md
+            /scripts/check_cla.py
+          sparse-checkout-cone-mode: false
+      - run: python3 -I scripts/check_cla.py
+        env:
+          GH_TOKEN: ${{ github.token }}

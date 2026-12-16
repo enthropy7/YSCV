@@ -1,0 +1,15 @@
+YSCV Community
+https://github.com/enthropy7/YSCV
+
+The reference revision for the YSCV Community License 1.0 is
+9b41e240744a332411b27c13c2067bc6c8606503.
+
+The YSCV implementation in that revision is licensed under the Apache
+License, Version 2.0 (LICENSE-APACHE). Earlier releases retain their
+original terms. The licensing transition covers new material only.
+
+The YSCV Contributor License Agreement 1.0 is available at
+https://github.com/enthropy7/YSCV/blob/main/CLA.md.
+
+Where included, onnx-ml.proto retains the Apache 2.0 notice of the
+ONNX project (https://github.com/onnx/onnx).

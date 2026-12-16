@@ -1,5 +1,7 @@
 # Changelog
 
+<!-- YSCV Community licensing update by @enthropy7, 2026-12-16. -->
+
 All notable changes to the yscv workspace will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
@@ -20,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Licensing.** The Community License 1.0 applies to new material after
+  `9b41e24`. Earlier grants remain in effect. The contributor agreement
+  permits commercial reuse while preserving contributors’ copyright.
 - **Breaking workspace change.** `yscv` now re-exports `cpu`, `tensor`,
   `kernels` and `onnx`. Replace `yscv::imgproc`, `yscv::video` and
   `yscv::detect` imports with direct dependencies on `yscv-imgproc`,
@@ -114,8 +119,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rounds before adding the zero point in both standalone and fused paths.
 - **MP4 track selection.** The reader uses the selected video track's sample
   description for its codec, parameter sets and NAL lengths.
-- **Cargo packaging.** All publishable workspace crates include the Apache-2.0
-  licence text alongside their SPDX metadata.
+- **Cargo packaging.** Published packages include `LICENSE`, `LICENSE-APACHE`
+  and `NOTICE`. The workspace specifies `license-file` in Cargo metadata.
 - **AV1 input parsing.** MP4 readers load initialization OBUs from the video
   sample entry. The software parser reads the signaled tile grid and handles
   `showable_frame` based on whether the frame is shown immediately.

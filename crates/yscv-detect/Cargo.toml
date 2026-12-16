@@ -3,7 +3,8 @@ name = "yscv-detect"
 description = "Object detection pipeline with YOLOv8, NMS, and heatmap decoding"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# YSCV Community licensing update by @enthropy7, 2026-12-16.
+license-file.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 repository.workspace = true
