@@ -454,5 +454,3 @@ Gaps we know about (in roadmap but not implemented):
 - [`docs/performance-benchmarks.md`](performance-benchmarks.md) — more numbers, more models
 - [`docs/edge-deployment.md`](edge-deployment.md) — Rockchip NPU path (the
   other fast backend)
-- [`docs/pipeline-config.md`](pipeline-config.md) — TOML-driven pipeline
-  wiring that uses MPSGraph under the hood

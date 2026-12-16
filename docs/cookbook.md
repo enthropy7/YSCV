@@ -6,50 +6,31 @@ Practical recipes for common tasks. Each recipe is self-contained — copy, past
 
 1. [Installation](#installation)
 2. [Image Processing](#image-processing)
-3. [Training a Model](#training-a-model)
-4. [ONNX Inference (CPU)](#onnx-inference-cpu)
-5. [ONNX Inference (GPU / Metal)](#onnx-inference-gpu--metal)
-6. [YOLO Object Detection](#yolo-object-detection)
-7. [Detection + Tracking Pipeline](#detection--tracking-pipeline)
-8. [Preprocessing Pipeline](#preprocessing-pipeline)
-9. [Fine-tuning a Detection Head](#fine-tuning-a-detection-head)
-10. [Image Classification with Pretrained Model](#image-classification-with-pretrained-model)
-11. [Video Processing](#video-processing)
-12. [Cross-Compilation and Deployment](#cross-compilation-and-deployment)
-13. [Feature Flags Reference](#feature-flags-reference)
-14. [INT4 Quantization](#int4-quantization)
-15. [LLM Text Generation](#llm-text-generation)
-16. [AV1 Video Decode](#av1-video-decode)
-17. [Benchmarking](#benchmarking)
-18. [Edge Pipeline](#edge-pipeline)
-19. [Rockchip NPU (RKNN)](#rockchip-npu-rknn)
+3. [ONNX Inference (CPU)](#onnx-inference-cpu)
+4. [ONNX Inference (GPU / Metal)](#onnx-inference-gpu--metal)
+5. [YOLO Object Detection](#yolo-object-detection)
+6. [Preprocessing](#preprocessing)
+7. [Video Processing](#video-processing)
+8. [Cross-Compilation and Deployment](#cross-compilation-and-deployment)
+9. [Feature Flags Reference](#feature-flags-reference)
+10. [INT4 Quantization](#int4-quantization)
+11. [LLM Text Generation](#llm-text-generation)
+12. [AV1 Video Decode](#av1-video-decode)
+13. [Benchmarking](#benchmarking)
+14. [Edge Pipeline](#edge-pipeline)
+15. [Rockchip NPU (RKNN)](#rockchip-npu-rknn)
 
 ---
 
 ## Installation
 
-Add to your `Cargo.toml`:
+Use the crates imported by each example. For a checkout of `main`,
+see [Getting started](getting-started.md) and the [feature guide](feature-flags.md).
+For example, the image recipe needs only this dependency.
 
 ```toml
 [dependencies]
-yscv = "0.2.0"
-```
-
-That's it. No Python, no C++ libraries, no system packages required. On macOS, Apple's Accelerate framework is used automatically for BLAS.
-
-For GPU support, add feature flags:
-
-```toml
-[dependencies]
-yscv = { version = "0.2.0", features = ["gpu"] }           # wgpu (Vulkan/Metal/DX12)
-# or
-yscv = { version = "0.2.0", features = ["metal-backend"] }  # Metal-native (macOS only)
-```
-
-### Verify it works
-
-```bash
-cargo run --example train_linear    # should print "Final loss: 0.00..."
+yscv-imgproc = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
 ```
 
 ---
@@ -59,7 +40,7 @@ cargo run --example train_linear    # should print "Final loss: 0.00..."
 ### Load, process, save
 
 ```rust
-use yscv::prelude::*;
+use yscv_imgproc::{self as imgproc, imread, imwrite, rgb_to_grayscale};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load any JPEG/PNG
@@ -79,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     imwrite("edges.png", &edges)?;
 
     // Binary threshold
-    let binary = imgproc::threshold_binary(&gray, 128)?;
+    let binary = imgproc::threshold_binary(&gray, 0.5, 1.0)?;
     imwrite("binary.png", &binary)?;
 
     Ok(())
@@ -114,127 +95,13 @@ let eroded = erode_3x3(&gray)?;
 
 ---
 
-## Training a Model
-
-### Linear regression (y = 2x + 1)
-
-```rust
-use yscv::prelude::*;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let inputs  = Tensor::from_vec(vec![8, 1], vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5])?;
-    let targets = Tensor::from_vec(vec![8, 1], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?;
-
-    let mut graph = Graph::new();
-    let mut model = SequentialModel::new(&graph);
-    model.add_linear(
-        &mut graph, 1, 1,
-        Tensor::from_vec(vec![1, 1], vec![0.1])?,
-        Tensor::from_vec(vec![1], vec![0.0])?,
-    )?;
-
-    let config = TrainerConfig {
-        optimizer: OptimizerKind::Sgd { lr: 0.01, momentum: 0.0 },
-        loss: LossKind::Mse,
-        epochs: 200,
-        batch_size: 8,
-        validation_split: None,
-    };
-
-    let mut trainer = Trainer::new(config);
-
-    // Optional: stop early if loss plateaus
-    trainer.add_callback(Box::new(EarlyStopping::new(10, 0.001, MonitorMode::Min)));
-
-    let result = trainer.fit(&mut model, &mut graph, &inputs, &targets)?;
-    println!("Final loss: {:.6}", result.final_loss);
-    Ok(())
-}
-```
-
-```bash
-cargo run --example train_linear
-```
-
-### CNN classifier
-
-```rust
-use yscv::prelude::*;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut graph = Graph::new();
-    let mut model = SequentialModel::new(&graph);
-
-    // Conv2d(1 → 4, 3x3) → ReLU → Flatten → Linear(16 → 2)
-    model.add_conv2d_zero(1, 4, 3, 3, 1, 1, true)?;
-    model.add_relu();
-    model.add_flatten();
-    model.add_linear_zero(&mut graph, 16, 2)?;  // 4 channels * 2x2 spatial = 16
-
-    // Synthetic data: 8 samples of 4x4 images, 2 classes
-    let n = 8;
-    let mut input_data = Vec::new();
-    let mut target_data = Vec::new();
-    for i in 0..n {
-        let val = if i < n / 2 { 0.1 } else { 0.9 };
-        input_data.extend(std::iter::repeat(val).take(4 * 4));
-        if i < n / 2 {
-            target_data.extend_from_slice(&[1.0, 0.0]);
-        } else {
-            target_data.extend_from_slice(&[0.0, 1.0]);
-        }
-    }
-
-    let inputs  = Tensor::from_vec(vec![n, 4, 4, 1], input_data)?;
-    let targets = Tensor::from_vec(vec![n, 2], target_data)?;
-
-    let config = TrainerConfig {
-        optimizer: OptimizerKind::Adam { lr: 0.001 },
-        loss: LossKind::CrossEntropy,
-        epochs: 50,
-        batch_size: 8,
-        validation_split: None,
-    };
-
-    let result = Trainer::new(config).fit(&mut model, &mut graph, &inputs, &targets)?;
-    println!("Final loss: {:.6}", result.final_loss);
-    Ok(())
-}
-```
-
-```bash
-cargo run --example train_cnn
-```
-
-### Available optimizers
-
-```rust
-OptimizerKind::Sgd { lr: 0.01, momentum: 0.9 }
-OptimizerKind::Adam { lr: 0.001 }
-OptimizerKind::AdamW { lr: 0.001 }
-OptimizerKind::Lamb { lr: 0.001 }
-OptimizerKind::RAdam { lr: 0.001 }
-```
-
-### Available losses
-
-```rust
-LossKind::Mse
-LossKind::CrossEntropy
-LossKind::BinaryCrossEntropy
-LossKind::Huber
-```
-
----
-
 ## ONNX Inference (CPU)
 
 Load any ONNX model and run inference on CPU. No GPU required. Supports 122 ONNX operators including opset 22.
 
 ```rust
-use yscv_onnx::{OnnxLoader, run_onnx_model};
+use yscv_onnx::{OnnxLoader, OnnxRunner};
 use yscv_tensor::Tensor;
-use std::collections::HashMap;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Step 1: Decode and compile the ONNX model
@@ -247,9 +114,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     // Step 3: Run inference
-    let mut inputs = HashMap::new();
-    inputs.insert("images".to_string(), input);   // "images" = model's input name
-    let outputs = run_onnx_model(&executable, inputs)?;
+    let runner = OnnxRunner::new(&executable)?;
+    let outputs = runner.run(&[("images", &input)])?;
 
     // Step 4: Read results
     for (name, tensor) in &outputs {
@@ -280,8 +146,8 @@ Works on any platform with Vulkan, Metal, or DX12.
 
 ```toml
 # Cargo.toml
-yscv-onnx = { version = "0.1", features = ["gpu"] }
-yscv-kernels = { version = "0.1", features = ["gpu"] }
+yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
+yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
 ```
 
 ```rust
@@ -333,8 +199,8 @@ MPSGraph compiles the entire ONNX model into a single GPU dispatch and runs it t
 
 ```toml
 # Cargo.toml
-yscv-onnx = { version = "0.1", features = ["metal-backend"] }
-yscv-kernels = { version = "0.1", features = ["metal-backend"] }
+yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["metal-backend"] }
+yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["metal-backend"] }
 ```
 
 **Single-shot latency (sync):**
@@ -438,40 +304,10 @@ yolo export model=yolo11n.pt format=onnx    # YOLO11 nano
 
 ### Run detection
 
-```rust
-use yscv_detect::{coco_labels, decode_yolov8_output, letterbox_preprocess, yolov8_coco_config};
-use yscv_imgproc::imread;
-use yscv_onnx::{OnnxLoader, run_onnx_model};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let executable = OnnxLoader::load("yolov8n.onnx").build()?;
-    let img = imread("photo.jpg")?;
-
-    // Letterbox resize to 640x640
-    let config = yolov8_coco_config();
-    let (input_tensor, scale, pad_x, pad_y) = letterbox_preprocess(&img, config.input_size);
-
-    // Inference
-    let mut inputs = std::collections::HashMap::new();
-    inputs.insert("images".to_string(), input_tensor);
-    let outputs = run_onnx_model(&executable, inputs)?;
-    let output = outputs.values().next().unwrap();
-
-    // Decode detections
-    let detections = decode_yolov8_output(output, &config);
-    let labels = coco_labels();
-
-    for det in &detections {
-        println!(
-            "{}: {:.0}% at ({}, {}, {}x{})",
-            labels.get(det.class_id).unwrap_or(&"?"),
-            det.confidence * 100.0,
-            det.bbox.x, det.bbox.y, det.bbox.width, det.bbox.height
-        );
-    }
-    Ok(())
-}
-```
+The [YOLO example](../examples/src/yolo_detect.rs) combines
+`yscv-imgproc`, `yscv-onnx` and `yscv-detect`. It applies letterboxing,
+converts HWC to NCHW and maps detections to the original image size.
+For shape mismatches, see [troubleshooting](troubleshooting.md#onnx-tensor-layout-mismatch).
 
 ```bash
 cargo run --example yolo_detect -- yolov8n.onnx photo.jpg
@@ -544,154 +380,20 @@ All backends produce equivalent detections (±1-2 at confidence threshold bounda
 
 ---
 
-## Detection + Tracking Pipeline
+## Preprocessing
 
-Detect objects in video frames and track them across time with DeepSORT or ByteTrack.
-
-```rust
-use yscv_detect::{Detection, BoundingBox};
-use yscv_track::{ByteTracker, TrackerConfig};
-
-fn main() {
-    // Initialize tracker
-    let config = TrackerConfig::default();
-    let mut tracker = ByteTracker::new(config);
-
-    // For each frame: detect → track
-    for frame_id in 0..100 {
-        // Your detection code produces these:
-        let detections = vec![
-            Detection {
-                bbox: BoundingBox { x: 100, y: 50, width: 80, height: 120 },
-                confidence: 0.92,
-                class_id: 0,   // person
-            },
-        ];
-
-        let tracks = tracker.update(&detections);
-
-        for track in &tracks {
-            println!(
-                "Frame {}: Track {} class={} at ({}, {})",
-                frame_id, track.id, track.class_id,
-                track.bbox.x, track.bbox.y
-            );
-        }
-    }
-}
-```
-
-In this pipeline the tracking and recognition stages cost tens of microseconds per frame on a single CPU core; the detector/tracker model inference is the real per-frame budget.
-
----
-
-## Preprocessing Pipeline
-
-Build composable image transforms for model inference:
+For models that use ImageNet preprocessing, resize the shorter side to 256,
+center-crop to 224 × 224, normalize and convert to CHW in one call.
 
 ```rust
-use yscv_model::{Compose, Normalize, Resize, ScaleValues, Transform};
-use yscv_tensor::Tensor;
-
-// Build pipeline: resize → scale → normalize
-let preprocess = Compose::new()
-    .add(Resize::new(224, 224))
-    .add(ScaleValues::new(1.0 / 255.0))
-    .add(Normalize::new(
-        vec![0.485, 0.456, 0.406],    // ImageNet mean
-        vec![0.229, 0.224, 0.225],    // ImageNet std
-    ));
-
-// Apply to any image tensor
-let image = Tensor::from_vec(vec![480, 640, 3], vec![128.0f32; 480*640*3])?;
-let processed = preprocess.apply(&image)?;
-// processed shape: [224, 224, 3], normalized
-```
-
-```bash
-cargo run --example image_pipeline
-```
-
----
-
-## Fine-tuning a Detection Head
-
-Train a custom detection head on your data, using a frozen backbone:
-
-```rust
-use yscv::prelude::*;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut graph = Graph::new();
-    let mut model = SequentialModel::new(&graph);
-
-    // Detection head: feature_map → bbox predictions
-    // Input: [batch, 8, 8, 32] from backbone
-    // Output: [batch, 8, 8, 5] (cx, cy, w, h, objectness)
-    model.add_conv2d_zero(32, 64, 1, 1, 1, 1, true)?;  // pointwise
-    model.add_relu();
-    model.add_conv2d_zero(64, 5, 1, 1, 1, 1, true)?;   // predict 5 values/cell
-
-    // Your training data (replace with real data)
-    let inputs  = Tensor::from_vec(vec![4, 8, 8, 32], vec![0.5; 4*8*8*32])?;
-    let targets = Tensor::from_vec(vec![4, 8, 8, 5],  vec![0.0; 4*8*8*5])?;
-
-    let config = TrainerConfig {
-        optimizer: OptimizerKind::Adam { lr: 0.001 },
-        loss: LossKind::Mse,
-        epochs: 100,
-        batch_size: 4,
-        validation_split: None,
-    };
-
-    let result = Trainer::new(config).fit(&mut model, &mut graph, &inputs, &targets)?;
-    println!("Final loss: {:.6}", result.final_loss);
-    Ok(())
-}
-```
-
-```bash
-cargo run --example yolo_finetune
-```
-
----
-
-## Image Classification with Pretrained Model
-
-Load a pretrained ResNet from the model hub and classify images:
-
-```rust
-use yscv_autograd::Graph;
 use yscv_imgproc::{imagenet_preprocess, imread};
-use yscv_model::{ModelArchitecture, ModelHub, build_resnet, remap_state_dict};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let img = imread("photo.jpg")?;
-
-    // ImageNet preprocessing: resize → center crop → normalize → HWC→CHW
-    let input = imagenet_preprocess(&img)?;
-
-    // Build ResNet18 and load pretrained weights
-    let mut graph = Graph::new();
-    let config = ModelArchitecture::ResNet18.config();
-    let model = build_resnet(&mut graph, &config)?;
-
-    let hub = ModelHub::new();  // caches in ~/.yscv/models/
-    let weights = hub.load_weights("resnet18")?;
-    let mapped = remap_state_dict(&weights, ModelArchitecture::ResNet18);
-    // ... load weights into model, run forward pass
-
-    Ok(())
-}
+let image = imread("photo.jpg")?;
+let chw = imagenet_preprocess(&image)?;
 ```
 
-Available architectures: ResNet18/34/50/101, VGG16/19, MobileNetV2, EfficientNetB0, AlexNet, ViTTiny/Base/Large, DeiTTiny.
-
-```bash
-cargo run --example classify_image -- photo.jpg
-```
-
----
+For YOLO, use `yscv_detect::letterbox_preprocess` as shown in the
+[detection example](../examples/src/yolo_detect.rs).
 
 ## Video Processing
 
@@ -764,7 +466,7 @@ cargo run --release --features videotoolbox --example bench_video_decode -- your
 ### Camera capture (requires `native-camera` feature)
 
 ```toml
-yscv-video = { version = "0.1", features = ["native-camera"] }
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["native-camera"] }
 ```
 
 ```rust
@@ -853,7 +555,7 @@ cargo build --release --features "gpu,blas"
 Quantize an ONNX model's weights to INT4 for reduced memory and faster inference on LLM-style models:
 
 ```rust
-use yscv_onnx::{OnnxLoader, quantize_weights_int4, export_onnx_model_to_file};
+use yscv_onnx::{OnnxLoader, quantize_weights_int4, save_onnx_model_to_file};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Decode the original FP32 source model
@@ -865,7 +567,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     quantize_weights_int4(&mut model)?;
 
     // Save the quantized model
-    export_onnx_model_to_file(&model, "llama-7b-int4.onnx")?;
+    save_onnx_model_to_file(&model, std::path::Path::new("llama-7b-int4.onnx"))?;
     println!("Quantized model saved");
 
     Ok(())
@@ -1230,7 +932,7 @@ with rknn-toolkit2-lite).
 
 ```toml
 [dependencies]
-yscv-kernels = { version = "0.1", features = ["rknn"] }
+yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["rknn"] }
 ```
 
 ### Single-context inference
@@ -1419,71 +1121,3 @@ let bytes = compile_onnx_to_rknn(&onnx_model, &cfg)?;
 See [docs/edge-deployment.md](edge-deployment.md) for the full RKNN guide
 including MPP zero-copy, dynamic-shape matmul for LLM inference, and core
 allocation strategies.
-
-## Config-driven pipeline (TOML → running system)
-
-`yscv-pipeline` turns a declarative TOML config into a validated
-pipeline with real dispatchers per task — no hand-rolled glue. See
-[docs/pipeline-config.md](pipeline-config.md) for the schema.
-
-```rust
-use yscv_pipeline::{PipelineConfig, run_pipeline};
-
-let cfg = PipelineConfig::from_toml_path("boards/rock4d.toml")?;
-// `run_pipeline` validates everything (cycle check, accelerator
-// availability, real `.rknn` / `.onnx` magic-byte check via
-// validate_models) and builds one AcceleratorDispatcher per task.
-let handle = run_pipeline(cfg)?;
-
-// Hot loop — one call walks the task graph from camera to sink.
-for frame_bytes in camera_frames {
-    let outputs = handle.dispatch_frame(&[("images", frame_bytes)])?;
-    // `outputs` is a HashMap<String, Vec<u8>> keyed by
-    // "<task_name>.<output_tensor>" for every task's outputs, plus
-    // "camera.<name>" and "camera" echoes of the ingress.
-    let detector_out = &outputs["detector.output0"];
-    // … feed detector_out to post-processing, tracker, etc.
-}
-```
-
-Recovery + real-time:
-
-```rust
-// Transient NPU hang? Ask the pipeline to reset every dispatcher.
-if let Err(e) = handle.dispatch_frame(&feeds) {
-    eprintln!("dispatch failed: {e}");
-    handle.recover_all()?;
-}
-```
-
-Hot-reload a `.rknn` model in flight (A/B test, swap to a freshly-
-quantized variant without stopping the FPV loop):
-
-```rust
-use yscv_kernels::RknnPipelinedPool;
-
-let pool: &RknnPipelinedPool = /* from your dispatcher */;
-let new_bytes = std::fs::read("models/yolov8n-v2.rknn")?;
-pool.reload(&new_bytes)?;  // walks every slot, swaps the model atomically per-slot
-```
-
-DVFS hint — kill first-burst latency by pinning CPU governor to
-performance (TOML: `[realtime] cpu_governor = "performance"`, or
-programmatically):
-
-```rust
-use yscv_video::realtime::set_cpu_governor;
-let cores_set = set_cpu_governor("performance")?;  // best-effort sysfs writes
-println!("performance governor active on {cores_set} cores");
-```
-
-With `--features realtime`, `run_pipeline` wires SCHED_FIFO + CPU
-affinity + `mlockall` from `[realtime]` in the TOML. Graceful fallback
-on dev hosts without `CAP_SYS_NICE`.
-
-The end-to-end reference is
-[`examples/src/edge_pipeline_v2.rs`](../examples/src/edge_pipeline_v2.rs) —
-it parses a TOML, drives the hot loop against a synthetic camera
-generator, reports p50/p95/p99 latency via the new
-[`yscv_video::latency_histogram::LatencyHistogram`](../crates/yscv-video/src/latency_histogram.rs),
-and exits cleanly on repeated failures.

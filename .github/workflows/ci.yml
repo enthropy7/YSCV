@@ -266,131 +266,10 @@ jobs:
       - name: Runtime dispatch gate
         run: bash scripts/check-runtime-dispatch.sh
 
-      - name: Verify Camera Listing UX (No Native Feature)
+      - name: Check ONNX detection
         run: |
-          cargo run -p yscv-cli --bin yscv-cli -- --list-cameras
-          cargo run -p yscv-cli --bin yscv-cli -- --list-cameras --device-name cam
-          cargo run -p camera-face-tool -- --list-cameras
-          cargo run -p camera-face-tool -- --list-cameras --device-name cam
-
-      - name: Verify Camera Diagnostics UX (No Native Feature)
-        run: |
-          mkdir -p artifacts
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --diagnose-camera --diagnose-frames 5 --diagnose-report artifacts/yscv-cli-diagnostics.json
-          cargo run -p camera-face-tool -- \
-            --diagnose-camera --diagnose-frames 5 --diagnose-report artifacts/camera-face-tool-diagnostics.json
-          test -s artifacts/yscv-cli-diagnostics.json
-          test -s artifacts/camera-face-tool-diagnostics.json
-
-      - name: Verify Event Log Output
-        run: |
-          mkdir -p artifacts
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --max-frames 3 \
-            --event-log artifacts/events.jsonl
-          test -s artifacts/events.jsonl
-
-      - name: Verify Dataset Eval Mode
-        run: |
-          set -o pipefail
-          mkdir -p artifacts
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-detection-jsonl benchmarks/eval-detection-sample.jsonl \
-            --eval-tracking-jsonl benchmarks/eval-tracking-sample.jsonl \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee artifacts/eval-dataset-output.txt
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-detection-coco-gt benchmarks/eval-detection-coco-gt-sample.json \
-            --eval-detection-coco-pred benchmarks/eval-detection-coco-pred-sample.json \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee -a artifacts/eval-dataset-output.txt
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-detection-openimages-gt benchmarks/eval-detection-openimages-gt-sample.csv \
-            --eval-detection-openimages-pred benchmarks/eval-detection-openimages-pred-sample.csv \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee -a artifacts/eval-dataset-output.txt
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-detection-yolo-manifest benchmarks/eval-detection-yolo-manifest-sample.txt \
-            --eval-detection-yolo-gt-dir benchmarks/eval-detection-yolo-gt \
-            --eval-detection-yolo-pred-dir benchmarks/eval-detection-yolo-pred \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee -a artifacts/eval-dataset-output.txt
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-detection-voc-manifest benchmarks/eval-detection-voc-manifest-sample.txt \
-            --eval-detection-voc-gt-dir benchmarks/eval-detection-voc-gt \
-            --eval-detection-voc-pred-dir benchmarks/eval-detection-voc-pred \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee -a artifacts/eval-dataset-output.txt
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-detection-kitti-manifest benchmarks/eval-detection-kitti-manifest-sample.txt \
-            --eval-detection-kitti-gt-dir benchmarks/eval-detection-kitti-gt \
-            --eval-detection-kitti-pred-dir benchmarks/eval-detection-kitti-pred \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee -a artifacts/eval-dataset-output.txt
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-detection-widerface-gt benchmarks/eval-detection-widerface-gt-sample.txt \
-            --eval-detection-widerface-pred benchmarks/eval-detection-widerface-pred-sample.txt \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee -a artifacts/eval-dataset-output.txt
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --eval-tracking-mot-gt benchmarks/eval-tracking-mot-gt-sample.txt \
-            --eval-tracking-mot-pred benchmarks/eval-tracking-mot-pred-sample.txt \
-            --eval-iou 0.5 \
-            --eval-score 0.0 \
-            2>&1 | tee -a artifacts/eval-dataset-output.txt
-          test -s artifacts/eval-dataset-output.txt
-
-      - name: Verify Diagnostics Report Validation Mode
-        run: |
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --validate-diagnostics-report benchmarks/diagnostics-sample-ok.json \
-            --validate-diagnostics-min-frames 2 \
-            --validate-diagnostics-max-drift-pct 25 \
-            --validate-diagnostics-max-dropped 0
-
-      - name: Run Deterministic Benchmark Gate
-        run: |
-          mkdir -p artifacts
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --benchmark \
-            --max-frames 3 \
-            --benchmark-report artifacts/benchmark.txt \
-            --benchmark-baseline benchmarks/ci-baseline-people.txt
-
-      - name: Run Deterministic Face Benchmark Gate
-        run: |
-          cargo run -p yscv-cli --bin yscv-cli -- \
-            --detect-target face \
-            --benchmark \
-            --max-frames 3 \
-            --benchmark-report artifacts/benchmark-face.txt \
-            --benchmark-baseline benchmarks/ci-baseline-face.txt
-
-      - name: Export Runtime Trend Snapshot
-        run: |
-          bash benchmarks/export-runtime-trend.sh \
-            artifacts/benchmark-runtime-trend.tsv \
-            artifacts/benchmark.txt \
-            artifacts/benchmark-face.txt \
-            artifacts/eval-dataset-output.txt
-
-      - name: Compare Runtime Trend Snapshot
-        env:
-          YSCV_TREND_MAX_REGRESSION_PCT_RUNTIME: ${{ vars.YSCV_TREND_MAX_REGRESSION_PCT_RUNTIME }}
-        run: |
-          bash benchmarks/compare-trend-snapshots.sh \
-            runtime \
-            benchmarks/trend-baseline-runtime.tsv \
-            artifacts/benchmark-runtime-trend.tsv \
-            artifacts/benchmark-runtime-trend-diff.tsv
+          cargo build --locked -p yscv-examples --example yolo_detect
+          cargo test --locked -p yscv-detect --features onnx
 
       - name: Run Detect Microbench Gate
         run: |
@@ -399,22 +278,6 @@ jobs:
             detect_heatmap_scratch \
             artifacts/benchmark-detect-micro.txt \
             benchmarks/ci-baseline-detect-micro.txt
-
-      - name: Run Track Microbench Gate
-        run: |
-          bash benchmarks/run-criterion-gate.sh \
-            yscv-track \
-            tracker_update \
-            artifacts/benchmark-track-micro.txt \
-            benchmarks/ci-baseline-track-micro.txt
-
-      - name: Run Recognize Microbench Gate
-        run: |
-          bash benchmarks/run-criterion-gate.sh \
-            yscv-recognize \
-            recognize_slice_vs_tensor \
-            artifacts/benchmark-recognize-micro.txt \
-            benchmarks/ci-baseline-recognize-micro.txt
 
       - name: Run Video Microbench Gate
         run: |
@@ -440,14 +303,6 @@ jobs:
             artifacts/benchmark-kernels-micro.txt \
             benchmarks/ci-baseline-kernels-micro.txt
 
-      - name: Run Model Microbench Gate
-        run: |
-          bash benchmarks/run-criterion-gate.sh \
-            yscv-model \
-            model_runtime_ops \
-            artifacts/benchmark-model-micro.txt \
-            benchmarks/ci-baseline-model-micro.txt
-
       - name: Run Imgproc Microbench Gate
         run: |
           bash benchmarks/run-criterion-gate.sh \
@@ -456,54 +311,15 @@ jobs:
             artifacts/benchmark-imgproc-micro.txt \
             benchmarks/ci-baseline-imgproc-micro.txt
 
-      - name: Run Autograd Microbench Gate
-        run: |
-          bash benchmarks/run-criterion-gate.sh \
-            yscv-autograd \
-            autograd_graph_ops \
-            artifacts/benchmark-autograd-micro.txt \
-            benchmarks/ci-baseline-autograd-micro.txt
-
-      - name: Run Eval Microbench Gate
-        run: |
-          bash benchmarks/run-criterion-gate.sh \
-            yscv-eval \
-            eval_metrics_ops \
-            artifacts/benchmark-eval-micro.txt \
-            benchmarks/ci-baseline-eval-micro.txt
-
-      - name: Run CLI Runtime Microbench Gate
-        run: |
-          bash benchmarks/run-criterion-gate.sh \
-            yscv-cli \
-            cli_runtime_ops \
-            artifacts/benchmark-cli-micro.txt \
-            benchmarks/ci-baseline-cli-micro.txt
-
-      - name: Run Camera Face Tool Runtime Microbench Gate
-        run: |
-          bash benchmarks/run-criterion-gate.sh \
-            camera-face-tool \
-            camera_face_runtime_ops \
-            artifacts/benchmark-camera-face-tool-micro.txt \
-            benchmarks/ci-baseline-camera-face-tool-micro.txt
-
       - name: Export Microbench Trend Snapshot
         run: |
           bash benchmarks/export-criterion-trend.sh \
             artifacts/benchmark-micro-trend.tsv \
             artifacts/benchmark-detect-micro.txt \
-            artifacts/benchmark-track-micro.txt \
-            artifacts/benchmark-recognize-micro.txt \
             artifacts/benchmark-video-micro.txt \
             artifacts/benchmark-tensor-micro.txt \
             artifacts/benchmark-kernels-micro.txt \
-            artifacts/benchmark-model-micro.txt \
-            artifacts/benchmark-imgproc-micro.txt \
-            artifacts/benchmark-autograd-micro.txt \
-            artifacts/benchmark-eval-micro.txt \
-            artifacts/benchmark-cli-micro.txt \
-            artifacts/benchmark-camera-face-tool-micro.txt
+            artifacts/benchmark-imgproc-micro.txt
 
       - name: Compare Microbench Trend Snapshot
         env:
@@ -523,9 +339,6 @@ jobs:
           bash benchmarks/check-trend-baseline-freshness.sh \
             benchmarks/trend-baseline-micro.tsv \
             "${YSCV_TREND_BASELINE_MAX_AGE_DAYS:-14}"
-          bash benchmarks/check-trend-baseline-freshness.sh \
-            benchmarks/trend-baseline-runtime.tsv \
-            "${YSCV_TREND_BASELINE_MAX_AGE_DAYS:-14}"
 
       - name: Upload Benchmark Artifact
         uses: actions/upload-artifact@v4
@@ -534,5 +347,3 @@ jobs:
           path: |
             artifacts/*.txt
             artifacts/*.tsv
-            artifacts/*.json
-            artifacts/*.jsonl

@@ -139,16 +139,8 @@ json.dump(ids, open("prompt.json", "w"))
 
 ### 3. Quantize (optional)
 
-```sh
-cargo run --release -p yscv-quantize-cli -- \
-  ~/models/tinyllama/model.onnx \
-  --output ~/models/tinyllama/model-int4.onnx \
-  --weights-only
-```
-
-`--weights-only` produces a packed-INT4-weights model that uses the
-`packed_int4_gemv_dispatch` / `packed_int4_gemm_dispatch` runtime path
-on rank-2 MatMul/Gemm nodes.
+Pass `--int4-weights 32` to pack MatMul and Gemm weights in memory
+with a group size of 32. Both runs use the same FP32 ONNX file.
 
 ### 4. Bench
 
@@ -158,12 +150,11 @@ yscv-llm-bench --model ~/models/tinyllama/model.onnx \
   --input-ids prompt.json --max-tokens 64 --warmup 2
 
 # packed-INT4:
-yscv-llm-bench --model ~/models/tinyllama/model-int4.onnx \
+yscv-llm-bench --model ~/models/tinyllama/model.onnx --int4-weights 32 \
   --input-ids prompt.json --max-tokens 64 --warmup 2
 ```
 
-Compare the `decode tokens/sec` line; INT4 should win on memory-bound
-edge hardware (Pi 5 / RK3588 / Apple M-series) by ~2-3×.
+Compare the `decode tokens/sec` line for the same prompt and thread count.
 
 ### 5. Cross-check vs llama.cpp
 
@@ -194,7 +185,7 @@ including the private Siamese tracker shape:
 
 ```sh
 cargo run --release --no-default-features -p yscv-llm-bench --bin quantize_tracker -- \
-  --model /home/null/YSCV/private/private/model.onnx \
+  --model model.onnx \
   --shape input.1:1x3x128x128,input.249:1x3x256x256 \
   --output /tmp/tracker_int8.onnx \
   --calib-samples 32 --eval-samples 4 \
@@ -206,7 +197,7 @@ random tensors:
 
 ```sh
 cargo run --release --no-default-features -p yscv-llm-bench --bin quantize_tracker -- \
-  --model /home/null/YSCV/private/private/model.onnx \
+  --model model.onnx \
   --shape input.1:1x3x128x128,input.249:1x3x256x256 \
   --calibration-jsonl input.1=tmpl_calib.jsonl,input.249=search_calib.jsonl \
   --eval-jsonl input.1=tmpl_eval.jsonl,input.249=search_eval.jsonl \
@@ -217,16 +208,6 @@ With `--eval-jsonl`, `quantize_tracker` enforces the tracker ship gate on both
 outputs: finite tensors, rel-RMSE <= 2%, and rel-L∞ <= 10%. Without
 `--eval-jsonl`, synthetic random eval remains smoke-only and prints warnings
 instead of failing.
-
-For CLI quantization, either provide one JSONL row containing both inputs, or
-zip paired streams row-by-row:
-
-```sh
-cargo run --release -p yscv-quantize-cli -- \
-  /home/null/YSCV/private/private/model.onnx \
-  --output /tmp/tracker_int8.onnx \
-  --calibration input.1=tmpl.jsonl,input.249=search.jsonl
-```
 
 The exported QDQ ONNX now round-trips through yscv, passes `onnx.checker`, and
 loads in ONNX Runtime. On random synthetic calibration data the accuracy warning

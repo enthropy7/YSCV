@@ -1,3 +1,0 @@
-frame0
-frame1
-frame2

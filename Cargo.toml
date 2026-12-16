@@ -2,26 +2,15 @@
 resolver = "2"
 members = [
     "apps/bench",
-    "apps/camera-face-tool",
     "apps/llm-bench",
     "crates/yscv-cpu",
     "crates/yscv-tensor",
-    "crates/yscv-autograd",
-    "crates/yscv-optim",
     "crates/yscv-kernels",
-    "crates/yscv-model",
     "crates/yscv-imgproc",
     "crates/yscv-video",
     "crates/yscv-detect",
-    "crates/yscv-recognize",
-    "crates/yscv-track",
-    "crates/yscv-eval",
-    "crates/yscv-cli",
     "crates/yscv-onnx",
-    "crates/yscv-pipeline",
     "crates/yscv-threadpool",
-    "crates/yscv-video-mpp",
-    "crates/yscv-quantize-cli",
     "crates/yscv",
     "examples",
 ]
@@ -36,7 +25,7 @@ license = "Apache-2.0"
 version = "0.2.0"
 authors = ["yscv contributors"]
 rust-version = "1.94"
-description = "Pure Rust computer vision and deep learning framework — image processing, neural network training, ONNX inference, object detection, tracking, and recognition in a single binary"
+description = "Rust ONNX inference, tensor kernels, image processing, video I/O and object detection"
 repository = "https://github.com/enthropy7/yscv"
 categories = ["computer-vision", "science", "algorithms", "multimedia"]
 keywords = ["computer-vision", "deep-learning", "image-processing", "onnx", "video"]

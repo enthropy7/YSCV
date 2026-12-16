@@ -11,7 +11,9 @@
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange?logo=rust)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-A complete computer vision and deep learning framework in pure Rust. One `cargo add yscv` gives you image processing (182 ops), neural network training (39 layer types, 8 optimizers), ONNX inference (122 operators, INT4/INT8 quantization), LLM generation (KV-cache, RoPE, GQA), real-time detection + tracking + recognition, H.264/HEVC/AV1 video decoding, hardware decode (VideoToolbox/VAAPI/NVDEC/MediaFoundation), and GPU compute via Vulkan/Metal/DX12 — all in a single statically-linked binary with zero Python or C++ dependencies.
+YSCV runs ONNX models in Rust. Its CPU runtime supports 122 operators,
+graph optimization and INT4/INT8 inference. You can add image processing,
+video decoding and object detection independently.
 
 ### Project focus
 
@@ -28,66 +30,39 @@ We built this because deploying ML in production shouldn't require Docker contai
 
 ## Quick Start
 
+The `main` branch has a smaller API than the published `0.2.0` release.
+Use a Git dependency to try it. See the [migration notes](CHANGELOG.md#unreleased)
+if you already use the umbrella crate.
+
 ```toml
 [dependencies]
-yscv = "0.2.0"
+yscv = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
 ```
 
-Load an image, process it, save the result — three lines:
+Build the model once and reuse the runner. Replace the input name and
+shape with those from your ONNX model.
 
-```rust,ignore
+```rust
 use yscv::prelude::*;
 
-let img = imread("photo.jpg")?;
-let gray = rgb_to_grayscale(&img)?;
-imwrite("gray.png", &gray)?;
-```
-
-## Training a model
-
-
-```rust,ignore
-use yscv::prelude::*;
-
-let mut graph = Graph::new();
-let mut model = SequentialModel::new(&graph);
-model.add_conv2d_zero(3, 16, 3, 3, 1, 1, true)?;
-model.add_relu();
-model.add_flatten();
-model.add_linear_zero(&mut graph, 16 * 30 * 30, 10)?;
-
-let config = TrainerConfig {
-    optimizer: OptimizerKind::Adam { lr: 0.001 },
-    loss: LossKind::CrossEntropy,
-    epochs: 50,
-    batch_size: 32,
-    validation_split: Some(0.2),
-};
-
-let result = Trainer::new(config).fit(&mut model, &mut graph, &inputs, &targets)?;
-println!("Final loss: {:.4}", result.final_loss);
-```
-
-17 pretrained architectures available out of the box — ResNet, VGG, MobileNet, EfficientNet, ViT, DeiT. Weights download automatically:
-
-```rust,ignore
-let hub = ModelHub::new(); // caches in ~/.yscv/models/
-let weights = hub.load_weights("resnet50")?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OnnxLoader::load("model.onnx").build()?;
+    let runner = OnnxRunner::new(&model)?;
+    let input = Tensor::zeros(vec![1, 3, 224, 224])?;
+    let outputs = runner.run(&[("input", &input)])?;
+    println!("{} outputs", outputs.len());
+    Ok(())
+}
 ```
 
 ## Object detection
 
-YOLOv8 detection with tracking and recognition:
+From a checkout, run the [YOLO example](examples/src/yolo_detect.rs) with
+a YOLOv8 or YOLO11 ONNX export and an image.
 
-```rust,ignore
-use yscv::detect::{detect_yolov8_from_rgb, yolov8_coco_config, non_max_suppression};
-
-let img = imread("scene.jpg")?;
-let detections = detect_yolov8_from_rgb(&img, &model, &yolov8_coco_config())?;
-let filtered = non_max_suppression(&detections, 0.5);
+```bash
+cargo run --release --example yolo_detect -- model.onnx photo.jpg
 ```
-
-The detect → track → recognize pipeline's tracking and matching stages cost tens of microseconds per frame on a single CPU core (the model inference is the real budget). DeepSORT and ByteTrack are built in. VP-tree ANN for recognition.
 
 ## Performance
 
@@ -122,42 +97,32 @@ per-hardware performance is in
 > hardware and dates and are marked *pending re-measurement* — treat those as
 > provisional.
 
-2,413 tests across 19 crates.
-
 ## What's inside
 
-The framework is split into 19 crates:
+The workspace contains nine public crates. The `yscv` facade re-exports
+`cpu`, `tensor`, `kernels` and `onnx`. Kernels and ONNX use `yscv-threadpool`
+internally. Import `yscv-imgproc`, `yscv-video` and `yscv-detect` directly
+in applications that need them.
 
 | Crate | Purpose |
 |-------|---------|
 | `yscv-cpu` | Cached host CPU identity (`Microarch`, `CpuFeatures`, `host_cpu`) shared by runtime dispatch |
 | `yscv-tensor` | N-dimensional tensor with 159 ops, f32/f16/bf16, SIMD-accelerated |
 | `yscv-kernels` | CPU + GPU compute backends, 264 SIMD functions, 61 WGSL + 4 Metal shaders |
-| `yscv-autograd` | Reverse-mode autodiff with 61 backward op variants |
-| `yscv-optim` | SGD, Adam, AdamW, Adagrad, RAdam, RmsProp, Lamb, Lars + Lookahead, 11 LR schedulers |
-| `yscv-model` | 39 layer types, 17 loss functions, Trainer API, model zoo (17 architectures), LoRA |
-| `yscv-imgproc` | 182 image processing ops (blur, edges, morphology, features, HOG, color) |
+| `yscv-threadpool` | Shared parallel execution for kernels and ONNX |
+| `yscv-imgproc` | 183 image processing ops (blur, edges, morphology, features, HOG, color) |
 | `yscv-video` | H.264/HEVC/AV1 decoder (parallel tile/WPP, weighted prediction, AV1 inter MC), hardware decode, camera I/O, MP4 / MKV parsing, audio metadata |
 | `yscv-detect` | YOLOv8/v11 pipeline, NMS, heatmap decoding |
-| `yscv-track` | DeepSORT, ByteTrack, Kalman filter, Hungarian assignment, Re-ID |
-| `yscv-recognize` | Cosine matching, VP-Tree ANN indexing, Recognizer with enroll/match |
-| `yscv-eval` | Classification/detection/tracking/regression/image-quality metrics, 8 dataset adapters |
 | `yscv-onnx` | 122 op ONNX CPU runtime, INT4/INT8 quantization, LLM generation (KV-cache, RoPE, GQA), graph optimizer, Metal/MPSGraph GPU |
-| `yscv-pipeline` | TOML-driven multi-accelerator dispatch (CPU / RKNN / MPSGraph / GPU), RT wiring, recovery, hot-reload |
-| `yscv-video-mpp` | Rockchip MPP hardware encoder integration (H.264, H.265) |
-| `yscv-cli` | Inference + evaluation CLI: camera diagnostics, dataset eval, pipeline runner |
-| `yscv` | Umbrella crate re-exporting the prelude and per-crate APIs |
+| `yscv` | Inference facade and prelude |
 
 ## Building
 
 ```bash
 cargo build --workspace --release
-cargo test --workspace --release      # 2,413 tests
-cargo run --example train_cnn         # train a CNN on synthetic data
-cargo run --example train_linear      # linear regression
-cargo run --example image_processing  # image pipeline demo
+cargo test --workspace --release
+cargo run --example image_processing -- photo.jpg ./output
 cargo run --example yolo_detect -- model.onnx photo.jpg  # YOLOv8/v11 detection
-cargo run --example yolo_finetune     # fine-tune a detection head
 ```
 
 ### GPU / Metal (Apple Silicon)
@@ -246,43 +211,11 @@ For Apple Silicon specifically, add to `.cargo/config.toml`:
 rustflags = ["-C", "target-cpu=apple-m1"]
 ```
 
-## Architecture
+## Architecture and recipes
 
-```
-yscv (prelude)
-    ↓
-┌─────────────┐ ┌──────────┐ ┌───────────┐
-│ yscv-model   │ │ yscv-    │ │ yscv-     │
-│ (39 layers,  │ │ imgproc  │ │ detect/   │
-│  trainer,    │ │ (160 ops)│ │ track/    │
-│  zoo, LoRA)  │ │          │ │ recognize │
-└──────┬───────┘ └────┬─────┘ └─────┬─────┘
-       ↓              ↓             ↓
-┌──────────────┐ ┌──────────┐ ┌──────────┐
-│ yscv-autograd│ │ yscv-    │ │ yscv-    │
-│ (61 backward │ │ kernels  │ │ video    │
-│  op variants)│ │ (SIMD+   │ │ (H.264,  │
-└──────┬───────┘ │ GPU)     │ │ HEVC,AV1,│
-       ↓         └────┬─────┘ │ camera)  │
-┌──────────────┐      ↓       └──────────┘
-│ yscv-tensor  │←─────┘
-│ (115 ops,    │
-│  f32/f16/bf16│
-│  SIMD)       │
-└──────────────┘
-```
-
-## Cookbook
-
-See [docs/cookbook.md](docs/cookbook.md) for practical recipes: image processing, model training, ONNX inference (CPU/GPU/Metal), YOLO detection, tracking, preprocessing pipelines, fine-tuning, video, cross-compilation, and benchmarking.
-
-## When to use YSCV (and when not to)
-
-**Use YSCV when** you need to deploy a trained model as a single binary without Python. When you're building a real-time CV pipeline on edge hardware. When you want to train a CNN or ViT on moderate-scale data without setting up a GPU cluster. When you need image processing that's faster than OpenCV and memory-safe.
-
-**Don't use YSCV when** you need the Python ML ecosystem — Hugging Face model hub, thousands of community architectures, Jupyter notebook prototyping, dynamic graph debugging with breakpoints. When you're training foundation models across thousands of GPUs with NCCL. For that, use PyTorch.
-
-YSCV is faster than PyTorch on many individual operations, but PyTorch has a decade-old ecosystem with millions of pretrained models and research tooling. Train in PyTorch, export to ONNX, deploy with YSCV — or train directly in YSCV if your model fits within our 39 layer types and you don't need the Python ecosystem.
+See the [architecture guide](docs/architecture.md) for dispatch and threading.
+The [cookbook](docs/cookbook.md) covers image preprocessing, ONNX inference,
+YOLO detection, video, cross-compilation and benchmarking.
 
 ## License
 

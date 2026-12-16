@@ -20,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking workspace change.** `yscv` now re-exports `cpu`, `tensor`,
+  `kernels` and `onnx`. Replace `yscv::imgproc`, `yscv::video` and
+  `yscv::detect` imports with direct dependencies on `yscv-imgproc`,
+  `yscv-video` and `yscv-detect`. Enable `yscv-detect/onnx` for model inference.
+- Removed `yscv-autograd`, `yscv-optim`, `yscv-model`, `yscv-eval`,
+  `yscv-cli`, `yscv-quantize-cli`, `yscv-track`, `yscv-recognize`,
+  `yscv-pipeline`, `yscv-video-mpp`, `camera-face-tool` and their dependent
+  examples. The `yolo_detect` example runs ONNX object detection.
+  Existing releases remain available for projects using the previous APIs.
+
 - **Breaking:** ONNX loading and execution now use an explicit builder and compiled artifact. `OnnxLoader::{load,from_bytes,from_model}` plus `.decode()` returns the canonical source `OnnxModel`; `.build()` returns the `OnnxExecutable` required by every CPU, GPU, and Metal execution API. The old `load_onnx_model*` functions and implicit model rebuilding are removed. IR optimization is enabled by default and can be disabled per build with `OptimizationLevel::Disabled`; `YSCV_ONNX_OPTIMIZE_OFF=1` applies only when no explicit level is selected. `optimize_onnx_graph` and `OnnxModel::apply_ir` are removed: optimization results exist only in the built executable and are never written back into source models. Internal pseudo-ops and runtime prepacks no longer overwrite decoded ONNX source; export still defuses manually constructed HardSwish, SiLU, and Relu pseudo-ops. **Breaking:** `OnnxNode::op_type` and IR operator identities now use the shared `OnnxOp` enum instead of `String`; known operators have typed variants and unknown/custom operators round-trip losslessly through `OnnxOp::Other`.
 - **Error enums no longer derive `PartialEq`/`Eq`** — `KernelError`,
   `AutogradError`, `OptimError`, `ModelError`, `ImgProcError`, `VideoError`,

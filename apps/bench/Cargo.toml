@@ -15,11 +15,8 @@ default-run = "yscv-bench"
 yscv-tensor = { path = "../../crates/yscv-tensor" }
 yscv-kernels = { path = "../../crates/yscv-kernels" }
 yscv-imgproc = { path = "../../crates/yscv-imgproc" }
-yscv-autograd = { path = "../../crates/yscv-autograd" }
 yscv-video = { path = "../../crates/yscv-video" }
 yscv-detect = { path = "../../crates/yscv-detect" }
-yscv-track = { path = "../../crates/yscv-track" }
-yscv-optim = { path = "../../crates/yscv-optim" }
 mimalloc.workspace = true
 
 [[bin]]

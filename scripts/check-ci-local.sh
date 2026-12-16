@@ -22,8 +22,8 @@ Default:
 
 Options:
   --full
-      Also run release workspace tests, extended proptests, CLI UX smoke,
-      deterministic benchmark gates, and criterion trend gates.
+      Also run release workspace tests, extended proptests,
+      ONNX detection checks and criterion trend gates.
   --cross
       Also run local cross-checks for aarch64 Linux and kernel-only
       Windows/macOS targets when the required toolchains are available.
@@ -186,83 +186,17 @@ if [ "$full" -eq 1 ]; then
   run cargo test --workspace --release
   run_sh "PROPTEST_CASES=4096 cargo test --workspace --lib"
 
+  run cargo build --locked -p yscv-examples --example yolo_detect
+  run cargo test --locked -p yscv-detect --features onnx
+
   mkdir -p artifacts
-  run cargo run -p yscv-cli --bin yscv-cli -- --list-cameras
-  run cargo run -p yscv-cli --bin yscv-cli -- --list-cameras --device-name cam
-  run cargo run -p camera-face-tool -- --list-cameras
-  run cargo run -p camera-face-tool -- --list-cameras --device-name cam
-  run cargo run -p yscv-cli --bin yscv-cli -- --diagnose-camera --diagnose-frames 5 --diagnose-report artifacts/yscv-cli-diagnostics.json
-  run cargo run -p camera-face-tool -- --diagnose-camera --diagnose-frames 5 --diagnose-report artifacts/camera-face-tool-diagnostics.json
-  run test -s artifacts/yscv-cli-diagnostics.json
-  run test -s artifacts/camera-face-tool-diagnostics.json
-  run cargo run -p yscv-cli --bin yscv-cli -- --max-frames 3 --event-log artifacts/events.jsonl
-  run test -s artifacts/events.jsonl
-
-  run_sh 'set -o pipefail
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-detection-jsonl benchmarks/eval-detection-sample.jsonl \
-      --eval-tracking-jsonl benchmarks/eval-tracking-sample.jsonl \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee artifacts/eval-dataset-output.txt
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-detection-coco-gt benchmarks/eval-detection-coco-gt-sample.json \
-      --eval-detection-coco-pred benchmarks/eval-detection-coco-pred-sample.json \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee -a artifacts/eval-dataset-output.txt
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-detection-openimages-gt benchmarks/eval-detection-openimages-gt-sample.csv \
-      --eval-detection-openimages-pred benchmarks/eval-detection-openimages-pred-sample.csv \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee -a artifacts/eval-dataset-output.txt
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-detection-yolo-manifest benchmarks/eval-detection-yolo-manifest-sample.txt \
-      --eval-detection-yolo-gt-dir benchmarks/eval-detection-yolo-gt \
-      --eval-detection-yolo-pred-dir benchmarks/eval-detection-yolo-pred \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee -a artifacts/eval-dataset-output.txt
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-detection-voc-manifest benchmarks/eval-detection-voc-manifest-sample.txt \
-      --eval-detection-voc-gt-dir benchmarks/eval-detection-voc-gt \
-      --eval-detection-voc-pred-dir benchmarks/eval-detection-voc-pred \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee -a artifacts/eval-dataset-output.txt
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-detection-kitti-manifest benchmarks/eval-detection-kitti-manifest-sample.txt \
-      --eval-detection-kitti-gt-dir benchmarks/eval-detection-kitti-gt \
-      --eval-detection-kitti-pred-dir benchmarks/eval-detection-kitti-pred \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee -a artifacts/eval-dataset-output.txt
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-detection-widerface-gt benchmarks/eval-detection-widerface-gt-sample.txt \
-      --eval-detection-widerface-pred benchmarks/eval-detection-widerface-pred-sample.txt \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee -a artifacts/eval-dataset-output.txt
-    cargo run -p yscv-cli --bin yscv-cli -- \
-      --eval-tracking-mot-gt benchmarks/eval-tracking-mot-gt-sample.txt \
-      --eval-tracking-mot-pred benchmarks/eval-tracking-mot-pred-sample.txt \
-      --eval-iou 0.5 --eval-score 0.0 \
-      2>&1 | tee -a artifacts/eval-dataset-output.txt
-    test -s artifacts/eval-dataset-output.txt'
-
-  run cargo run -p yscv-cli --bin yscv-cli -- --validate-diagnostics-report benchmarks/diagnostics-sample-ok.json --validate-diagnostics-min-frames 2 --validate-diagnostics-max-drift-pct 25 --validate-diagnostics-max-dropped 0
-  run cargo run -p yscv-cli --bin yscv-cli -- --benchmark --max-frames 3 --benchmark-report artifacts/benchmark.txt --benchmark-baseline benchmarks/ci-baseline-people.txt
-  run cargo run -p yscv-cli --bin yscv-cli -- --detect-target face --benchmark --max-frames 3 --benchmark-report artifacts/benchmark-face.txt --benchmark-baseline benchmarks/ci-baseline-face.txt
-  run bash benchmarks/export-runtime-trend.sh artifacts/benchmark-runtime-trend.tsv artifacts/benchmark.txt artifacts/benchmark-face.txt artifacts/eval-dataset-output.txt
-  run bash benchmarks/compare-trend-snapshots.sh runtime benchmarks/trend-baseline-runtime.tsv artifacts/benchmark-runtime-trend.tsv artifacts/benchmark-runtime-trend-diff.tsv
 
   gates=(
     "yscv-detect detect_heatmap_scratch benchmark-detect-micro ci-baseline-detect-micro"
-    "yscv-track tracker_update benchmark-track-micro ci-baseline-track-micro"
-    "yscv-recognize recognize_slice_vs_tensor benchmark-recognize-micro ci-baseline-recognize-micro"
     "yscv-video normalize_rgb8 benchmark-video-micro ci-baseline-video-micro"
     "yscv-tensor tensor_elementwise_modes benchmark-tensor-micro ci-baseline-tensor-micro"
     "yscv-kernels kernels_cpu_ops benchmark-kernels-micro ci-baseline-kernels-micro"
-    "yscv-model model_runtime_ops benchmark-model-micro ci-baseline-model-micro"
     "yscv-imgproc imgproc_ops benchmark-imgproc-micro ci-baseline-imgproc-micro"
-    "yscv-autograd autograd_graph_ops benchmark-autograd-micro ci-baseline-autograd-micro"
-    "yscv-eval eval_metrics_ops benchmark-eval-micro ci-baseline-eval-micro"
-    "yscv-cli cli_runtime_ops benchmark-cli-micro ci-baseline-cli-micro"
-    "camera-face-tool camera_face_runtime_ops benchmark-camera-face-tool-micro ci-baseline-camera-face-tool-micro"
   )
   for gate in "${gates[@]}"; do
     set -- $gate
@@ -272,20 +206,12 @@ if [ "$full" -eq 1 ]; then
   run bash benchmarks/export-criterion-trend.sh \
     artifacts/benchmark-micro-trend.tsv \
     artifacts/benchmark-detect-micro.txt \
-    artifacts/benchmark-track-micro.txt \
-    artifacts/benchmark-recognize-micro.txt \
     artifacts/benchmark-video-micro.txt \
     artifacts/benchmark-tensor-micro.txt \
     artifacts/benchmark-kernels-micro.txt \
-    artifacts/benchmark-model-micro.txt \
-    artifacts/benchmark-imgproc-micro.txt \
-    artifacts/benchmark-autograd-micro.txt \
-    artifacts/benchmark-eval-micro.txt \
-    artifacts/benchmark-cli-micro.txt \
-    artifacts/benchmark-camera-face-tool-micro.txt
+    artifacts/benchmark-imgproc-micro.txt
   run bash benchmarks/compare-trend-snapshots.sh micro benchmarks/trend-baseline-micro.tsv artifacts/benchmark-micro-trend.tsv artifacts/benchmark-micro-trend-diff.tsv
   run bash benchmarks/check-trend-baseline-freshness.sh benchmarks/trend-baseline-micro.tsv "$trend_baseline_max_age_days"
-  run bash benchmarks/check-trend-baseline-freshness.sh benchmarks/trend-baseline-runtime.tsv "$trend_baseline_max_age_days"
 fi
 
 echo

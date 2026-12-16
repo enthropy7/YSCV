@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build yscv-quantize multi-input calibration JSONL from paired .npy arrays.
+"""Build multi-input calibration JSONL from paired .npy arrays.
 
 Example:
   python apps/llm-bench/python/prepare_paired_calibration.py \

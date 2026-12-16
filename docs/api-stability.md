@@ -15,9 +15,9 @@ Not all crates are equally mature. The stability tier tells you how likely the A
 | Tier | What it means | Crates |
 |---|---|---|
 | **Stable** | API is unlikely to change before 1.0 | `yscv-tensor` (core types) |
-| **Maturing** | API is solidifying, minor changes possible | `yscv-kernels`, `yscv-autograd`, `yscv-optim`, `yscv-imgproc` |
-| **Evolving** | Active development, API changes expected | `yscv-model`, `yscv-onnx`, `yscv-video`, `yscv-detect`, `yscv-track`, `yscv-recognize`, `yscv-eval` |
-| **Experimental** | New capabilities, expect breakage | GPU multi-device, distributed training, model zoo, TCP transport, HEVC decoder |
+| **Maturing** | API is solidifying, minor changes possible | `yscv-kernels`, `yscv-imgproc` |
+| **Evolving** | Active development, API changes expected | `yscv`, `yscv-cpu`, `yscv-threadpool`, `yscv-onnx`, `yscv-video`, `yscv-detect` |
+| **Experimental** | New capabilities, expect breakage | GPU multi-device, HEVC decoder |
 
 ## What counts as public API
 
@@ -42,7 +42,7 @@ Before any version bump, all of these must be true:
 
 Crates must be published in dependency order because each crate depends on the ones before it. The order is automated via `scripts/publish.sh` (see the `CRATES=(…)` array there for the canonical list).
 
-Published library/binary crates include `yscv-threadpool` and `yscv-quantize-cli`; workspace `apps/*` and `examples` are not published to crates.io.
+The nine libraries under `crates/` are publishable; workspace `apps/*` and `examples` are not published to crates.io.
 
 To bump all crate versions at once, run `scripts/bump-version.sh <version>`.
 

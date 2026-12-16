@@ -53,7 +53,6 @@ not appear.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `YSCV_CACHE_DIR=<path>` | `$HOME/.yscv/models` | Cache directory for model weights downloaded by `yscv-model`'s hub. Falls back to `./.yscv/models` when `$HOME` is unset. |
 | `RAYON_NUM_THREADS=<N>` | rayon default (logical cores) | Standard rayon control. Also sizes the yscv pool when `YSCV_POOL=yscv`. |
 
 ## Thread pool and parallelism (`yscv-threadpool`, `yscv-onnx`)
@@ -307,7 +306,6 @@ Read by `scripts/` and `benchmarks/`, not by any crate.
 | `YSCV_TREND_BASELINE_ENFORCE=1` | `0` | Fail rather than warn when the trend baseline is stale. |
 | `YSCV_TREND_BASELINE_MAX_AGE_DAYS=<N>` | `14` | Age at which the trend baseline counts as stale. |
 | `YSCV_TREND_MAX_REGRESSION_PCT_MICRO=<pct>` | unset (no gate) | Max tolerated micro-benchmark regression. Non-negative number. |
-| `YSCV_TREND_MAX_REGRESSION_PCT_RUNTIME=<pct>` | unset (no gate) | Max tolerated runtime-benchmark regression. Non-negative number. |
 
 ## Build-time (`build.rs`)
 

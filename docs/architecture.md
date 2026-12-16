@@ -7,22 +7,27 @@ This document explains how the yscv framework is put together — the crate depe
 The crates form a layered architecture. Lower layers know nothing about higher layers.
 
 **Layer 0 — Foundation:**
-`yscv-cpu` owns cached host CPU identity (`Microarch`, `CpuFeatures`, `host_cpu`) for runtime dispatch. `yscv-tensor` provides the `Tensor` type with 115+ operations, f32/f16/bf16 dtype support, operator overloading (`+`, `-`, `*`, `/`), `Display` impl, and SIMD-accelerated reductions. Everything else depends on this.
+`yscv-cpu` owns cached host CPU identity (`Microarch`, `CpuFeatures`, `host_cpu`) for runtime dispatch. `yscv-tensor` provides the `Tensor` type with 159 methods, f32/f16/bf16 dtype support, operator overloading (`+`, `-`, `*`, `/`), `Display` impl, and SIMD-accelerated reductions. Everything else depends on this.
 
 **Layer 1 — Compute:**
-`yscv-kernels` provides the `Backend` trait (conv2d, matmul, pool, normalization, activation, backward ops). It has a `CpuBackend` (deterministic, single-threaded for training reproducibility), a `ThreadedCpuBackend` (rayon-backed), and an optional `GpuBackend` using wgpu compute shaders (61 WGSL + 4 Metal shaders including backward kernels). The public free functions (used by the ONNX runner) use `ParallelElementwiseConfig::default()` for automatic parallelism. The SIMD code lives in `crates/yscv-kernels/src/ops/simd/` with AVX, SSE, and NEON implementations for every kernel. Depthwise conv2d has dedicated NEON (4-wide FMA), AVX (8-wide), and SSE (4-wide) kernels for `depth_multiplier == 1`.
+`yscv-kernels` provides the `Backend` trait (conv2d, matmul, pool, normalization, activation, backward ops). It has a `CpuBackend` (deterministic, single-threaded), a `ThreadedCpuBackend` (rayon-backed), and an optional `GpuBackend` using wgpu compute shaders (61 WGSL + 4 Metal shaders including backward kernels). The public free functions (used by the ONNX runner) use `ParallelElementwiseConfig::default()` for automatic parallelism. The SIMD code lives in `crates/yscv-kernels/src/ops/simd/` with AVX, SSE, and NEON implementations for every kernel. Depthwise conv2d has dedicated NEON (4-wide FMA), AVX (8-wide), and SSE (4-wide) kernels for `depth_multiplier == 1`.
 
-**Layer 2 — Autograd and Optimization:**
-`yscv-autograd` builds on kernels to provide a dynamic computation graph with tape-based reverse-mode autodiff. `yscv-optim` provides optimizers and schedulers.
+**ONNX inference**
 
-**Layer 3 — Model and Training:**
-`yscv-model` combines autograd, kernels, and optim into a high-level training API with 39 layer types, 17 loss functions, the `Trainer` helper, model zoo (17 architectures), TensorBoard logging, StreamingDataLoader, LoRA, EMA, mixed precision, distributed training (AllReduce + pipeline parallel + tensor sharding), and gradient clipping.
+`yscv-onnx` decodes models and compiles execution plans. It shares
+`yscv-threadpool` with `yscv-kernels`. The `yscv` facade re-exports
+`yscv-cpu`, `yscv-tensor`, `yscv-kernels` and `yscv-onnx`.
 
-**Layer 4 — Domain:**
-`yscv-imgproc` (182 image processing ops), `yscv-video` (H.264/HEVC codecs, hardware decode, MP4/MKV containers, camera, audio metadata), `yscv-detect` (YOLOv8/v11), `yscv-track` (DeepSORT/ByteTrack/Kalman), `yscv-recognize` (VP-Tree matching, Recognizer), `yscv-eval` (classification/detection/tracking/regression/image-quality metrics + 8 dataset adapters), and `yscv-onnx` (122 CPU op runtime + ~20-op Metal/MPSGraph plan compiler with triple-buffered async `submit`/`wait` API for multi-input models) each handle a specific domain. They depend on the foundation but not on each other (except detect → video for frame types, track → detect for detection types).
+**Vision libraries**
 
-**Layer 5 — Applications:**
-`yscv-cli` (in-workspace crate) plus `apps/bench` and `apps/camera-face-tool` are end-to-end binaries that wire everything together. The `apps/` programs are not part of the 19-crate workspace library set; they live alongside it as standalone applications.
+`yscv-imgproc` provides 183 image operations. `yscv-video` handles video
+decoding, containers and cameras. `yscv-detect` uses `yscv-video` and
+`yscv-tensor`. Its optional `onnx` feature enables model execution.
+
+**Applications**
+
+`apps/bench` and `apps/llm-bench` are benchmark harnesses. The
+[examples](../examples/README.md) demonstrate the public APIs.
 
 ## SIMD dispatch model
 
@@ -105,7 +110,7 @@ If you need to change something, these are the most important files:
 | f32 SIMD kernels | `crates/yscv-kernels/src/ops/simd/` |
 | Tensor SIMD | `crates/yscv-tensor/src/simd/` |
 | Tensor core | `crates/yscv-tensor/src/tensor.rs` |
-| Autograd graph | `crates/yscv-autograd/src/graph.rs` |
+| Parallel execution | `crates/yscv-threadpool/src/` |
 | CPU backend | `crates/yscv-kernels/src/backend/` |
 | ONNX runtime | `crates/yscv-onnx/src/runner/` (`mod.rs` + dispatch submodules) |
 | ONNX optimizer IR | `crates/yscv-onnx/src/ir/` (def-use graph, pass driver) |

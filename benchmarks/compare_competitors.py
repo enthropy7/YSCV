@@ -298,73 +298,6 @@ except ImportError:
     print("OpenCV not available, skipping\n")
 
 # ══════════════════════════════════════════════════════════════════
-# yscv-model vs PyTorch nn
-# ══════════════════════════════════════════════════════════════════
-try:
-    import torch
-    print("=== yscv-model vs PyTorch nn", torch.__version__, "(CPU) ===")
-    torch.set_num_threads(1)
-
-    # Linear + ReLU + Linear forward
-    model = torch.nn.Sequential(
-        torch.nn.Linear(64, 64),
-        torch.nn.ReLU(),
-        torch.nn.Linear(64, 32)
-    )
-    model.eval()
-    x_model = torch.rand(32, 64)
-    with torch.no_grad():
-        t = bench(lambda: model(x_model))
-    results["pytorch_nn_lin_relu_lin_fwd"] = t
-    print(f"  Linear+ReLU+Linear fwd (32x64): {t:.1f} µs")
-
-    # SGD training step
-    model.train()
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-    target = torch.rand(32, 32)
-    def train_step_sgd():
-        optimizer.zero_grad()
-        pred = model(x_model)
-        loss = torch.nn.functional.mse_loss(pred, target)
-        loss.backward()
-        optimizer.step()
-    t = bench(train_step_sgd)
-    results["pytorch_nn_sgd_train_step"] = t
-    print(f"  SGD train step (32x64):          {t:.1f} µs")
-
-    print()
-except ImportError:
-    print("PyTorch not available, skipping\n")
-
-# ══════════════════════════════════════════════════════════════════
-# yscv-autograd vs PyTorch autograd
-# ══════════════════════════════════════════════════════════════════
-try:
-    import torch
-    print("=== yscv-autograd vs PyTorch autograd", torch.__version__, "(CPU) ===")
-    torch.set_num_threads(1)
-
-    # Simple forward + backward timing
-    x_ag = torch.rand(32, 64, requires_grad=True)
-    w_ag = torch.rand(64, 32, requires_grad=True)
-
-    def autograd_bench():
-        y = x_ag @ w_ag
-        y = torch.relu(y)
-        loss = y.sum()
-        loss.backward()
-        x_ag.grad = None
-        w_ag.grad = None
-
-    t = bench(autograd_bench)
-    results["pytorch_autograd_matmul_relu_backward"] = t
-    print(f"  matmul+relu+sum backward (32x64 @ 64x32): {t:.1f} µs")
-
-    print()
-except ImportError:
-    print("PyTorch not available, skipping\n")
-
-# ══════════════════════════════════════════════════════════════════
 # yscv-onnx vs onnxruntime
 # ══════════════════════════════════════════════════════════════════
 try:
@@ -414,15 +347,6 @@ try:
     print()
 except ImportError:
     print("onnxruntime not available, skipping\n")
-
-# ══════════════════════════════════════════════════════════════════
-# yscv-detect + yscv-track + yscv-recognize (no direct competitor)
-# ══════════════════════════════════════════════════════════════════
-print("=== yscv-detect + yscv-track + yscv-recognize ===")
-print("  No direct Python competitor — these are integrated Rust pipelines.")
-print("  YSCV people detect+track+recognize: 67 µs (from criterion)")
-print("  YSCV face detect+track+recognize: 160 µs (from criterion)")
-print()
 
 # ── Print JSON for automated comparison ───────────────────────────
 print("=== JSON Results ===")

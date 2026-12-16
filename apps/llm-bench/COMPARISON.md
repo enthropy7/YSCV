@@ -127,9 +127,8 @@ breaks down into three things:
   for interactive chat.
 - The fp32 → packed-INT4 path is *already wired* in the runner
   (`exec_matmul` auto-dispatches to `packed_int4_gemv_dispatch` when
-  weights are packed). Re-running this same comparison after running
-  the model through `yscv-quantize-cli --weights-only` is the next
-  honest data point — the kernel-level microbench
+  weights are packed). Use `--int4-weights 32` to run the packed
+  path on the same input model. The kernel-level microbench
   (`apps/llm-bench/src/bin/kernel_bench.rs`) shows int4 GEMV on
   TinyLlama-shape weights at ~1.6 GB/s effective read bandwidth, and
   that's the throughput the model-level bench should approach.

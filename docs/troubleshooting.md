@@ -123,10 +123,6 @@ sudo setcap cap_sys_nice=eip ./your-binary
 ./your-binary    # now SCHED_FIFO works
 ```
 
-The framework logs this as a warning and continues without
-SCHED_FIFO — your pipeline still works, you just don't get hard
-real-time guarantees.
-
 ### `mlockall failed: ENOMEM`
 
 Process memory-lock limit is too low. Default is usually 64 KB; you
@@ -150,13 +146,9 @@ sudo setcap cap_sys_admin+ep ./your-binary
 sudo cpupower frequency-set -g performance     # one-shot, persists until reboot
 ```
 
-The framework counts how many cores succeeded (`RtAppliedState.cpu_governor_cores`)
-and logs failures — pipeline still runs, just at default governor.
-
 ### `RKNN dispatch failed: TIMEOUT (-14)`
 
-NPU is stuck. The pool's auto-recovery should handle this on the 3rd
-consecutive failure, but if you see repeated timeouts:
+For repeated timeouts, check the following.
 
 1. Check the model isn't corrupted (re-export from rknn-toolkit2).
 2. Check NPU temperature — passive-cooled boards throttle hard.
@@ -165,27 +157,18 @@ consecutive failure, but if you see repeated timeouts:
    ```
 3. Confirm you compiled the `.rknn` for the right SoC
    (`target_platform='rk3588'` etc.).
-4. Manual recovery: `handle.recover_all()?` or
-   `pool.recover_failed(slot_idx)`.
 
-### `validate_models: BadRknnMagic — model at ... has magic [...], expected RKNN / RKNF`
+### ONNX tensor layout mismatch
 
-The file at `model_path` isn't a real `.rknn` — likely an `.onnx`
-saved with the wrong extension, or a Git-LFS pointer file (8 bytes
-of `version`, then a hash). Check:
+If CPU inference reports incompatible shapes such as `[1, 20, 20, 128]`
+and `[1, 128, 20, 20]`, retry with graph optimization disabled. This
+workaround was verified on a YOLO11n export.
 
 ```bash
-file model.rknn         # should say "data" or "RKNN..."
-head -c 4 model.rknn | xxd    # first 4 bytes must be `RKNN` or `RKNF`
+YSCV_ONNX_OPTIMIZE_OFF=1 cargo run --example yolo_detect -- yolo11n.onnx examples/src/testtraffic.png
 ```
 
-If it's an `.onnx` you meant to compile to `.rknn`, just rename the
-file extension to `.onnx` — the framework auto-compiles at startup.
-
-### `validate_models: BadOnnxMagic — model at ... starts with 0x.., expected ONNX protobuf (first byte 0x08 ...)`
-
-Same as above but for ONNX — file is corrupt or wrong format. Check
-with `python -c "import onnx; onnx.load('model.onnx')"`.
+Include the model export settings and results of both runs in a bug report.
 
 ### `node N (Op): unsupported ONNX op type: Op` from `compile_mpsgraph_plan`
 
@@ -199,45 +182,6 @@ The unsupported op name in the error (`OnnxError::AtNode` wrapping
 `OnnxError::UnsupportedOpType`) is your search key. We add new
 op support upstream regularly; check
 [docs/onnx-inference.md](onnx-inference.md) for current coverage.
-
-### `'libmpp.so' not found` on RK3588
-
-The MPP hardware encoder needs Rockchip's MPP library. Same vendor
-package as `librknnrt.so`:
-
-```bash
-# Usually pre-installed on Rockchip official BSP images. If not:
-sudo apt install librockchip-mpp1
-# or grab from rockchip-linux/mpp on GitHub
-```
-
-If `librockchip_mpp.so` isn't present, the encoder falls back to
-the software path — works but ~5× slower.
-
-### `validate_accelerators: AcceleratorUnavailable — task X requested rknn`
-
-Compiled binary doesn't include the `rknn` feature. Rebuild:
-
-```bash
-cargo build --release --features rknn
-# or for the example runner:
-cargo run --release --features "rknn realtime" --example edge_pipeline_v2 -- config.toml
-```
-
-### `dispatch_frame failed: input 'X': N bytes but the model expects exactly M`
-
-You're feeding the wrong number of bytes. Common causes:
-
-- Wrong dtype assumption — RKNN expects u8 NCHW for vision models;
-  ONNX runner via the dispatcher path expects f32 LE bytes (dispatch
-  reinterprets `bytes.len() / 4` as element count).
-- Wrong image dimensions — model wants 640×640, you fed 1280×720.
-- NCHW vs NHWC mismatch — different ops expect different layouts.
-
-The error message includes the expected size; compare against your
-actual byte count + intended dtype.
-
----
 
 ## Performance issues
 
@@ -289,24 +233,6 @@ for frame in frames.skip(1) {
 let _ = pool.wait(h)?;
 ```
 
-### "p99 latency is bad even though p50 is fine"
-
-Several common causes on edge devices:
-
-- **No SCHED_FIFO** — kernel preempts your inference thread for
-  random userspace. Set `[realtime] sched_fifo = true` and grant
-  `CAP_SYS_NICE`.
-- **No CPU pinning** — your thread bounces between cores, losing L1/L2
-  cache each time. Set `[realtime] affinity.dispatch = [4, 5, 6]`.
-- **Default cpufreq governor** — `ondemand` or `schedutil` adds 5-30 ms
-  latency on the first burst after idle. Set
-  `[realtime] cpu_governor = "performance"`.
-- **No `mlockall`** — pages of model weights swap out under memory
-  pressure, causing 50 ms+ glitches when they swap back in.
-  Automatically applied when `sched_fifo = true`.
-- **Watchdog overrun spikes** — check `PipelineStats5::watchdog_alarm`;
-  if it's set, your stage budget is too tight for actual hardware.
-
 ### "Cross-compile to aarch64-linux works on Linux but not macOS"
 
 `rust-lld` on macOS doesn't have a glibc sysroot. Use `cross`:
@@ -353,30 +279,6 @@ same slot will back-pressure-wait, so the GPU work completes anyway —
 you just lose visibility of the outputs. This is intentional safety;
 the `#[must_use]` exists to surface accidental drops at compile
 time.
-
-### "Auto-compile created a `.rknn` next to my `.onnx`"
-
-Working as intended. The framework caches the compiled RKNN model
-next to the source ONNX so subsequent runs skip the (slow)
-compilation. Delete the cache file to force re-compile.
-
-### "TOML config validation passes but pipeline behaves unexpectedly"
-
-Validation checks: file existence + magic bytes + accelerator
-availability + cycle detection. It does **not** check:
-
-- That tensor shapes match between connected tasks (you'll get a
-  runtime error on the first mismatched dispatch).
-- That `model_path` matches the actual model the dispatcher loads
-  (relevant for ONNX→RKNN auto-compile — a stale cache wins over
-  the source ONNX).
-- That your accelerator can actually run the model fast enough for
-  your `[realtime]` budgets (no static analysis here).
-
-The first dispatch surfaces these; expect a clear error if anything
-is wrong.
-
----
 
 ## Where to ask
 

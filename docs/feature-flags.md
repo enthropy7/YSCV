@@ -1,9 +1,8 @@
 # Feature flags — what they do and how to set them up
 
-Every `yscv-*` crate has Cargo feature flags that gate optional code paths:
-GPU backends, hardware codecs, real-time scheduling, platform-specific
-acceleration. This is the canonical reference — what each flag does,
-what it requires on the host, how to turn it on.
+Set features on the crate that provides the functionality. The `yscv`
+facade has no feature flags. Use the same source for all YSCV dependencies
+so Cargo can combine their features.
 
 For specific backends with lots of surface area (MPSGraph, wgpu) see
 the dedicated guides linked inline.
@@ -12,24 +11,12 @@ the dedicated guides linked inline.
 
 ## TL;DR — the map
 
-```
-yscv (umbrella)
-├── blas            opt-in OpenBLAS matmul (Linux/Windows); macOS always
-│                   links Accelerate — no flag needed
-├── gpu             wgpu cross-platform GPU            → gpu-backend-guide.md
-├── metal-backend   Apple MPSGraph (macOS GPU)         → mpsgraph-guide.md
-├── rknn            Rockchip NPU                       → edge-deployment.md
-├── rknn-validate   Dry-run RKNN load at config time
-├── realtime        SCHED_FIFO + affinity + mlockall + governor
-├── native-camera   V4L2 / AVFoundation / MediaFoundation
-├── drm             Linux KMS display output (yscv-video)
-├── mpp             Rockchip MPP hardware H.264/H.265 encoder (yscv-video-mpp)
-├── videotoolbox    Apple VideoToolbox HW decode (macOS/iOS)
-├── vaapi           Intel/AMD VA-API HW decode (Linux)
-├── nvdec           NVIDIA NVDEC HW decode (Linux/Windows)
-├── mediafoundation Microsoft MediaFoundation HW decode (Windows)
-└── profile         Per-op ONNX profiling instrumentation
-```
+| Crate | Features |
+|---|---|
+| `yscv-onnx` | `blas`, `gpu`, `metal-backend`, `rknn`, `profile` |
+| `yscv-kernels` | `blas`, `gpu`, `metal-backend`, `rknn`, `neon-v7` |
+| `yscv-detect` | `onnx` |
+| `yscv-video` | `native-camera`, `neon-v7`, `videotoolbox`, `vaapi`, `nvdec`, `media-foundation`, `hw-decode`, `rga`, `drm` |
 
 ---
 
@@ -39,29 +26,23 @@ In your `Cargo.toml`:
 
 ```toml
 [dependencies]
-yscv = { version = "0.1", features = ["rknn", "realtime"] }
-# or:
-yscv-onnx = { version = "0.1", features = ["metal-backend"] }
-# or per-crate for finer control:
-yscv-kernels = { version = "0.1", features = ["gpu"] }
-yscv-video   = { version = "0.1", features = ["native-camera", "vaapi"] }
+yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["native-camera", "vaapi"] }
 ```
 
 On the command line:
 
 ```bash
-cargo build --release --features "rknn realtime"
+cargo build --release -p yscv-onnx --features rknn
 cargo run   --release --features "metal-backend gpu" --example bench_mpsgraph
-cargo test  --workspace --features "rknn metal-backend gpu realtime rknn-validate"
+cargo test --workspace --features "gpu rknn native-camera"
 ```
 
 ---
 
 ## Backend flags (pick what you're deploying on)
 
-These change which execution path `run_onnx_model` / `dispatch_frame` /
-`RknnPipelinedPool` route to. Multiple can be combined — the dispatcher
-picks at runtime based on your TOML/API choice.
+Enable the backend you intend to use and call its execution API.
 
 ### `blas` — BLAS-accelerated matmul
 
@@ -194,11 +175,11 @@ attention head is the bulk of the work, and an external BLAS
 (Accelerate, OpenBLAS) outperforms yscv's hand-tuned blocked GEMM there.
 
 ```toml
-# Library default — keeps BLAS on, good for Transformer / classifier
-yscv = "0.1"
+# Default CPU path
+yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
 
-# Conv-heavy deployment — no-BLAS is faster, no external lib
-yscv = { version = "0.1", default-features = false }
+# Alternative with OpenBLAS on Linux or Windows
+yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["blas"] }
 ```
 
 See [`performance-benchmarks.md`](performance-benchmarks.md) for the
@@ -277,85 +258,6 @@ sudo ldconfig
 export LD_LIBRARY_PATH=/oem/usr/lib
 ```
 
-### `rknn-validate` — dry-run model load at startup
-
-Optional companion to `rknn`. When enabled, `PipelineConfig::validate_models`
-calls `RknnBackend::load` at config time to catch corrupt-but-magic-OK
-`.rknn` files before any RT threads start.
-
-Adds ~100 ms to startup. Worth it in production.
-
-```toml
-yscv-pipeline = { version = "0.1", features = ["rknn", "rknn-validate"] }
-```
-
----
-
-## Real-time scheduling — `realtime`
-
-Wires Linux real-time scheduling primitives through the pipeline
-framework. When set, `PipelineConfig` with `[realtime]` section will
-apply:
-
-1. **SCHED_FIFO** — real-time priority for dispatch threads
-2. **CPU affinity** — pin threads to specific cores, stop cache bouncing
-3. **mlockall** — prevent memory paging (no swap-out glitches mid-flight)
-4. **cpufreq governor** — write `"performance"` to every core, kill
-   DVFS step-up latency
-
-Setup:
-
-```toml
-[dependencies]
-yscv-pipeline = { version = "0.1", features = ["realtime"] }
-```
-
-In your TOML:
-```toml
-[realtime]
-sched_fifo = true
-cpu_governor = "performance"
-prio.dispatch = 70
-affinity.dispatch = [4, 5, 6]
-```
-
-Linux capabilities required:
-- **CAP_SYS_NICE** for SCHED_FIFO
-- **CAP_SYS_ADMIN** for cpufreq governor writes
-- Process memlock limit raised for mlockall
-
-Production setup via systemd unit:
-```ini
-[Service]
-ExecStart=/usr/local/bin/my-pipeline config.toml
-AmbientCapabilities=CAP_SYS_NICE CAP_SYS_ADMIN
-LimitMEMLOCK=infinity
-LimitRTPRIO=99
-```
-
-Or via `setcap` on the binary:
-```bash
-sudo setcap cap_sys_nice,cap_sys_admin+ep ./my-pipeline
-```
-
-**Graceful fallback**: if the process lacks a capability, the framework
-logs a warning and continues without that specific feature. Your
-pipeline runs; real-time guarantees are partial.
-
-Verify what actually applied after startup by checking the stderr log:
-```
-[yscv-pipeline] realtime partial: sched_fifo=true affinity=true mlockall=true governor_cores=8
-```
-
-If `sched_fifo=false`: missing CAP_SYS_NICE. If `mlockall=false`:
-memlock limit too low. If `governor_cores=0`: missing CAP_SYS_ADMIN.
-
-On non-Linux hosts (macOS, Windows) the feature compiles but all
-primitives return `NotSupported` — safe to leave enabled in cross-
-platform code.
-
----
-
 ## Camera capture — `native-camera`
 
 Native platform camera APIs for live capture. Wraps `nokhwa` crate
@@ -373,7 +275,7 @@ Setup per platform:
 
 Setup in Cargo:
 ```toml
-yscv-video = { version = "0.1", features = ["native-camera"] }
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["native-camera"] }
 ```
 
 Usage:
@@ -398,7 +300,7 @@ bind it as an NPU input. Full recipe in [`edge-deployment.md`](edge-deployment.m
 
 ---
 
-## Hardware video decode — `videotoolbox` / `vaapi` / `nvdec` / `mediafoundation`
+## Hardware video decode — `videotoolbox` / `vaapi` / `nvdec` / `media-foundation`
 
 YSCV detects hardware availability at runtime. H.264 and HEVC have software
 fallbacks. Automatic AV1 decoding requires NVDEC. The explicit AV1 software
@@ -410,14 +312,14 @@ Unsupported frames return a decoding error.
 | `videotoolbox` | macOS / iOS | H.264, HEVC, ProRes |
 | `vaapi` | Linux | Progressive 4:2:0 H.264 Constrained Baseline/Main/High 8-bit and HEVC Main/Main 10 with explicit short-term references, weighted prediction, WPP, tiles and dependent segments |
 | `nvdec` | Linux / Windows + NVIDIA | H.264, HEVC, AV1 (Ampere+) |
-| `mediafoundation` | Windows | H.264 and HEVC software fallback |
+| `media-foundation` | Windows | H.264 and HEVC software fallback |
 
 Setup:
 ```toml
-yscv-video = { version = "0.1", features = ["videotoolbox"] }   # macOS
-yscv-video = { version = "0.1", features = ["vaapi"] }          # Linux/Intel/AMD
-yscv-video = { version = "0.1", features = ["nvdec"] }          # Linux/Windows NVIDIA
-yscv-video = { version = "0.1", features = ["mediafoundation"] }# Windows
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["videotoolbox"] }   # macOS
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["vaapi"] }          # Linux/Intel/AMD
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["nvdec"] }          # Linux/Windows NVIDIA
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["media-foundation"] }# Windows
 ```
 
 System deps per platform:
@@ -455,7 +357,7 @@ Disable default features for stable 32-bit ARM builds without NEON.
 ### `drm` — Linux KMS display output (yscv-video)
 
 Direct framebuffer output via DRM/KMS. For headless edge devices
-displaying video without X/Wayland. Used by pipeline `output.kind = "drm"`.
+displaying video without X/Wayland.
 
 Setup:
 ```bash
@@ -464,30 +366,7 @@ sudo usermod -aG video $USER
 ```
 
 ```toml
-yscv-video = { version = "0.1", features = ["drm"] }
-```
-
-TOML config:
-```toml
-[output]
-kind = "drm"
-connector = "HDMI-A-1"
-mode = "720p60"
-```
-
-### `mpp` — Rockchip MPP hardware encoder (yscv-video-mpp)
-
-Hardware H.264/H.265 encoding on Rockchip SoCs via
-`librockchip_mpp.so` (also `dlopen`). Used by pipeline
-`encoder.kind = "mpp-h264"`.
-
-Setup on Rockchip board:
-```bash
-sudo apt install librockchip-mpp1     # or from rockchip-linux/mpp releases
-```
-
-```toml
-yscv-video-mpp = { version = "0.1", features = ["mpp"] }
+yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["drm"] }
 ```
 
 ### `profile` — per-op ONNX profiling
@@ -496,7 +375,7 @@ Instruments every op in the ONNX runner with wall-time measurement.
 Useful to find which op is a bottleneck.
 
 ```toml
-yscv-onnx = { version = "0.1", features = ["profile"] }
+yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["profile"] }
 ```
 
 ```rust
@@ -616,32 +495,18 @@ kernel, so they change the executable graph rather than how a single op computes
 
 ## Combination recipes
 
-```toml
-# Pure CPU, zero system deps (works anywhere, slowest)
-yscv = { version = "0.1", default-features = false }
+From the workspace root, select the target crates and their features.
 
-# Apple Silicon dev — everything Apple has
-yscv = { version = "0.1", features = ["metal-backend", "videotoolbox", "native-camera"] }
+```bash
+# Apple Silicon
+cargo build -p yscv-onnx -p yscv-video --features "metal-backend videotoolbox native-camera"
 
-# Intel server — best CPU inference
-yscv = { version = "0.1", features = ["blas", "gpu", "vaapi"] }
+# Linux with OpenBLAS, wgpu and VA-API
+cargo build -p yscv-onnx -p yscv-video --features "blas gpu vaapi"
 
-# NVIDIA server
-yscv = { version = "0.1", features = ["gpu", "nvdec"] }
-
-# Rockchip drone / FPV — full edge stack
-yscv-pipeline  = { version = "0.1", features = ["rknn", "rknn-validate", "realtime"] }
-yscv-video     = { version = "0.1", features = ["drm"] }
-yscv-video-mpp = { version = "0.1", features = ["mpp"] }
-
-# Windows desktop
-yscv = { version = "0.1", features = ["gpu", "mediafoundation"] }
-
-# Cross-platform CV library (no accelerators, works anywhere including WASM)
-yscv = { version = "0.1", default-features = false }
+# Windows with wgpu and Media Foundation
+cargo build -p yscv-onnx -p yscv-video --features "gpu media-foundation"
 ```
-
----
 
 ## Deep-dive guides
 
@@ -650,7 +515,6 @@ For flags with lots of surface area, the table above links out:
 - [`mpsgraph-guide.md`](mpsgraph-guide.md) — `metal-backend` (MPSGraph API, pipelining)
 - [`gpu-backend-guide.md`](gpu-backend-guide.md) — `gpu` (wgpu, multi-GPU, compiled plans)
 - [`edge-deployment.md`](edge-deployment.md) — `rknn` (DMA-BUF, SRAM, custom ops)
-- [`pipeline-config.md`](pipeline-config.md) — `realtime` TOML schema
 - [`video-pipeline.md`](video-pipeline.md) — HW decode + container parsing
 
 ---

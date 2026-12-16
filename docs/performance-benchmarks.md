@@ -464,19 +464,9 @@ H.264 and HEVC MP4 decode. Pure Rust decoder vs ffmpeg libavcodec (C, `ffmpeg -t
 | Erode u8 | 0.030ms |
 | Box blur u8 | 0.049ms |
 | Sobel u8 | 0.074ms |
-| Autograd backward 32² | 0.0041ms |
-| Autograd broadcast | 0.0067ms |
-| Model linear batch32 | 0.000905ms |
-| Model linear+relu+linear | 0.0024ms |
-| SGD step batch16 | 0.0096ms |
-| SGD step batch64 | 0.0147ms |
 | Detect people | 0.060ms |
 | Detect faces | 0.165ms |
 | Detect heatmap | 0.046ms |
-| Track | 0.487ms |
-| Recognize query | 0.000448ms |
-| CLI people pipeline | 0.075ms |
-| CLI face pipeline | 0.162ms |
 
 ## ONNX Inference (YOLOv8n / YOLO11n, 640×640 input) — Apple M1, measured Mar–Apr 2026, pending re-measurement
 
@@ -766,24 +756,7 @@ for the full when-to-enable / when-to-disable BLAS checklist.
 
 ## Test Infrastructure
 
-### Test Suite Summary (April 2026)
-
-| Crate | Tests | Coverage |
-|-------|-------|----------|
-| yscv-model | 365 | Serialization, training loops, data loading, distributed |
-| yscv-imgproc | 225 | All u8/f32 ops, SIMD paths, color conversion |
-| yscv-video | 230 | H.264/HEVC decode (Main + Main10 + Rext + weighted prediction + tiles + WPP + chroma deblock/SAO), MP4/MKV parsing, HW detect |
-| yscv-tensor | 207 | Elementwise, matmul, broadcast, BLAS dispatch |
-| yscv-kernels | 120 | CPU ops, GPU backend, SIMD activation, GEMM |
-| yscv-autograd | 106 | Forward/backward graph, all op gradients |
-| yscv-eval | 95 | COCO/YOLO/VOC/KITTI/WiderFace/MOT metrics |
-| yscv-onnx | 166 | Per-operator coverage for all 122 CPU dispatch arms, fusion regressions, quantization, vision ops |
-| yscv-optim | 76 | SGD, Adam, LR schedulers, weight decay |
-| yscv-detect | 60 | YOLOv8/v11 decode, NMS, letterbox |
-| yscv-track | 57 | Hungarian, Kalman, IoU matching |
-| yscv-cli | 42 | Config parsing, diagnostics |
-| yscv-recognize | 16 | Embedding extraction, cosine similarity |
-| **Total** | **1808** | |
+See [the project context](../context.md#metrics) for current test counts.
 
 ### CI Matrix
 
@@ -796,16 +769,15 @@ for the full when-to-enable / when-to-disable BLAS checklist.
 
 ### CI Jobs
 - **workspace-compat**: Multi-platform build + test
-- **quality**: fmt + clippy + CLI integration + benchmark gates + eval format verification
-- **miri**: Unsafe code soundness (yscv-tensor, yscv-kernels)
+- **quality** checks formatting, Clippy, ONNX detection and benchmark thresholds.
+- **miri** checks `yscv-tensor`.
 - **hw-decode**: VideoToolbox (macOS), SW fallback (Linux/Windows)
-- **benchmark gates**: Criterion microbenchmarks for 12 crates with trend tracking
+- **benchmark gates** track Criterion results for five crates.
 
 ### Test Data
 - **Video**: `examples/src/CENSUSWITHOUTLOGO.mp4` (41MB, H.264 1080p60, 1100 frames)
 - **Images**: `examples/src/testtraffic.png`, `testtraffic2.png` (3.4-3.5MB)
 - **Models**: `examples/src/slowwork/yolo{v8n,11n}.onnx` (10-12MB, gitignored)
-- **Eval samples**: `benchmarks/eval-*` (all formats, <10KB each)
 - **Fuzz corpus**: `fuzz/corpus/` (H.264, HEVC, MKV seed files)
 - **Baselines**: `benchmarks/ci-baseline-*.txt`, `trend-baseline-*.tsv`
 
@@ -815,13 +787,13 @@ for the full when-to-enable / when-to-disable BLAS checklist.
 # Linux-local CI subset before pushing
 bash scripts/check-ci-local.sh
 
-# Broader local pass: release tests, extended proptests, UX, benchmark gates
+# Broader local pass with release tests, extended proptests and benchmark gates
 bash scripts/check-ci-local.sh --full
 
 # Add local cross-target smoke where toolchains are available
 bash scripts/check-ci-local.sh --cross --all-features
 
-# Full workspace test (1693 tests)
+# Full workspace test
 cargo test
 
 # Single crate

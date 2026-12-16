@@ -54,34 +54,6 @@ bench("matmul_256x256", lambda: m @ m)
 m1k = torch.randn(1024, 1024)
 bench("matmul_1024x1024", lambda: m1k @ m1k)
 
-# Optimizer steps
-model = torch.nn.Linear(1024, 1024, bias=False)
-sgd = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
-adam = torch.optim.Adam(model.parameters(), lr=0.001)
-x = torch.randn(32, 1024)
-t = torch.randn(32, 1024)
-
-def sgd_step():
-    sgd.zero_grad()
-    (model(x) - t).pow(2).mean().backward()
-    sgd.step()
-
-def adam_step():
-    adam.zero_grad()
-    (model(x) - t).pow(2).mean().backward()
-    adam.step()
-
-bench("sgd_step_1024", sgd_step)
-bench("adam_step_1024", adam_step)
-
-# Autograd
-def autograd_128():
-    a = torch.randn(128, 128, requires_grad=True)
-    b = torch.randn(128, 128, requires_grad=True)
-    (a @ b).relu().mean().backward()
-
-bench("autograd_128x128", autograd_128)
-
 # Sort/topk
 big = torch.randn(100000)
 bench("sort_100k", lambda: torch.sort(big))

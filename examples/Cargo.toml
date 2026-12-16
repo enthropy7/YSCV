@@ -13,28 +13,13 @@ rknn = ["yscv-kernels/rknn"]
 
 [dependencies]
 yscv-tensor = { path = "../crates/yscv-tensor" }
-yscv-autograd = { path = "../crates/yscv-autograd" }
-yscv-model = { path = "../crates/yscv-model" }
 yscv-imgproc = { path = "../crates/yscv-imgproc" }
 yscv-detect = { path = "../crates/yscv-detect" }
-yscv-eval = { path = "../crates/yscv-eval" }
 yscv-video = { path = "../crates/yscv-video" }
-yscv-track = { path = "../crates/yscv-track" }
-yscv-optim = { path = "../crates/yscv-optim" }
 yscv-kernels = { path = "../crates/yscv-kernels" }
 yscv-onnx = { path = "../crates/yscv-onnx" }
-yscv-pipeline = { path = "../crates/yscv-pipeline" }
-thiserror.workspace = true
 rustc-hash.workspace = true
 mimalloc.workspace = true
-
-[[example]]
-name = "classify_image"
-path = "src/classify_image.rs"
-
-[[example]]
-name = "train_linear"
-path = "src/train_linear.rs"
 
 [[example]]
 name = "kan_sensor"
@@ -49,22 +34,8 @@ name = "image_processing"
 path = "src/image_processing.rs"
 
 [[example]]
-name = "train_cnn"
-path = "src/train_cnn.rs"
-
-[[example]]
-name = "image_pipeline"
-path = "src/image_pipeline.rs"
-
-[[example]]
 name = "yolo_detect"
 path = "src/yolo_detect.rs"
-
-[[example]]
-name = "yolo_finetune"
-path = "src/yolo_finetune.rs"
-
-
 
 [[example]]
 name = "bench_gpu"
@@ -122,14 +93,6 @@ path = "src/bench_video_decode.rs"
 [[example]]
 name = "edge_pipeline"
 path = "src/edge_pipeline.rs"
-
-[[example]]
-name = "board_pipeline"
-path = "src/board_pipeline.rs"
-
-[[example]]
-name = "edge_pipeline_v2"
-path = "src/edge_pipeline_v2.rs"
 
 [lints]
 workspace = true

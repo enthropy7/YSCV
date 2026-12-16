@@ -396,19 +396,3 @@ quant, per-channel groups, op skips), compile on the host with toolkit2
 and deploy the resulting `.rknn` file. Use the `cache_path` argument of
 [`load_onnx_as_rknn`](../crates/yscv-kernels/src/rknn/compile.rs) to keep
 a fresh `.rknn` cached locally across runs.
-
-### End-to-end example
-
-The [`edge_pipeline`](../examples/src/edge_pipeline.rs) example wires up
-camera capture → NPU inference → telemetry overlay → H.264 encode with all
-of the above. Run with:
-
-```bash
-cargo run --release --example edge_pipeline --features rknn -- \
-    --camera /dev/video0 --model yolov8n.rknn \
-    --cores 3 --zero-copy --async --sram
-```
-
-On a non-Rockchip host the same binary still runs, reporting
-`librknnrt.so not found` and falling back to mock detections — same
-executable on the dev box and on the embedded target.

@@ -43,30 +43,6 @@ with torch.no_grad():
 relu_input = torch.randn(1_000_000)
 bench("relu_1M", lambda: torch.relu(relu_input))
 
-# --- Backward pass ---
-def backward_bench():
-    a = torch.randn(128, 128, requires_grad=True)
-    b = torch.randn(128, 128, requires_grad=True)
-    c = (a @ b).relu().mean()
-    c.backward()
-
-bench("autograd_matmul_relu_mean_128", backward_bench)
-
-# --- SGD training step ---
-model = torch.nn.Sequential(torch.nn.Linear(64, 32), torch.nn.ReLU(), torch.nn.Linear(32, 1))
-optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-x = torch.randn(16, 64)
-y = torch.randn(16, 1)
-
-def train_step():
-    optimizer.zero_grad()
-    pred = model(x)
-    loss = torch.nn.functional.mse_loss(pred, y)
-    loss.backward()
-    optimizer.step()
-
-bench("sgd_train_step_16x64", train_step)
-
 # --- Elementwise ---
 a1m = torch.randn(1_000_000)
 b1m = torch.randn(1_000_000)
@@ -132,28 +108,6 @@ try:
     bench("yuv420_to_bgr_1080p", lambda: cv2.cvtColor(yuv_1080, cv2.COLOR_YUV2BGR_I420))
 except ImportError:
     print("yuv420_to_bgr_1080p: skipped (cv2 not installed)")
-
-# --- Optimizer Steps ---
-model_opt = torch.nn.Linear(1024, 1024, bias=False)
-sgd_opt = torch.optim.SGD(model_opt.parameters(), lr=0.01, momentum=0.9)
-adam_opt = torch.optim.Adam(model_opt.parameters(), lr=0.001)
-opt_input = torch.randn(32, 1024)
-opt_target = torch.randn(32, 1024)
-
-def sgd_step():
-    sgd_opt.zero_grad()
-    loss = (model_opt(opt_input) - opt_target).pow(2).mean()
-    loss.backward()
-    sgd_opt.step()
-
-def adam_step():
-    adam_opt.zero_grad()
-    loss = (model_opt(opt_input) - opt_target).pow(2).mean()
-    loss.backward()
-    adam_opt.step()
-
-bench("sgd_step_1024x1024", sgd_step)
-bench("adam_step_1024x1024", adam_step)
 
 # --- Attention ---
 q = torch.randn(32, 8, 128, 64)  # batch, heads, seq, dim

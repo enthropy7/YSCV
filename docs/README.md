@@ -18,24 +18,11 @@ Pick your starting point.
 
 ### Getting started
 
-- **[QUICKSTART.md](../QUICKSTART.md)** — three 5-minute paths: image
-  processing, training, edge deployment. Pick one, copy code, you're
-  running.
+- **[QUICKSTART.md](../QUICKSTART.md)** — run image processing and ONNX inference.
 - **[getting-started.md](getting-started.md)** — full progressive
   tutorial through every layer of the framework. Start here for a
   proper walkthrough.
-- **[cookbook.md](cookbook.md)** — 1400-line recipe collection.
-  Self-contained code for every common task with copy-paste commands.
-
-### Pipeline framework (TOML-driven runtime)
-
-- **[pipeline-config.md](pipeline-config.md)** — full TOML schema
-  reference: `[camera]`, `[output]`, `[encoder]`, `[[tasks]]`,
-  `[realtime]`. Validation order, accelerator-by-feature table.
-- **[edge-deployment.md](edge-deployment.md)** — Rockchip / NPU deep
-  dive: DMA-BUF zero-copy V4L2→NPU, on-chip SRAM, MPP zero-copy from
-  hardware decoder, dynamic-shape matmul for LLMs, custom OpenCL ops
-  with Rust callbacks.
+- **[cookbook.md](cookbook.md)** — recipes for inference and vision.
 
 ### Inference
 
@@ -66,8 +53,6 @@ Pick your starting point.
   environment variable the workspace reads: kernel A/B knobs, thread
   pool, profiling, Metal/wgpu, benches and CI scripts, with defaults
   and value-parsing rules.
-- **[../crates/yscv-pipeline/README.md](../crates/yscv-pipeline/README.md)** —
-  multi-accelerator dispatcher, recovery, hot-reload, watchdog.
 - **[../crates/yscv-onnx/README.md](../crates/yscv-onnx/README.md)** —
   ONNX-specific layer documentation.
 - **[../crates/yscv-kernels/README.md](../crates/yscv-kernels/README.md)** —
@@ -80,20 +65,6 @@ Pick your starting point.
   software decode (faster than ffmpeg), hardware decode
   (VideoToolbox / VAAPI / NVDEC / MediaFoundation), MP4 / MKV
   container parsing, audio metadata.
-### Training
-
-- **[training-optimizers.md](training-optimizers.md)** — 8
-  optimizers (SGD → LARS), Lookahead meta-optimizer, 11 LR
-  schedulers, 17 loss functions, gradient clipping, the high-level
-  Trainer API.
-- **[training-augmentation.md](training-augmentation.md)** — data
-  augmentation pipeline: 12+ transforms, MixUp/CutMix, sampling,
-  reproducibility (deterministic via seed).
-- **[dataset-adapters.md](dataset-adapters.md)** — supported dataset
-  formats: training (JSONL, CSV, ImageManifest, ImageFolder),
-  evaluation (COCO, OpenImages, YOLO, VOC, KITTI, WIDER FACE, MOT
-  Challenge).
-
 ### Architecture & references
 
 - **[architecture.md](architecture.md)** — crate dependency layers,
@@ -118,22 +89,15 @@ Pick your starting point.
 
 | Crate | What it does |
 |---|---|
-| [yscv](../crates/yscv/README.md) | Umbrella — re-exports prelude + per-crate APIs. |
+| [yscv](../crates/yscv/README.md) | Inference facade and prelude. |
 | [yscv-cpu](../crates/yscv-cpu/README.md) | Cached host CPU identity and runtime feature detection shared by dispatch. |
 | [yscv-tensor](../crates/yscv-tensor/README.md) | N-dim tensor with 159 ops, f32/f16/bf16, SIMD-aligned storage. |
 | [yscv-kernels](../crates/yscv-kernels/README.md) | CPU + GPU compute backends, 292 SIMD functions, RKNN bindings. |
-| [yscv-autograd](../crates/yscv-autograd/README.md) | Reverse-mode autodiff, 61 backward op variants. |
-| [yscv-optim](../crates/yscv-optim/README.md) | Optimizers + LR schedulers + Lookahead. |
-| [yscv-model](../crates/yscv-model/README.md) | 39 layer types, Trainer, model zoo (17 architectures), LoRA, EMA. |
-| [yscv-imgproc](../crates/yscv-imgproc/README.md) | 160 image-processing ops (blur, edges, morphology, features, color). |
+| [yscv-threadpool](../crates/yscv-threadpool/README.md) | Parallel execution for kernels and inference. |
+| [yscv-imgproc](../crates/yscv-imgproc/README.md) | 183 image-processing ops (blur, edges, morphology, features, color). |
 | [yscv-video](../crates/yscv-video/README.md) | H.264/HEVC/AV1 codecs, hardware decode, MP4/MKV, V4L2 camera, audio. |
 | [yscv-detect](../crates/yscv-detect/README.md) | YOLOv8/v11 pipeline, NMS, heatmap decoding. |
-| [yscv-track](../crates/yscv-track/README.md) | DeepSORT, ByteTrack, Kalman filter, Hungarian assignment. |
-| [yscv-recognize](../crates/yscv-recognize/README.md) | Cosine matching, VP-Tree ANN indexing, enroll/match. |
-| [yscv-eval](../crates/yscv-eval/README.md) | Classification / detection / tracking / regression / image-quality metrics. |
 | [yscv-onnx](../crates/yscv-onnx/README.md) | 122 op ONNX CPU runtime, INT4/INT8 quantization, LLM generation, MPSGraph GPU. |
-| [yscv-pipeline](../crates/yscv-pipeline/README.md) | TOML-driven multi-accelerator dispatch, RT wiring, recovery. |
-| [yscv-cli](../crates/yscv-cli/README.md) | Inference + evaluation CLI: camera diagnostics, dataset eval, pipeline runner. |
 
 ---
 
@@ -141,23 +105,15 @@ Pick your starting point.
 
 ### "I'm building a CV product, want a single binary"
 
-1. [QUICKSTART §1](../QUICKSTART.md#1-image-processing--detection-cv-user) — get running in 3 minutes.
+1. [QUICKSTART](../QUICKSTART.md) — run the examples.
 2. [cookbook.md §image processing](cookbook.md) — find the ops you need.
 3. [yscv-imgproc README](../crates/yscv-imgproc/README.md) — the full op catalogue.
 
-### "I'm training a model"
-
-1. [QUICKSTART §2](../QUICKSTART.md#2-train-a-neural-network-ml-user) — first training loop.
-2. [getting-started.md §step 4](getting-started.md#step-4--train-a-model) — full Trainer walkthrough.
-3. [training-optimizers.md](training-optimizers.md) + [training-augmentation.md](training-augmentation.md) + [dataset-adapters.md](dataset-adapters.md) — when you need control.
-
 ### "I'm deploying on a Rockchip / drone / FPV board"
 
-1. [QUICKSTART §3](../QUICKSTART.md#3-edge-deployment-rockchip-npu) — minimal TOML + 5-line `main.rs`.
-2. [edge-deployment.md](edge-deployment.md) — every NPU feature (DMA-BUF, SRAM, MPP, custom ops).
-3. [pipeline-config.md](pipeline-config.md) — TOML schema reference.
-4. [yscv-pipeline README](../crates/yscv-pipeline/README.md) — runtime entry point.
-5. [troubleshooting.md](troubleshooting.md) — when `librknnrt.so` isn't found, when SCHED_FIFO needs CAP_SYS_NICE, etc.
+1. [Feature flags](feature-flags.md) — select the backend.
+2. [Edge deployment](edge-deployment.md) — RKNN support and memory requirements.
+3. [Troubleshooting](troubleshooting.md) — diagnose build and runtime problems.
 
 ### "I'm evaluating yscv for production"
 

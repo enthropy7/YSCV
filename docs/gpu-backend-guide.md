@@ -472,9 +472,6 @@ yscv-onnx = { version = "0.1", features = ["gpu"] }
 
 # Combined with Metal backend (macOS — metal-backend wins where supported)
 yscv-onnx = { version = "0.1", features = ["gpu", "metal-backend"] }
-
-# yscv umbrella
-yscv = { version = "0.1", features = ["gpu"] }
 ```
 
 `gpu` implies `wgpu` + `pollster` (async runtime) + `bytemuck` at build

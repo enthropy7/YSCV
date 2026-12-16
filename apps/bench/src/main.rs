@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use yscv_autograd::Graph;
+use yscv_detect::{BoundingBox, Detection};
 use yscv_tensor::Tensor;
 
 #[global_allocator]
@@ -364,36 +364,6 @@ fn main() {
         let _t = yscv_imgproc::threshold_binary_f32(&gray_f32, 0.5, 1.0).unwrap();
     });
 
-    // 19. Autograd forward+backward: matmul + relu + mean
-    let n = 64;
-    let data_a: Vec<f32> = (0..n * n).map(|i| (i as f32) * 0.001).collect();
-    let data_b: Vec<f32> = (0..n * n).map(|i| ((n * n - i) as f32) * 0.001).collect();
-    bench("autograd_matmul_relu_mean_64x64", || {
-        let mut graph = Graph::new();
-        let a = graph.variable(Tensor::from_vec(vec![n, n], data_a.clone()).unwrap());
-        let b = graph.variable(Tensor::from_vec(vec![n, n], data_b.clone()).unwrap());
-        let c = graph.matmul_2d(a, b).unwrap();
-        let d = graph.relu(c).unwrap();
-        let loss = graph.mean(d).unwrap();
-        graph.backward(loss).unwrap();
-    });
-
-    // 20. Autograd forward+backward: 128x128 matmul + relu + mean
-    let n2 = 128;
-    let data_a2: Vec<f32> = (0..n2 * n2).map(|i| (i as f32) * 0.001).collect();
-    let data_b2: Vec<f32> = (0..n2 * n2)
-        .map(|i| ((n2 * n2 - i) as f32) * 0.001)
-        .collect();
-    bench("autograd_matmul_relu_mean_128x128", || {
-        let mut graph = Graph::new();
-        let a = graph.variable(Tensor::from_vec(vec![n2, n2], data_a2.clone()).unwrap());
-        let b = graph.variable(Tensor::from_vec(vec![n2, n2], data_b2.clone()).unwrap());
-        let c = graph.matmul_2d(a, b).unwrap();
-        let d = graph.relu(c).unwrap();
-        let loss = graph.mean(d).unwrap();
-        graph.backward(loss).unwrap();
-    });
-
     // 21. Matmul 512x512 (tests blocked tiling)
     let lhs512 = Tensor::zeros(vec![512, 512]).unwrap();
     let rhs512 = Tensor::zeros(vec![512, 512]).unwrap();
@@ -406,22 +376,6 @@ fn main() {
         Tensor::from_vec(vec![512, 512], (0..512 * 512).map(|i| i as f32).collect()).unwrap();
     bench("transpose_2d_512x512", || {
         let _t = t_input.transpose_2d().unwrap();
-    });
-
-    // 23. Autograd forward+backward: 256x256 matmul + relu + mean
-    let n3 = 256;
-    let data_a3: Vec<f32> = (0..n3 * n3).map(|i| (i as f32) * 0.001).collect();
-    let data_b3: Vec<f32> = (0..n3 * n3)
-        .map(|i| ((n3 * n3 - i) as f32) * 0.001)
-        .collect();
-    bench("autograd_matmul_relu_mean_256x256", || {
-        let mut graph = Graph::new();
-        let a = graph.variable(Tensor::from_vec(vec![n3, n3], data_a3.clone()).unwrap());
-        let b = graph.variable(Tensor::from_vec(vec![n3, n3], data_b3.clone()).unwrap());
-        let c = graph.matmul_2d(a, b).unwrap();
-        let d = graph.relu(c).unwrap();
-        let loss = graph.mean(d).unwrap();
-        graph.backward(loss).unwrap();
     });
 
     // 24. RGB to HSV: [480,640,3]
@@ -519,36 +473,6 @@ fn main() {
         let _rgb = yscv_video::yuv420_to_rgb8(&y_1080p, &u_1080p, &v_1080p, 1920, 1080);
     });
 
-    // --- Detection/tracking ---
-    println!();
-    println!("  --- detect/track ops ---");
-    println!("  {}", "-".repeat(53));
-
-    use yscv_detect::{BoundingBox, Detection};
-    use yscv_track::{Tracker, TrackerConfig};
-
-    let track_config = TrackerConfig {
-        match_iou_threshold: 0.3,
-        max_missed_frames: 5,
-        max_tracks: 256,
-    };
-    let mut tracker = Tracker::new(track_config).unwrap();
-    let track_dets: Vec<Detection> = (0..32)
-        .map(|i| Detection {
-            bbox: BoundingBox {
-                x1: i as f32 * 20.0,
-                y1: 10.0,
-                x2: i as f32 * 20.0 + 15.0,
-                y2: 25.0,
-            },
-            score: 0.9,
-            class_id: 0,
-        })
-        .collect();
-    bench_n("tracker_update_32det", 100, || {
-        let _tracked = tracker.update(&track_dets);
-    });
-
     // --- Additional tensor/kernel ops ---
     println!();
     println!("  --- additional tensor/kernel ops ---");
@@ -601,42 +525,6 @@ fn main() {
             yscv_kernels::scaled_dot_product_attention(&attn_q, &attn_k, &attn_v, None).unwrap();
     });
 
-    // --- Optimizer steps ---
-    println!();
-    println!("  --- optimizer steps ---");
-    println!("  {}", "-".repeat(53));
-
-    // SGD step on 1024x1024 weight matrix
-    {
-        let mut sgd = yscv_optim::Sgd::new(0.01)
-            .unwrap()
-            .with_momentum(0.9)
-            .unwrap();
-        let mut weights = Tensor::zeros(vec![1024, 1024]).unwrap();
-        let grad = Tensor::from_vec(
-            vec![1024, 1024],
-            (0..1024 * 1024).map(|i| i as f32 * 1e-6).collect(),
-        )
-        .unwrap();
-        bench_n("sgd_step_1024x1024", 100, || {
-            sgd.step(0, &mut weights, &grad).unwrap();
-        });
-    }
-
-    // Adam step on 1024x1024 weight matrix
-    {
-        let mut adam = yscv_optim::Adam::new(0.001).unwrap();
-        let mut weights = Tensor::zeros(vec![1024, 1024]).unwrap();
-        let grad = Tensor::from_vec(
-            vec![1024, 1024],
-            (0..1024 * 1024).map(|i| i as f32 * 1e-6).collect(),
-        )
-        .unwrap();
-        bench_n("adam_step_1024x1024", 100, || {
-            adam.step(0, &mut weights, &grad).unwrap();
-        });
-    }
-
     // --- Unique yscv operations (no Python equivalent) ---
     println!();
     println!("  --- unique yscv ops ---");
@@ -687,24 +575,6 @@ fn main() {
         ];
         bench_n("h264_parse_sps", 100, || {
             let _sps = yscv_video::parse_sps(&sps_nal);
-        });
-    }
-
-    // Kalman filter predict+update cycle
-    {
-        use yscv_track::KalmanFilter;
-        let bbox = BoundingBox {
-            x1: 100.0,
-            y1: 100.0,
-            x2: 150.0,
-            y2: 150.0,
-        };
-        let measurement = [130.0f32, 130.0, 50.0, 50.0];
-        bench_n("kalman_predict_update", 100, || {
-            let mut kf = KalmanFilter::new(bbox);
-            kf.predict();
-            kf.update(measurement);
-            std::hint::black_box(kf.bbox());
         });
     }
 

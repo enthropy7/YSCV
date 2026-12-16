@@ -4,29 +4,26 @@ This document describes what the yscv project is, how it works, and the rules fo
 
 ## What is yscv?
 
-yscv is a Rust-native computer vision and deep learning framework. It replaces the typical Python CV/DL stack — OpenCV, NumPy, PyTorch, ONNX Runtime — with a single pure-Rust workspace. There are no Python bindings or runtime dependencies.
-
-The framework covers the full pipeline: tensors and autograd, neural network layers and training, image processing with SIMD optimization, video decoding (H.264 + HEVC software + hardware backends), object detection (YOLOv8 / YOLOv11), multi-object tracking (DeepSORT / ByteTrack / Kalman), face recognition (VP-Tree ANN), and ONNX model loading.
+YSCV runs ONNX models in Rust. The project focuses on CPU inference,
+image processing, video decoding and object detection.
 
 ## Project shape
 
-The workspace has 19 library crates, 3 application binaries (`apps/bench`, `apps/camera-face-tool`, `apps/llm-bench`), and an examples crate (26 examples in `examples/src/`). There are 2,413 tests across the 19 crates, criterion microbenchmarks, and CI with regression gates on GitHub Actions (macOS + Linux + Windows + ARM64). All crates share workspace version `0.2.0`.
+The workspace has nine library crates, two benchmark apps (`apps/bench`
+and `apps/llm-bench`) and 16 examples. Run `cargo test --workspace` for
+the default suite. CI also checks feature combinations and benchmarks.
 
 Key crates and what they do:
 
-- **yscv-tensor** — the foundation. 115 tensor ops in `ops/`, f32/f16/bf16 dtype, SIMD (AVX/SSE/NEON).
+- **yscv-tensor** — the foundation. 159 tensor methods, f32/f16/bf16 dtype, SIMD (AVX/SSE/NEON).
 - **yscv-kernels** — CPU and GPU compute backends. SIMD dispatch (AVX + SSE + NEON with scalar fallback), 61 WGSL + 4 Metal compute shaders, rayon threading.
-- **yscv-autograd** — dynamic computation graph with 61 `Op` variants and gradient checkpointing.
-- **yscv-optim** — 8 optimizers (SGD/Adam/AdamW/RAdam/RmsProp/Adagrad/Lamb/Lars) all with NEON+AVX+SSE SIMD, Lookahead meta-optimizer, 11 LR schedulers.
-- **yscv-model** — 39 `ModelLayer` variants, Trainer API, model zoo (17 architectures), 17 loss functions, LoRA, EMA, mixed precision, TensorBoard logging, StreamingDataLoader, distributed training.
-- **yscv-imgproc** — 160 free public image processing functions in `ops/`. The u8 operations (grayscale, blur, morphology, edge detection, resize) have hand-written NEON, AVX2 and SSE/SSSE3 SIMD and beat OpenCV 4.13 on all benchmarked operations.
+- **yscv-cpu** detects host CPU features for runtime dispatch.
+- **yscv-threadpool** provides parallel execution for ONNX and kernels.
+- **yscv-imgproc** — 183 free public image processing functions in `ops/`. The u8 operations (grayscale, blur, morphology, edge detection, resize) have hand-written NEON, AVX2 and SSE/SSSE3 SIMD and beat OpenCV 4.13 on all benchmarked operations.
 - **yscv-video** — H.264/HEVC software decode (4.5×/1.4× faster than ffmpeg), MP4/MKV demux, HW decode (VideoToolbox/VAAPI/NVDEC/MediaFoundation), audio metadata extraction (AAC/ALAC/Opus/Vorbis/MP3/FLAC), camera I/O (V4L2/AVFoundation/MediaFoundation via `nokhwa`). 220 tests, 21 named SIMD functions (8 NEON + 11 SSE2 + 2 AVX2).
 - **yscv-detect** — YOLOv8 + YOLOv11 ONNX pipelines, NMS (hard/soft/batched), heatmap decoding, anchor generation, RoI pool/align.
-- **yscv-track** — DeepSORT, ByteTrack, 8-state Kalman filter, Hungarian assignment, ReId (color histogram + gallery).
-- **yscv-recognize** — cosine similarity matching, VP-Tree ANN indexing, `Recognizer` with enroll/match and JSON snapshot persistence.
-- **yscv-eval** — 37 public metric/eval functions (mAP, MOTA, HOTA, IDF1, PSNR, SSIM, classification, regression, counting, camera diagnostics), 8 dataset adapters (COCO, JSONL, KITTI, MOT, OpenImages, VOC, WIDERFACE, YOLO).
 - **yscv-onnx** — 122-op ONNX CPU runtime with INT8 quantization, graph optimization (Conv+BN folding, constant folding, Conv+ReLU/BN+ReLU fusion, dead code elimination), fp16/bf16 cast-compute-cast, dynamic shapes; Metal/MPSGraph plan compiler with ~17 op kinds.
-- **yscv-cli** — command-line tool for inference, benchmarking, and evaluation.
+- **yscv** re-exports the CPU, tensor, kernel and ONNX APIs.
 
 ## Performance philosophy
 
@@ -99,20 +96,11 @@ Every change should follow this workflow:
 - Core numerical operators need reference-parity tests against documented formulas.
 - Public API changes require documentation updates.
 
-## What "done" looks like
-
-The framework is done when:
-
-- It provides end-to-end training and inference for CV models without Python.
-- The core operator surface reaches parity targets for tensor, autograd, and image ops.
-- The camera pipeline can detect, track, count, and recognize people in real time.
-
 ## Capability tracking
 
-The canonical map of what is implemented vs what remains is `docs/ecosystem-capability-matrix.md`. It tracks every capability area (tensor, autograd, optimizers, model layers, image processing, video, detection, tracking, ONNX, GPU, evaluation, distributed training) with status markers (Implemented / Partial / Planned) and gap descriptions.
+See [the capability matrix](docs/ecosystem-capability-matrix.md) for current coverage and gaps.
 
 ## Roadmap
 
 - HEVC CTU decoding (H.265 video) — infrastructure complete, CTU decode in progress.
-- GPU backward kernel expansion — forward + basic backward done, full training kernel coverage on roadmap.
 - Async GPU command buffer queueing — for overlapped compute/transfer.

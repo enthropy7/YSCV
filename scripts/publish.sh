@@ -14,25 +14,15 @@ fi
 # Verified via `grep ^yscv- crates/*/Cargo.toml` — every crate appears
 # after all of its yscv-* path deps.
 CRATES=(
-    yscv-cpu          # no yscv deps; tensor, kernels, imgproc, onnx, optim, video need it
+    yscv-cpu          # no yscv deps; tensor, kernels, imgproc, onnx, video need it
     yscv-tensor       # <- cpu
-    yscv-video-mpp    # no yscv deps, standalone
     yscv-threadpool   # no yscv deps (kernels + onnx depend on it)
-    yscv-kernels      # <- tensor, threadpool
-    yscv-imgproc      # <- tensor
-    yscv-video        # <- tensor
-    yscv-recognize    # <- tensor
-    yscv-autograd     # <- kernels, tensor
-    yscv-onnx         # <- kernels, tensor, threadpool
-    yscv-quantize-cli # <- onnx, tensor (binary crate)
-    yscv-optim        # <- autograd, tensor
+    yscv-kernels      # <- cpu, tensor, threadpool
+    yscv-imgproc      # <- cpu, tensor
+    yscv-video        # <- cpu, tensor
+    yscv-onnx         # <- cpu, kernels, tensor, threadpool
     yscv-detect       # <- onnx, tensor, video
-    yscv-pipeline     # <- kernels, tensor, onnx, (video optional)
-    yscv-track        # <- detect, tensor
-    yscv-eval         # <- detect, track
-    yscv-model        # <- autograd, imgproc, kernels, onnx, optim, tensor
-    yscv-cli          # <- detect, eval, recognize, track, tensor, video
-    yscv              # <- umbrella, everything
+    yscv              # <- cpu, tensor, kernels, onnx
 )
 
 for crate in "${CRATES[@]}"; do
