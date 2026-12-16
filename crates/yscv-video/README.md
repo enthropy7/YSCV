@@ -59,6 +59,9 @@ the MP4 sample entry.
 
 <!-- @enthropy7, 2026-12-16: describe decoder color and crop handling. -->
 Software H.264 reads the signal range and matrix from the active SPS.
+For 8-bit 4:2:0 and 4:2:2, the decoder selects AVX2, NEON or the baseline
+implementation at runtime. All three use the same fixed-point coefficients
+and process the visible pixels at the end of each row.
 The default is limited range with BT.601 coefficients. RGB conversion also
 supports BT.709, FCC, SMPTE 240M and BT.2020 non-constant luminance.
 Other matrix codes use BT.601. The decoder applies the visible crop before

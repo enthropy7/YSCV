@@ -309,6 +309,63 @@ pub fn mono_to_rgb8(y_plane: &[u8], width: usize, height: usize) -> Result<Vec<u
     Ok(rgb)
 }
 
+// @enthropy7, 2026-12-16. Compile the same fixed-point row equation for
+// the baseline CPU and for wider vector multiply and shuffle instructions.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "aarch64",
+    all(target_arch = "arm", feature = "neon-v7")
+))]
+#[cfg_attr(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature(enable = "avx2")
+)]
+#[cfg_attr(
+    any(target_arch = "aarch64", target_arch = "arm"),
+    target_feature(enable = "neon")
+)]
+#[allow(unsafe_code)]
+unsafe fn subsampled_simd(
+    dst: &mut [u8],
+    luma: &[u8],
+    chroma: [&[u8]; 2],
+    pixel: &impl Fn(i32, i32, i32) -> [i32; 3],
+) {
+    subsampled_row(dst, luma, chroma, pixel);
+}
+
+#[inline(always)]
+fn subsampled_row(
+    dst: &mut [u8],
+    luma: &[u8],
+    [u, v]: [&[u8]; 2],
+    pixel: &impl Fn(i32, i32, i32) -> [i32; 3],
+) {
+    let (pixels, tail) = dst.as_chunks_mut::<24>();
+    let (lumas, rest) = luma.as_chunks::<8>();
+    let (cb, cb_tail) = u.as_chunks::<4>();
+    let (cr, cr_tail) = v.as_chunks::<4>();
+    for (((out, ys), us), vs) in pixels.iter_mut().zip(lumas).zip(cb).zip(cr) {
+        // Separate the eight channel calculations from RGB interleaving
+        // so the compiler can vectorize the fixed-point products.
+        let mut r = [0; 8];
+        let mut g = [0; 8];
+        let mut b = [0; 8];
+        for i in 0..8 {
+            [r[i], g[i], b[i]] =
+                pixel(ys[i].into(), us[i / 2].into(), vs[i / 2].into()).map(|x| x as u8);
+        }
+        for i in 0..8 {
+            out[i * 3..i * 3 + 3].copy_from_slice(&[r[i], g[i], b[i]]);
+        }
+    }
+    for (i, dst) in tail.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let values = pixel(rest[i].into(), cb_tail[i / 2].into(), cr_tail[i / 2].into());
+        dst.copy_from_slice(&values.map(|c| c as u8));
+    }
+}
+
 // @enthropy7, 2026-12-16: apply SPS color metadata only to decoded pictures.
 // Raw conversion APIs have no SPS and keep their original interpretation.
 impl H264Vui {
@@ -374,35 +431,31 @@ impl H264Vui {
             });
         }
         let pixel = self.converter(8);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let vectorize = yscv_cpu::host_cpu().features.avx2;
+        #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
+        let vectorize = yscv_cpu::host_cpu().features.neon;
         let mut rgb = vec![0; w * h * 3];
         let row = |(r, dst): (usize, &mut [u8])| {
             let luma = &y[r * stride_y..r * stride_y + w];
             let base = (r >> usize::from(format == 1)) * stride_c;
             if matches!(format, 1 | 2) {
-                let (pixels, tail) = dst.as_chunks_mut::<24>();
-                let (lumas, rest) = luma.as_chunks::<8>();
-                let (cb, cb_tail) = u[base..base + cw].as_chunks::<4>();
-                let (cr, cr_tail) = v[base..base + cw].as_chunks::<4>();
-                for (((out, ys), us), vs) in pixels.iter_mut().zip(lumas).zip(cb).zip(cr) {
-                    // Separate the eight channel calculations from RGB interleaving
-                    // so the compiler can vectorize the fixed-point products.
-                    let mut r = [0; 8];
-                    let mut g = [0; 8];
-                    let mut b = [0; 8];
-                    for i in 0..8 {
-                        [r[i], g[i], b[i]] =
-                            pixel(ys[i].into(), us[i / 2].into(), vs[i / 2].into())
-                                .map(|x| x as u8);
-                    }
-                    for i in 0..8 {
-                        out[i * 3..i * 3 + 3].copy_from_slice(&[r[i], g[i], b[i]]);
-                    }
+                let chroma = [&u[base..base + cw], &v[base..base + cw]];
+                #[cfg(any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    all(target_arch = "arm", feature = "neon-v7")
+                ))]
+                if vectorize {
+                    // SAFETY: the matching CPU feature was checked before splitting the rows.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        subsampled_simd(dst, luma, chroma, &pixel)
+                    };
+                    return;
                 }
-                for (i, dst) in tail.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let values =
-                        pixel(rest[i].into(), cb_tail[i / 2].into(), cr_tail[i / 2].into());
-                    dst.copy_from_slice(&values.map(|c| c as u8));
-                }
+                subsampled_row(dst, luma, chroma, &pixel);
             } else {
                 for (x, (out, &sample)) in
                     dst.as_chunks_mut::<3>().0.iter_mut().zip(luma).enumerate()
@@ -1955,6 +2008,34 @@ mod tests {
             hd.rgb10(&planes, 2),
             [0, 0, 0, 65472, 65472, 65472].repeat(2)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn subsampled_rows_preserve_exact_channels_and_tails() -> Result<(), VideoError> {
+        for w in [2, 6, 8, 10, 14, 16, 322] {
+            let y = pattern(2 * w, 7);
+            let u = pattern(w, 11);
+            let v = pattern(w, 19);
+            for matrix in [1, 4, 6, 7, 9] {
+                for full_range in [true, false] {
+                    let vui = H264Vui {
+                        matrix,
+                        full_range,
+                        ..H264Vui::DEFAULT
+                    };
+                    let convert = vui.converter(8);
+                    for format in [1, 2] {
+                        let actual = vui.rgb8([&y, &u, &v], [w, w / 2], w, 2, format)?;
+                        for (i, pixel) in actual.as_chunks::<3>().0.iter().enumerate() {
+                            let chroma = if format == 1 { i % w / 2 } else { i / 2 };
+                            let expected = convert(y[i].into(), u[chroma].into(), v[chroma].into());
+                            assert_eq!(*pixel, expected.map(|c| c as u8));
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
