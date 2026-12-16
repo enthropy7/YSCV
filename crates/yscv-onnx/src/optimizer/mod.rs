@@ -5,6 +5,7 @@ mod fold_constants;
 mod fold_conv_bn;
 mod fold_conv_const_binary;
 mod fuse_activation;
+mod fuse_qdq;
 mod graph_cost;
 mod graph_stats;
 mod remove_dropout_nodes;
@@ -75,6 +76,7 @@ fn pipeline() -> Vec<Box<dyn Pass>> {
         Box::new(FoldConvBatchNorm),
         Box::new(FoldConvConstBinary::mul()),
         Box::new(FoldConvConstBinary::add()),
+        Box::new(fuse_qdq::FuseQdq),
         Box::new(FoldConstants),
     ];
     // Conv+Relu fusion is a win where a fused Conv_Relu kernel exists (aarch64,

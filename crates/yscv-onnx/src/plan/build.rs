@@ -35,7 +35,7 @@ pub(crate) fn build_runtime_index(
         name_to_id,
         use_counts,
         use_counts_by_id,
-        node_kinds,
+        mut node_kinds,
         node_branches,
         node_input_ids,
         node_output_ids,
@@ -266,6 +266,23 @@ pub(crate) fn build_runtime_index(
             _ => None,
         }
     };
+
+    // @enthropy7, 2026-12-16. A small exponential approximation error
+    // can flip an entire int8 step in quantized attention. Transposing
+    // probabilities before quantization does not remove that sensitivity.
+    for (i, node) in nodes.iter().enumerate() {
+        if node.op_type != "Softmax" {
+            continue;
+        }
+        let next = |n: &OnnxNode| sole_consumer(n.outputs.first()?).map(|j| &nodes[j]);
+        if let Some(reader) = next(node)
+            && (reader.op_type == "QuantizeLinear"
+                || (reader.op_type == "Transpose"
+                    && next(reader).is_some_and(|op| op.op_type == "QuantizeLinear")))
+        {
+            node_kinds[i] = NodeKind::SoftmaxBeforeQuantize;
+        }
+    }
 
     // The single reader of `name` whose op is `op` and which reads `name` as
     // its first input; `None` if there is no such reader or more than one.

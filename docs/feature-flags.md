@@ -141,24 +141,29 @@ constant weight DQ nodes for reload; dead quantized tensors/scales are pruned
 after fold/strip. Set `YSCV_QUANT_FAST=0` when debugging the fully explicit
 QDQ graph.
 
-<!-- @enthropy7, 2026-12-16: document opt-in reduction order. -->
+<!-- @enthropy7, 2026-12-16: document the CPU QDQ default. -->
 ### `YSCV_QDQ_ORDERED`
 
-Set this variable to `1` before loading a model to diagnose CPU rounding
-near quantization thresholds. The execution plan selects this path for
-unfused, non-dilated 2D convolutions feeding `QuantizeLinear`. Ordinary
-convolutions reduce input channels first in the flattened order
-`[input channel, kernel row, kernel column]`, sum partial products in
-blocks of 128 and add bias last. Depthwise convolution with multiplier
-one visits taps in row order. Other grouped convolutions and explicit
-`QLinearConv` use the standard kernels.
+Enabled by default. Set `YSCV_QDQ_ORDERED=0` before loading a model to
+use the usual CPU convolution kernels for explicit `Conv → QuantizeLinear`
+pairs. This can reduce latency. Check the effect on detections because a
+small change in a sum near a rounding boundary can change an integer
+activation by one step.
 
-The extra packing and scratch storage can increase latency. Leave the
-variable unset for normal inference. For node comparisons, disable graph
-optimizations in the reference runtime. Differences in fused operators,
-math libraries or instruction sets can still affect rounding.
+For unfused 2D convolutions without dilation, the ordered path visits
+weights by input channel, kernel row and kernel column. It adds products
+in panels of 128, combines the panel sums in order and adds bias last.
+Depthwise convolutions with multiplier one visit taps in row order.
+Other grouped convolutions and explicit `QLinearConv` use the standard
+kernels. The setting does not control graph rewrites.
 
 ### `YSCV_QUANT_INT8_FAST`
+
+Set this to `0` before model construction to keep eligible symmetric QDQ
+matrix products and convolutions as separate operations. With optimization
+enabled, the default plan can apply a single composite multiplier after
+accumulation. A per-channel bias must use the product of the activation
+and weight scales. Shared convolution outputs stay in floating point.
 
 Runtime A/B knob for quantized ONNX execution. By default yscv folds
 matching `DequantizeLinear -> [Relu] -> QuantizeLinear` boundaries into a

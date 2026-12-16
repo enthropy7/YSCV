@@ -22,10 +22,10 @@ pub(super) fn resolve_conv_params(
     node_kinds: &[NodeKind],
     initializers: &FxHashMap<String, Tensor>,
 ) -> Vec<Option<ConvParams>> {
-    // @enthropy7, 2026-12-16: resolve the optional numerical comparison
+    // @enthropy7, 2026-12-16: resolve the QDQ reduction
     // mode at build time. Other graphs keep their normal dispatch.
     let ordered_inputs: rustc_hash::FxHashSet<&str> =
-        if std::env::var("YSCV_QDQ_ORDERED").as_deref() == Ok("1") {
+        if std::env::var("YSCV_QDQ_ORDERED").as_deref() != Ok("0") {
             nodes
                 .iter()
                 .filter(|n| n.op_type == "QuantizeLinear")

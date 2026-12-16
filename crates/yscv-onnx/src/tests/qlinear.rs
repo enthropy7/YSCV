@@ -2025,3 +2025,159 @@ fn quantized_residual_chain_matches_the_unfused_result() {
     );
     assert_quant_fast_path_matches_unfused("QuantizedResidualChain", &model, &feed);
 }
+
+fn qdq_node(op: &str, inputs: &[&str], out: &str) -> onnx::NodeProto {
+    onnx::NodeProto {
+        op_type: Some(op.into()),
+        input: inputs.iter().map(|&s| s.into()).collect(),
+        output: vec![out.into()],
+        ..Default::default()
+    }
+}
+
+// @enthropy7, 2026-12-16. An attention dot product of 13558 gives
+// 33.5 with the composite multiplier. Both signs must round to even.
+#[test]
+fn qdq_batched_matmul_rounds_once() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = lock_shared_state();
+    let nodes = vec![
+        qdq_node("QuantizeLinear", &["x", "sa", "zero"], "a"),
+        qdq_node("QuantizeLinear", &["y", "sb", "zero"], "b"),
+        qdq_node("DequantizeLinear", &["a", "sa", "zero"], "da"),
+        qdq_node("DequantizeLinear", &["b", "sb", "zero"], "db"),
+        qdq_node("MatMul", &["da", "db"], "product"),
+        qdq_node("QuantizeLinear", &["product", "sy", "zp"], "q"),
+    ];
+    let sa = 0.033668924;
+    let sb = 0.044973798;
+    let sy = 0.6128295;
+    let build = |outputs, scale, zero| {
+        let bytes = build_minimal_onnx_model(
+            nodes.clone(),
+            vec![
+                scalar_init("sa", sa),
+                scalar_init("sb", sb),
+                scale,
+                scalar_init("zero", 0.),
+                scalar_init("zp", zero),
+            ],
+            vec!["x", "y"],
+            outputs,
+        );
+        OnnxLoader::from_bytes(&bytes).build()
+    };
+    let model = build(vec!["q", "da"], scalar_init("sy", sy), 0.)?;
+    let fused =
+        |model: &crate::OnnxExecutable| model.nodes().iter().any(|n| n.op_type == "QLinearMatMul");
+    assert_eq!(fused(&model), crate::runner::quant_int8_fast_enabled());
+    let x = Tensor::from_vec(
+        vec![1, 1, 2, 2],
+        vec![106. * sa, 96. * sa, -106. * sa, -96. * sa],
+    )?;
+    let y = Tensor::from_vec(vec![1, 1, 2, 1], vec![127. * sb, sb])?;
+    let out = crate::OnnxRunner::new(&model)?.run(&[("x", &x), ("y", &y)])?;
+    assert_eq!(out["da"].data(), x.data());
+    if fused(&model) {
+        assert_eq!(out["q"].data(), &[34., -34.]);
+    }
+
+    assert!(!fused(&build(
+        vec!["q", "product"],
+        scalar_init("sy", sy),
+        0.
+    )?));
+    assert!(!fused(&build(vec!["q"], scalar_init("sy", sy), 1.)?));
+    assert!(!fused(&build(
+        vec!["q"],
+        vec_init("sy", vec![2], vec![sy, sy]),
+        0.
+    )?));
+    Ok(())
+}
+
+// @enthropy7, 2026-12-16. Only bias in integer accumulator units
+// belongs inside QLinearConv. A shared DQ output must stay observable.
+#[test]
+fn qdq_conv_respects_scales_and_fanout() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = lock_shared_state();
+    let mut weights = qdq_node("DequantizeLinear", &["w", "sw", "z2"], "dw");
+    let mut bias = qdq_node("DequantizeLinear", &["b", "sb", "z2"], "db");
+    weights.attribute.push(make_int_attr("axis", 0));
+    bias.attribute.push(make_int_attr("axis", 0));
+    let nodes = vec![
+        qdq_node("QuantizeLinear", &["x", "sx", "z"], "qx"),
+        qdq_node("DequantizeLinear", &["qx", "sx", "z"], "dx"),
+        weights,
+        bias,
+        qdq_node("Conv", &["dx", "dw", "db"], "conv"),
+        qdq_node("QuantizeLinear", &["conv", "sy", "z"], "quant"),
+        qdq_node("DequantizeLinear", &["quant", "sy", "z"], "dq"),
+        qdq_node("Relu", &["dq"], "out"),
+    ];
+    let build = |scales, outputs| {
+        let bytes = build_minimal_onnx_model(
+            nodes.clone(),
+            vec![
+                scalar_init("sx", 0.5),
+                scalar_init("sy", 0.125),
+                scalar_init("z", 0.),
+                vec_init("w", vec![2, 1, 1, 1], vec![3., -4.]),
+                vec_init("sw", vec![2], vec![0.25, 0.5]),
+                vec_init("b", vec![2], vec![1., -2.]),
+                vec_init("sb", vec![2], scales),
+                vec_init("z2", vec![2], vec![0., 0.]),
+            ],
+            vec!["x"],
+            outputs,
+        );
+        OnnxLoader::from_bytes(&bytes).build()
+    };
+    let fused =
+        |model: &crate::OnnxExecutable| model.nodes().iter().any(|n| n.op_type == "QLinearConv");
+    let x = Tensor::from_vec(vec![1, 1, 1, 2], vec![1., -1.])?;
+    for (s, expected, can_fuse) in [
+        (0.125, [0.875, 0., 0., 1.5], true),
+        (0.25, [1., 0., 0., 1.5], false),
+    ] {
+        let model = build(vec![s, 0.25], vec!["out"])?;
+        assert_eq!(
+            fused(&model),
+            can_fuse && crate::runner::quant_int8_fast_enabled()
+        );
+        let y = crate::OnnxRunner::new(&model)?.run(&[("x", &x)])?;
+        assert_eq!(y["out"].data(), expected);
+    }
+    assert!(!fused(&build(vec![0.125, 0.25], vec!["out", "dq"])?));
+    Ok(())
+}
+
+#[test]
+fn qdq_softmax_preserves_probability_before_transpose() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = lock_shared_state();
+    let mut tr = qdq_node("Transpose", &["prob"], "transposed");
+    tr.attribute.push(make_ints_attr("perm", vec![1, 0]));
+    let values: Vec<_> = (0..400).map(|i| (i % 31) as f32 * 0.125).collect();
+    let denom: f64 = values.iter().map(|&v| f64::from(v).exp()).sum();
+    let expected: Vec<_> = values
+        .iter()
+        .map(|&v| (f64::from(v).exp() / denom) as f32)
+        .collect();
+    let bytes = build_minimal_onnx_model(
+        vec![
+            qdq_node("Softmax", &["x"], "prob"),
+            tr,
+            qdq_node("QuantizeLinear", &["transposed", "s", "z"], "out"),
+        ],
+        vec![scalar_init("s", 0.0001), scalar_init("z", 0.)],
+        vec!["x"],
+        vec!["prob", "out"],
+    );
+    let model = OnnxLoader::from_bytes(&bytes).build()?;
+    let x = Tensor::from_vec(vec![1, 400], values)?;
+    let y = crate::OnnxRunner::new(&model)?.run(&[("x", &x)])?;
+    for (&prob, &reference) in y["prob"].data().iter().zip(&expected) {
+        assert!(prob.to_bits().abs_diff(reference.to_bits()) <= 1);
+    }
+    assert_eq!(y["out"].shape(), &[400, 1]);
+    Ok(())
+}

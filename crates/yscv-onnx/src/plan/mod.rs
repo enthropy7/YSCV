@@ -474,6 +474,7 @@ pub(crate) enum NodeKind {
     Constant,
     Concat,
     Transpose,
+    SoftmaxBeforeQuantize,
     Other,
 }
 

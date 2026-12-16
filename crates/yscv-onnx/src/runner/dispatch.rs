@@ -184,6 +184,7 @@ fn execute_node_inner_kind_fast(
         NodeKind::Constant => exec_constant(node, env),
         NodeKind::Concat => exec_concat(node, env),
         NodeKind::Transpose => exec_transpose(node, env),
+        NodeKind::SoftmaxBeforeQuantize => exec_softmax(node, env, true),
         NodeKind::Other => execute_node_inner_slow(node, env),
     }
 }
@@ -195,7 +196,7 @@ fn execute_node_inner_slow(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), O
         crate::OnnxOp::GlobalAveragePool => exec_global_avg_pool(node, env),
         crate::OnnxOp::Flatten => exec_flatten(node, env),
         crate::OnnxOp::Sub => exec_sub(node, env),
-        crate::OnnxOp::Softmax => exec_softmax(node, env),
+        crate::OnnxOp::Softmax => exec_softmax(node, env, false),
         crate::OnnxOp::Transpose => exec_transpose(node, env),
         crate::OnnxOp::Concat => exec_concat(node, env),
         crate::OnnxOp::Unsqueeze => exec_unsqueeze(node, env),

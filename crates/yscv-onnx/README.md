@@ -61,9 +61,18 @@ to [−128, 127]. With per-axis scales, use a vector matching the logical
 axis and provide the same number of zero points if present. Both Q and DQ
 map logical NCHW axes to the current physical layout.
 
-Set `YSCV_QDQ_ORDERED=1` before building a CPU model to investigate rounding
-differences in explicit QDQ graphs. See the [reduction order](../../docs/feature-flags.md#yscv_qdq_ordered)
-and compare pre-filter outputs as well as final detections.
+When a model explicitly quantizes a convolution output, CPU inference
+uses [channel-first reduction](../../docs/feature-flags.md#yscv_qdq_ordered)
+by default. Set `YSCV_QDQ_ORDERED=0` before loading the model to compare
+latency and accuracy with the standard convolution kernels. Compare raw
+scores and coordinates before applying confidence thresholds or NMS.
+
+The optimizer can turn symmetric activation pairs around `MatMul` into
+`QLinearMatMul`. It can also use `QLinearConv` for a single-consumer
+chain with symmetric output-channel weights and a compatible integer
+bias. Set `YSCV_QUANT_INT8_FAST=0` before building to disable these
+rewrites. Softmax feeding quantization directly or through a transpose
+uses a higher-precision normalization on CPU.
 
 `MatMul` broadcasts leading dimensions from the right. For example,
 `[2,1,M,K] × [1,3,K,N]` produces `[2,3,M,N]`. A vector on the left

@@ -57,25 +57,54 @@ pub(super) fn exec_batch_norm(node: &OnnxNode, env: &mut TensorEnv) -> Result<()
     Ok(())
 }
 
-pub(super) fn exec_softmax(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
+pub(super) fn exec_softmax(
+    node: &OnnxNode,
+    env: &mut TensorEnv,
+    quantized: bool,
+) -> Result<(), OnnxError> {
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
     let ndim = input.rank();
-    let raw_axis = get_attr_int(node, Attr::Axis).unwrap_or(-1);
-    let axis = if raw_axis < 0 {
-        (ndim as i64 + raw_axis) as usize
-    } else {
-        raw_axis as usize
+    let axis = normalize_axis(
+        get_attr_int(node, Attr::Axis).unwrap_or(-1),
+        ndim,
+        "Softmax",
+    )?;
+    let compute = |x: &Tensor| -> Result<Tensor, OnnxError> {
+        if !quantized || x.is_empty() {
+            return Ok(softmax_last_dim(x)?);
+        }
+        // @enthropy7, 2026-12-16. Preserve the normalized probability
+        // through a subsequent rounding boundary. Reuse one row of scratch.
+        let width = x.shape()[ndim - 1];
+        let mut result = Tensor::zeros(x.shape().to_vec())?;
+        let mut terms = vec![0.0; width];
+        for (src, dst) in x
+            .data()
+            .chunks_exact(width)
+            .zip(result.data_mut().chunks_exact_mut(width))
+        {
+            let max = f64::from(src.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            let mut sum = 0.;
+            for (term, &v) in terms.iter_mut().zip(src) {
+                *term = (f64::from(v) - max).exp();
+                sum += *term;
+            }
+            for (v, &term) in dst.iter_mut().zip(&terms) {
+                *v = (term / sum) as f32;
+            }
+        }
+        Ok(result)
     };
 
     let out = if axis == ndim - 1 {
         // Fast path: softmax on last dim (most common case)
-        softmax_last_dim(input)?
+        compute(input)?
     } else {
         // Transpose target axis to last, softmax, transpose back.
         let mut perm: Vec<usize> = (0..ndim).collect();
         perm.swap(axis, ndim - 1);
         let transposed = input.permute(&perm)?;
-        let sm = softmax_last_dim(&transposed)?;
+        let sm = compute(&transposed)?;
         sm.permute(&perm)?
     };
     env.insert(node.outputs[0].clone(), out);
