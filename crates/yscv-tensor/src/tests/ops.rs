@@ -87,13 +87,31 @@ fn pow_preserves_real_powers_and_broadcast_rank() -> Result<(), TensorError> {
     let base = Tensor::from_vec(vec![8], vec![-0.5, -2., -2., 0., -3., -2., 0., 4.])?;
     let exp = Tensor::from_vec(vec![8], vec![1., 2., 3., 0., -1., 0.5, -2., 0.5])?;
     let out = base.pow(&exp)?;
-    for ((&x, &p), &value) in base.data().iter().zip(exp.data()).zip(out.data()) {
-        let expected = x.powf(p);
-        assert!(value == expected || (value.is_nan() && expected.is_nan()));
-    }
+    // Miri perturbs powf by up to four relative ULPs. Use independent
+    // references so a second powf call cannot add a second rounding error.
+    let check_powf = |value: f32, expected: f32| {
+        let close = if cfg!(miri) {
+            (value - expected).abs() <= 4.0 * f32::EPSILON * expected.abs()
+        } else {
+            value.to_bits().abs_diff(expected.to_bits()) <= 1
+        };
+        assert!(close, "got {value}, expected {expected}");
+    };
+    let values = out.data();
+    assert_eq!(&values[..2], &[-0.5, 4.0]);
+    check_powf(values[2], -8.0);
+    assert_eq!(values[3], 1.0);
+    check_powf(values[4], -1.0 / 3.0);
+    assert!(values[5].is_nan());
+    assert_eq!(values[6], f32::INFINITY);
+    check_powf(values[7], 2.0);
+
     let expanded = base.pow(&Tensor::from_vec(vec![1, 1], vec![2.])?)?;
     assert_eq!(expanded.shape(), &[1, 8]);
-    assert_eq!(expanded.data(), &[0.25, 4., 4., 0., 9., 4., 0., 16.]);
+    let squares = [0.25, 4., 4., 0., 9., 4., 0., 16.];
+    for (&value, expected) in expanded.data().iter().zip(squares) {
+        check_powf(value, expected);
+    }
     Ok(())
 }
 
