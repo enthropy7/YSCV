@@ -15,6 +15,7 @@ fi
 # after all of its yscv-* path deps.
 CRATES=(
     yscv-cpu          # no yscv deps; tensor, kernels, imgproc, onnx, video need it
+    yscv-video-mpp    # no yscv deps
     yscv-tensor       # <- cpu
     yscv-threadpool   # no yscv deps (kernels + onnx depend on it)
     yscv-kernels      # <- cpu, tensor, threadpool

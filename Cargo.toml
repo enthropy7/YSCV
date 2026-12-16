@@ -8,6 +8,7 @@ members = [
     "crates/yscv-kernels",
     "crates/yscv-imgproc",
     "crates/yscv-video",
+    "crates/yscv-video-mpp",
     "crates/yscv-detect",
     "crates/yscv-onnx",
     "crates/yscv-threadpool",

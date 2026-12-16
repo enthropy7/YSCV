@@ -2794,6 +2794,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yscv-video-mpp"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "thiserror",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"

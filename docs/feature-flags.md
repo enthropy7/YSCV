@@ -17,6 +17,7 @@ the dedicated guides linked inline.
 | `yscv-kernels` | `blas`, `gpu`, `metal-backend`, `rknn`, `neon-v7` |
 | `yscv-detect` | `onnx` |
 | `yscv-video` | `native-camera`, `neon-v7`, `videotoolbox`, `vaapi`, `nvdec`, `media-foundation`, `hw-decode`, `rga`, `drm` |
+| `yscv-video-mpp` | `mpp` |
 
 ---
 
@@ -367,6 +368,16 @@ sudo usermod -aG video $USER
 
 ```toml
 yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["drm"] }
+```
+
+### `mpp` — Rockchip H.264 encoding
+
+Enable `mpp` on [`yscv-video-mpp`](../crates/yscv-video-mpp/README.md)
+for NV12 DMA-BUF input on 64-bit Linux. `librockchip_mpp.so` is loaded
+at runtime. The feature is off by default and independent of `yscv-video`.
+
+```toml
+yscv-video-mpp = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["mpp"] }
 ```
 
 ### `profile` — per-op ONNX profiling

@@ -36,6 +36,7 @@ yscv = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
 |---|---|---|
 | Decode and resize images | `yscv-imgproc` | `yscv_imgproc` |
 | Decode video or read a camera | `yscv-video` | `yscv_video` |
+| Encode H.264 on Rockchip Linux | `yscv-video-mpp` with `mpp` | `yscv_video_mpp` |
 | Preprocess YOLO inputs and decode detections | `yscv-detect` | `yscv_detect` |
 
 Configure acceleration on `yscv-onnx` or `yscv-kernels`.

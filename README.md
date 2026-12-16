@@ -99,10 +99,10 @@ per-hardware performance is in
 
 ## What's inside
 
-The workspace contains nine public crates. The `yscv` facade re-exports
+The workspace contains ten public crates. The `yscv` facade re-exports
 `cpu`, `tensor`, `kernels` and `onnx`. Kernels and ONNX use `yscv-threadpool`
-internally. Import `yscv-imgproc`, `yscv-video` and `yscv-detect` directly
-in applications that need them.
+internally. Import `yscv-imgproc`, `yscv-video`, `yscv-video-mpp` and
+`yscv-detect` directly in applications that need them.
 
 | Crate | Purpose |
 |-------|---------|
@@ -112,6 +112,7 @@ in applications that need them.
 | `yscv-threadpool` | Shared parallel execution for kernels and ONNX |
 | `yscv-imgproc` | 183 image processing ops (blur, edges, morphology, features, HOG, color) |
 | `yscv-video` | H.264/HEVC/AV1 decoder (parallel tile/WPP, weighted prediction, AV1 inter MC), hardware decode, camera I/O, MP4 / MKV parsing, audio metadata |
+| `yscv-video-mpp` | Standalone Rockchip H.264 encoder for NV12 DMA-BUF input (opt-in `mpp` feature) |
 | `yscv-detect` | YOLOv8/v11 pipeline, NMS, heatmap decoding |
 | `yscv-onnx` | 122 op ONNX CPU runtime, INT4/INT8 quantization, LLM generation (KV-cache, RoPE, GQA), graph optimizer, Metal/MPSGraph GPU |
 | `yscv` | Inference facade and prelude |

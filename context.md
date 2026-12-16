@@ -10,7 +10,7 @@ and PR workflow.
 
 ## Architecture
 
-9 library crates, 2 benchmark apps, 1 examples crate (16 examples).
+10 library crates, 2 benchmark apps, 1 examples crate (16 examples).
 
 ```
 yscv workspace
@@ -20,6 +20,7 @@ yscv workspace
 ├── yscv-threadpool      ← Work-stealing pool + rayon scope abstraction, opt-in PersistentSection
 ├── yscv-imgproc         ← 183 image ops, u8/f32 SIMD
 ├── yscv-video           ← H.264/HEVC/AV1 decode, V4L2, MJPEG, H.264 encode, MAVLink, overlay, framebuffer, checked byte surfaces, latest-frame broadcast
+├── yscv-video-mpp       ← Rockchip H.264 encoding from NV12 DMA-BUF frames
 ├── yscv-detect          ← YOLOv8/v11, NMS, heatmap, RoI align
 ├── yscv-onnx            ← 122-op ONNX runtime, OnnxLoader source decode → IR → OnnxExecutable planning, INT4/INT8 quantization (incl. fused PW->DW + DW->PW chain actions with SIMD requant epilogue), GPU, Metal, KV-cache, generation
 └── yscv                 ← Facade re-exporting cpu, tensor, kernels and onnx

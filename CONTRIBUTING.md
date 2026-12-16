@@ -9,7 +9,7 @@ image processing, video decoding and object detection.
 
 ## Project shape
 
-The workspace has nine library crates, two benchmark apps (`apps/bench`
+The workspace has ten library crates, two benchmark apps (`apps/bench`
 and `apps/llm-bench`) and 16 examples. Run `cargo test --workspace` for
 the default suite. CI also checks feature combinations and benchmarks.
 
@@ -21,6 +21,7 @@ Key crates and what they do:
 - **yscv-threadpool** provides parallel execution for ONNX and kernels.
 - **yscv-imgproc** — 183 free public image processing functions in `ops/`. The u8 operations (grayscale, blur, morphology, edge detection, resize) have hand-written NEON, AVX2 and SSE/SSSE3 SIMD and beat OpenCV 4.13 on all benchmarked operations.
 - **yscv-video** — H.264/HEVC software decode (4.5×/1.4× faster than ffmpeg), MP4/MKV demux, HW decode (VideoToolbox/VAAPI/NVDEC/MediaFoundation), audio metadata extraction (AAC/ALAC/Opus/Vorbis/MP3/FLAC), camera I/O (V4L2/AVFoundation/MediaFoundation via `nokhwa`). 220 tests, 21 named SIMD functions (8 NEON + 11 SSE2 + 2 AVX2).
+- **yscv-video-mpp** provides hardware H.264 encoding on Rockchip Linux boards.
 - **yscv-detect** — YOLOv8 + YOLOv11 ONNX pipelines, NMS (hard/soft/batched), heatmap decoding, anchor generation, RoI pool/align.
 - **yscv-onnx** — 122-op ONNX CPU runtime with INT8 quantization, graph optimization (Conv+BN folding, constant folding, Conv+ReLU/BN+ReLU fusion, dead code elimination), fp16/bf16 cast-compute-cast, dynamic shapes; Metal/MPSGraph plan compiler with ~17 op kinds.
 - **yscv** re-exports the CPU, tensor, kernel and ONNX APIs.

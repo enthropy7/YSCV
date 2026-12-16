@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # ── Expected counts ──────────────────────────────────────────────────
-EXPECTED_CRATES=9
+EXPECTED_CRATES=10
 EXPECTED_VERSION="0.2.0"
 EXPECTED_ONNX_OPS=122                # several ops folded into fused kernels post-arc
 EXPECTED_TENSOR_METHODS=159          # ops.rs + tensor.rs + linalg.rs

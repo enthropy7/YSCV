@@ -96,6 +96,7 @@ Pick your starting point.
 | [yscv-threadpool](../crates/yscv-threadpool/README.md) | Parallel execution for kernels and inference. |
 | [yscv-imgproc](../crates/yscv-imgproc/README.md) | 183 image-processing ops (blur, edges, morphology, features, color). |
 | [yscv-video](../crates/yscv-video/README.md) | H.264/HEVC/AV1 codecs, hardware decode, MP4/MKV, V4L2 camera, audio. |
+| [yscv-video-mpp](../crates/yscv-video-mpp/README.md) | Rockchip H.264 hardware encoding. |
 | [yscv-detect](../crates/yscv-detect/README.md) | YOLOv8/v11 pipeline, NMS, heatmap decoding. |
 | [yscv-onnx](../crates/yscv-onnx/README.md) | 122 op ONNX CPU runtime, INT4/INT8 quantization, LLM generation, MPSGraph GPU. |
 

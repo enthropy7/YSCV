@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `yscv-video` and `yscv-detect`. Enable `yscv-detect/onnx` for model inference.
 - Removed `yscv-autograd`, `yscv-optim`, `yscv-model`, `yscv-eval`,
   `yscv-cli`, `yscv-quantize-cli`, `yscv-track`, `yscv-recognize`,
-  `yscv-pipeline`, `yscv-video-mpp`, `camera-face-tool` and their dependent
+  `yscv-pipeline`, `camera-face-tool` and their dependent
   examples. The `yolo_detect` example runs ONNX object detection.
   Existing releases remain available for projects using the previous APIs.
 

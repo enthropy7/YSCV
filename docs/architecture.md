@@ -21,7 +21,9 @@ The crates form a layered architecture. Lower layers know nothing about higher l
 **Vision libraries**
 
 `yscv-imgproc` provides 183 image operations. `yscv-video` handles video
-decoding, containers and cameras. `yscv-detect` uses `yscv-video` and
+decoding, containers and cameras. The standalone `yscv-video-mpp` crate
+loads the Rockchip H.264 encoder at runtime with its `mpp` feature.
+`yscv-detect` uses `yscv-video` and
 `yscv-tensor`. Its optional `onnx` feature enables model execution.
 
 **Applications**
