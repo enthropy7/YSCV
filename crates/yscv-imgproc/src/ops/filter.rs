@@ -1,3 +1,5 @@
+// Updated image sampling at boundaries by @enthropy7, 2026-12-16.
+
 use rayon::prelude::*;
 use yscv_tensor::Tensor;
 
@@ -152,10 +154,13 @@ unsafe fn box_blur_sse_row_c1(
     x
 }
 
-/// Applies zero-padded 3x3 box blur over each channel.
+/// Average the in-bounds samples of each 3x3 neighborhood independently per channel.
 #[allow(unsafe_code, clippy::uninit_vec)]
 pub fn box_blur_3x3(input: &Tensor) -> Result<Tensor, ImgProcError> {
     let (h, w, channels) = hwc_shape(input)?;
+    if h == 0 || w == 0 || channels == 0 {
+        return Ok(input.clone());
+    }
     let data = input.data();
     let row_len = w * channels;
     let total = h * w * channels;
@@ -167,7 +172,7 @@ pub fn box_blur_3x3(input: &Tensor) -> Result<Tensor, ImgProcError> {
 
     let compute_row = |y: usize, row: &mut [f32]| {
         // SIMD fast path for single-channel interior rows
-        if channels == 1 && y > 0 && y < h - 1 && !cfg!(miri) {
+        if channels == 1 && w > 1 && y > 0 && y < h - 1 && !cfg!(miri) {
             let row0 = &data[(y - 1) * w..y * w];
             let row1 = &data[y * w..(y + 1) * w];
             let row2 = &data[(y + 1) * w..(y + 2) * w];
@@ -378,6 +383,9 @@ unsafe fn gauss_h_sse_row_c1(src: &[f32], out: &mut [f32], w: usize) -> usize {
 #[allow(unsafe_code, clippy::uninit_vec)]
 pub fn gaussian_blur_3x3(input: &Tensor) -> Result<Tensor, ImgProcError> {
     let (h, w, channels) = hwc_shape(input)?;
+    if h == 0 || w == 0 || channels == 0 {
+        return Ok(input.clone());
+    }
     let data = input.data();
     let total = h * w * channels;
     // Horizontal pass: [1, 2, 1] / 4
@@ -395,7 +403,7 @@ pub fn gaussian_blur_3x3(input: &Tensor) -> Result<Tensor, ImgProcError> {
             // Left border
             {
                 let center = src[0];
-                let right = src[1.min(w - 1)];
+                let right = if w > 1 { src[1] } else { 0.0 };
                 dst[0] = (center * 2.0 + right) / 4.0;
             }
             let done = gauss_h_simd_row_c1(src, dst, w);
@@ -417,7 +425,11 @@ pub fn gaussian_blur_3x3(input: &Tensor) -> Result<Tensor, ImgProcError> {
             // Left border (x=0)
             {
                 let center = data[(y * w) * channels + c];
-                let right = data[(y * w + 1.min(w - 1)) * channels + c];
+                let right = if w > 1 {
+                    data[(y * w + 1) * channels + c]
+                } else {
+                    0.0
+                };
                 tmp[(y * w) * channels + c] = (center * 2.0 + right) / 4.0;
             }
             // Interior (no bounds checks needed)
@@ -462,7 +474,11 @@ pub fn gaussian_blur_3x3(input: &Tensor) -> Result<Tensor, ImgProcError> {
             for c in 0..channels {
                 let val = if y == 0 {
                     let center = tmp[x * channels + c];
-                    let below = tmp[(1.min(h - 1) * w + x) * channels + c];
+                    let below = if h > 1 {
+                        tmp[(w + x) * channels + c]
+                    } else {
+                        0.0
+                    };
                     (center * 2.0 + below) / 4.0
                 } else if y == h - 1 && h > 1 {
                     let above = tmp[((h - 2) * w + x) * channels + c];
@@ -625,7 +641,7 @@ unsafe fn gauss_v_sse_c1(
     x
 }
 
-/// Applies zero-padded 5x5 Gaussian blur per channel.
+/// Applies a 5x5 Gaussian blur per channel with replicated edge pixels.
 ///
 /// Uses separable decomposition: horizontal `[1,4,6,4,1]`/16 then vertical `[1,4,6,4,1]`/16.
 pub fn gaussian_blur_5x5(input: &Tensor) -> Result<Tensor, ImgProcError> {

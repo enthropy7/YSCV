@@ -1,3 +1,5 @@
+// Updated tensor power and broadcasting by @enthropy7, 2026-12-16.
+
 use crate::{Tensor, TensorError};
 
 // ── binary arithmetic ───────────────────────────────────────────────
@@ -78,6 +80,21 @@ fn div_broadcasts_scalar_divisor() {
     let b = Tensor::scalar(4.0);
     let out = a.div(&b).unwrap();
     assert_eq!(out.data(), &[1.0, 2.0, 3.0]);
+}
+
+#[test]
+fn pow_preserves_real_powers_and_broadcast_rank() -> Result<(), TensorError> {
+    let base = Tensor::from_vec(vec![8], vec![-0.5, -2., -2., 0., -3., -2., 0., 4.])?;
+    let exp = Tensor::from_vec(vec![8], vec![1., 2., 3., 0., -1., 0.5, -2., 0.5])?;
+    let out = base.pow(&exp)?;
+    for ((&x, &p), &value) in base.data().iter().zip(exp.data()).zip(out.data()) {
+        let expected = x.powf(p);
+        assert!(value == expected || (value.is_nan() && expected.is_nan()));
+    }
+    let expanded = base.pow(&Tensor::from_vec(vec![1, 1], vec![2.])?)?;
+    assert_eq!(expanded.shape(), &[1, 8]);
+    assert_eq!(expanded.data(), &[0.25, 4., 4., 0., 9., 4., 0., 16.]);
+    Ok(())
 }
 
 #[test]

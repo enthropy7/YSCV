@@ -1,3 +1,5 @@
+// Updated tensor power and broadcasting by @enthropy7, 2026-12-16.
+
 //! Element-wise tensor ops: binary (broadcasting) + unary math/trig.
 
 use super::super::aligned::AlignedVec;
@@ -55,59 +57,30 @@ impl Tensor {
 
     /// Element-wise power with NumPy-style broadcasting.
     ///
-    /// Fast paths:
-    /// - Constant exponent 2.0 → `mul(x, x)` (SIMD-accelerated).
-    /// - Constant exponent 0.5 → `sqrt(x)` (SIMD-accelerated).
-    /// - Same-shape general case → SIMD `exp(exp * ln(base))`.
-    #[allow(unsafe_code)]
+    /// Integral powers of negative bases preserve their real-valued results.
     pub fn pow(&self, rhs: &Self) -> Result<Self, TensorError> {
-        // Fast path: constant exponent (O(1) check instead of O(N) scan).
-        // A single-element tensor or a tensor whose total size is 1 (broadcast scalar)
-        // is always constant.  For same-shape tensors we skip the all-equal scan
-        // entirely — the per-element SIMD path handles them efficiently.
-        let rhs_total: usize = rhs.shape().iter().product();
-        if rhs_total == 1 {
-            let exp_val = rhs.data()[0];
-            if exp_val == 2.0 {
-                return self.mul(self);
-            }
-            if exp_val == 0.5 {
-                return Ok(self.sqrt());
-            }
-            if exp_val == 1.0 {
-                return Ok(self.clone());
-            }
-            if exp_val == 0.0 {
-                return Tensor::ones(self.shape().to_vec());
-            }
-            if exp_val == -1.0 {
-                return Ok(self.reciprocal());
+        // A scalar shortcut must preserve leading broadcast dimensions.
+        if rhs.len() == 1 && rhs.rank() <= self.rank() {
+            match rhs.data()[0] {
+                2.0 => return self.mul(self),
+                0.5 => return Ok(self.sqrt()),
+                1.0 => return Ok(self.clone()),
+                0.0 => return Tensor::ones(self.shape().to_vec()),
+                -1.0 => return Ok(self.reciprocal()),
+                _ => {}
             }
         }
-        // Same-shape SIMD path: pow(base, exp) = exp(exp * ln(base))
         if self.shape() == rhs.shape() {
-            return self.pow_simd(rhs);
+            // log(base) is undefined on negative inputs, including for
+            // integer powers. Keep common powers exact in one pass.
+            return self.binary_same_shape(rhs, |base, exponent| match exponent {
+                0.0 => 1.0,
+                1.0 => base,
+                2.0 => base * base,
+                _ => base.powf(exponent),
+            });
         }
-        self.binary_broadcast_op(rhs, |l, r| l.powf(r))
-    }
-
-    /// SIMD-accelerated pow for same-shape tensors via exp(exp * ln(base)).
-    #[allow(unsafe_code)]
-    fn pow_simd(&self, rhs: &Self) -> Result<Self, TensorError> {
-        let len = self.len();
-        // Compute ln(base)
-        // SAFETY: all temporary buffers are fully written before use.
-        let mut ln_buf = unsafe { AlignedVec::<f32>::uninitialized(len) };
-        simd::ln_dispatch(self.data(), &mut ln_buf);
-        // Multiply by exponent: exp_val * ln(base)
-        // SAFETY: all temporary buffers are fully written before use.
-        let mut prod_buf = unsafe { AlignedVec::<f32>::uninitialized(len) };
-        simd::binary_dispatch(&ln_buf, rhs.data(), &mut prod_buf, simd::BinaryKind::Mul);
-        // Compute exp(exp_val * ln(base))
-        // SAFETY: all output elements are written before the tensor is returned.
-        let mut out = unsafe { AlignedVec::<f32>::uninitialized(len) };
-        simd::exp_dispatch(&prod_buf, &mut out);
-        Ok(Tensor::from_raw_parts(self.shape(), self.strides(), out))
+        self.binary_broadcast_op(rhs, f32::powf)
     }
 
     /// Element-wise atan2(self, other), with broadcasting.

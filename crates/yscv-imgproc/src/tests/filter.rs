@@ -1,3 +1,5 @@
+// Updated image sampling at boundaries by @enthropy7, 2026-12-16.
+
 use yscv_tensor::Tensor;
 
 use super::super::{
@@ -6,6 +8,27 @@ use super::super::{
     scharr_3x3_gradients, scharr_3x3_magnitude, sobel_3x3_gradients, sobel_3x3_magnitude,
     template_match,
 };
+
+#[test]
+fn narrow_filters_respect_their_border_rules() -> Result<(), Box<dyn std::error::Error>> {
+    for channels in [1, 3] {
+        for (h, w) in [(1, 3), (3, 1)] {
+            let input = Tensor::from_vec(vec![h, w, channels], vec![1.0; h * w * channels])?;
+            assert_eq!(box_blur_3x3(&input)?.data(), input.data());
+            let blurred = gaussian_blur_3x3(&input)?;
+            for (pixel, expected) in blurred
+                .data()
+                .chunks_exact(channels)
+                .zip([0.375, 0.5, 0.375])
+            {
+                assert_eq!(pixel, vec![expected; channels]);
+            }
+        }
+        let pixel = Tensor::from_vec(vec![1, 1, channels], vec![1.0; channels])?;
+        assert_eq!(gaussian_blur_3x3(&pixel)?.data(), vec![0.25; channels]);
+    }
+    Ok(())
+}
 
 #[test]
 fn box_blur_3x3_smooths_center_pixel() {

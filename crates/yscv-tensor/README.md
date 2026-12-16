@@ -28,6 +28,14 @@ Gather and scatter use tensor coordinates for smaller index shapes. Index
 tensors must have the same rank as the indexed tensor. Gather returns zero
 for invalid index values, scatter skips them, and scatter-add reports an error.
 
+## Elementwise powers
+
+<!-- Updated by @enthropy7, 2026-12-16. -->
+
+`Tensor::pow` broadcasts both operands, including leading singleton axes.
+Negative bases with integral exponents give real results. Fractional
+powers of negative inputs follow `f32::powf` and return NaN.
+
 ## Checks
 
 ```sh

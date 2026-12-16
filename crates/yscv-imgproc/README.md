@@ -36,6 +36,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `warp_affine` and `warp_perspective` sample through the last row and column, including single-pixel images. Coordinates outside the source pixel centers use the requested border value.
 
+## Image borders
+
+<!-- Updated by @enthropy7, 2026-12-16. -->
+
+Rotation and elastic resampling include the final row and column of the
+source image. Zero rotation or displacement preserves every channel.
+The 3×3 box filter averages the available neighbors at an edge.
+The 3×3 Gaussian, gradient and Laplacian filters use zero padding.
+The separable 5×5 Gaussian filter replicates the edge pixels.
+
 ## Checks
 
 ```sh

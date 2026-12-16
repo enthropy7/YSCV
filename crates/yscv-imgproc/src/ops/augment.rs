@@ -1,3 +1,5 @@
+// Updated image sampling at boundaries by @enthropy7, 2026-12-16.
+
 //! Image augmentation transforms (random crop, flip, rotation, color jitter, etc.).
 
 use yscv_tensor::Tensor;
@@ -111,6 +113,9 @@ pub fn random_rotation(
     seed: u64,
 ) -> Result<Tensor, ImgProcError> {
     let (h, w, c) = hwc_shape(image)?;
+    if max_degrees == 0.0 {
+        return Ok(image.clone());
+    }
     let mut rng = Rng::new(seed);
     let angle_deg = rng.uniform_range(-max_degrees, max_degrees);
     let angle = angle_deg * std::f32::consts::PI / 180.0;
@@ -130,11 +135,11 @@ pub fn random_rotation(
             let src_x = cos_a * dx + sin_a * dy + cx;
             let src_y = -sin_a * dx + cos_a * dy + cy;
 
-            if src_x >= 0.0 && src_x < (w - 1) as f32 && src_y >= 0.0 && src_y < (h - 1) as f32 {
-                let x0 = src_x.floor() as usize;
-                let y0 = src_y.floor() as usize;
-                let x1 = x0 + 1;
-                let y1 = y0 + 1;
+            if (0.0..=(w - 1) as f32).contains(&src_x) && (0.0..=(h - 1) as f32).contains(&src_y) {
+                let x0 = src_x as usize;
+                let y0 = src_y as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let y1 = (y0 + 1).min(h - 1);
                 let fx = src_x - x0 as f32;
                 let fy = src_y - y0 as f32;
 
@@ -307,6 +312,9 @@ pub fn elastic_transform(
     seed: u64,
 ) -> Result<Tensor, ImgProcError> {
     let (h, w, c) = hwc_shape(image)?;
+    if alpha == 0.0 {
+        return Ok(image.clone());
+    }
     let mut rng = Rng::new(seed);
 
     // Generate random displacement fields [-1, 1]
@@ -339,27 +347,19 @@ pub fn elastic_transform(
         }
     }
 
-    // Scale by alpha
-    for v in dx.iter_mut() {
-        *v *= alpha;
-    }
-    for v in dy.iter_mut() {
-        *v *= alpha;
-    }
-
     // Remap with bilinear interpolation
     let data = image.data();
     let mut out = vec![0.0f32; h * w * c];
     for y in 0..h {
         for x in 0..w {
-            let src_x = x as f32 + dx[y * w + x];
-            let src_y = y as f32 + dy[y * w + x];
+            let src_x = x as f32 + dx[y * w + x] * alpha;
+            let src_y = y as f32 + dy[y * w + x] * alpha;
 
-            if src_x >= 0.0 && src_x < (w - 1) as f32 && src_y >= 0.0 && src_y < (h - 1) as f32 {
-                let x0 = src_x.floor() as usize;
-                let y0 = src_y.floor() as usize;
-                let x1 = x0 + 1;
-                let y1 = y0 + 1;
+            if (0.0..=(w - 1) as f32).contains(&src_x) && (0.0..=(h - 1) as f32).contains(&src_y) {
+                let x0 = src_x as usize;
+                let y0 = src_y as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let y1 = (y0 + 1).min(h - 1);
                 let fx = src_x - x0 as f32;
                 let fy = src_y - y0 as f32;
                 for ch in 0..c {
@@ -387,6 +387,23 @@ mod tests {
             .map(|i| (i as f32) / (h * w * 3) as f32)
             .collect();
         Tensor::from_vec(vec![h, w, 3], data).unwrap()
+    }
+
+    #[test]
+    fn identity_transforms_preserve_image_edges() -> Result<(), ImgProcError> {
+        for (h, w) in [(1, 1), (1, 4), (3, 1), (3, 4)] {
+            let input = test_image(h, w);
+            assert_eq!(random_rotation(&input, 0.0, 12)?.data(), input.data());
+            assert_eq!(
+                elastic_transform(&input, 0.0, 1.0, 12)?.data(),
+                input.data()
+            );
+        }
+        // A 2 by 2 image has its rotation pivot on the last row and column.
+        let input = test_image(2, 2);
+        let rotated = random_rotation(&input, 30.0, 12)?;
+        assert_eq!(&rotated.data()[9..], &input.data()[9..]);
+        Ok(())
     }
 
     #[test]
