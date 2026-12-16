@@ -410,6 +410,24 @@ pub(super) fn exec_qlinear_matmul(node: &OnnxNode, env: &mut TensorEnv) -> Resul
     let y_scale = get_tensor(env, &node.name, &node.inputs[6])?.data()[0];
     let y_zp = get_tensor(env, &node.name, &node.inputs[7])?.data()[0];
 
+    let composite = (a_scale * b_scale) / y_scale;
+    // Apply the composite multiplier before rounding. Replacing it by
+    // division by its reciprocal can change which side of a tie we get.
+    let requantize = |values: &mut [f32]| {
+        let mut scaled = [0.0; 256];
+        for chunk in values.chunks_mut(scaled.len()) {
+            for (dst, src) in scaled.iter_mut().zip(chunk.iter()) {
+                *dst = *src * composite;
+            }
+            yscv_kernels::quantize_linear_f32_to_f32_i8_dispatch(
+                &scaled[..chunk.len()],
+                1.0,
+                y_zp,
+                chunk,
+            );
+        }
+    };
+
     // Symmetric fast path: both zero-points are 0, inputs are clean i8.
     // Pure dot-product via the SIMD kernel; final requantize folds the
     // composite scale `(a_scale * b_scale) / y_scale` and the output
@@ -443,11 +461,8 @@ pub(super) fn exec_qlinear_matmul(node: &OnnxNode, env: &mut TensorEnv) -> Resul
             let b_i8: Vec<i8> = b.data().iter().map(|&v| v as i8).collect();
             yscv_kernels::int8_matmul_dispatch(&a_i8, &b_i8, m, k, n, &mut acc);
         }
-        let composite = (a_scale * b_scale) / y_scale;
-        let quant: Vec<f32> = acc
-            .iter()
-            .map(|&v| ((v as f32) * composite + y_zp).round().clamp(-128.0, 127.0))
-            .collect();
+        let mut quant: Vec<f32> = acc.iter().map(|&v| v as f32).collect();
+        requantize(&mut quant);
         let out = Tensor::from_vec(vec![m, n], quant)?;
         env.insert(node.outputs[0].clone(), out);
         crate::runner::note_qlinear_matmul_fast();
@@ -455,12 +470,20 @@ pub(super) fn exec_qlinear_matmul(node: &OnnxNode, env: &mut TensorEnv) -> Resul
     }
 
     crate::runner::note_qlinear_matmul_fallback();
-    let deq_a: Vec<f32> = a.data().iter().map(|&v| (v - a_zp) * a_scale).collect();
-    let deq_b: Vec<f32> = b.data().iter().map(|&v| (v - b_zp) * b_scale).collect();
-
-    let deq_a_t = Tensor::from_vec(a.shape().to_vec(), deq_a)?;
-    let deq_b_t = Tensor::from_vec(b.shape().to_vec(), deq_b)?;
-
+    // Scale the completed dot product once. Scaling individual terms
+    // before accumulation can put the result on the other side of a tie.
+    let center = |t: &Tensor, zp: f32| {
+        if zp == 0.0 {
+            Ok(t.clone())
+        } else {
+            Tensor::from_vec(
+                t.shape().to_vec(),
+                t.data().iter().map(|v| v - zp).collect(),
+            )
+        }
+    };
+    let centered_a = center(a, a_zp)?;
+    let centered_b = center(b, b_zp)?;
     let float_node = OnnxNode {
         name: node.name.clone(),
         op_type: "MatMul".into(),
@@ -468,10 +491,10 @@ pub(super) fn exec_qlinear_matmul(node: &OnnxNode, env: &mut TensorEnv) -> Resul
         outputs: vec!["__qmm_out".into()],
         attributes: FxHashMap::default(),
     };
-    env.insert("__qa".into(), deq_a_t);
-    env.insert("__qb_mat".into(), deq_b_t);
+    env.insert("__qa".into(), centered_a);
+    env.insert("__qb_mat".into(), centered_b);
     exec_matmul(&float_node, env)?;
-    let float_out = env
+    let mut out = env
         .remove("__qmm_out")
         .ok_or_else(|| OnnxError::MissingInput {
             node: node.name.clone(),
@@ -480,12 +503,7 @@ pub(super) fn exec_qlinear_matmul(node: &OnnxNode, env: &mut TensorEnv) -> Resul
     env.remove("__qa");
     env.remove("__qb_mat");
 
-    let quant: Vec<f32> = float_out
-        .data()
-        .iter()
-        .map(|&v| (v / y_scale + y_zp).round().clamp(-128.0, 127.0))
-        .collect();
-    let out = Tensor::from_vec(float_out.shape().to_vec(), quant)?;
+    requantize(out.data_mut());
     env.insert(node.outputs[0].clone(), out);
     Ok(())
 }

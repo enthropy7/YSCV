@@ -122,6 +122,72 @@ fn build_qlinear_matmul_model(
 }
 
 #[test]
+fn qlinear_matmul_rounds_to_even_before_output_zero_point() -> Result<(), crate::OnnxError> {
+    let _guard = lock_shared_state();
+    // Cross the requantization tile boundary and include a scalar tail.
+    let values = [-5., -3., -1., 1., 3., 5., -128., 121.];
+    let expected = [1., 1., 3., 3., 5., 5., -61., 63.];
+    for (dims, zp) in [(vec![263, 1], 0.), (vec![263, 1], 6.), (vec![2, 4, 1], 0.)] {
+        let count = dims.iter().product::<i64>() as usize;
+        let bytes = build_qlinear_matmul_model(
+            values
+                .into_iter()
+                .cycle()
+                .take(count)
+                .map(|x| x + zp)
+                .collect(),
+            dims,
+            0.5,
+            zp,
+            vec![1.],
+            vec![1, 1],
+            1.,
+            0.,
+            1.,
+            3.,
+        );
+        let model = OnnxLoader::from_bytes(&bytes)
+            .optimization_level(OptimizationLevel::Disabled)
+            .build()?;
+        let out = run_onnx_model(&model, FxHashMap::default())?;
+        assert!(
+            out["y"]
+                .data()
+                .iter()
+                .copied()
+                .eq(expected.into_iter().cycle().take(count))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn qlinear_matmul_scales_the_completed_dot_product() -> Result<(), crate::OnnxError> {
+    let _guard = lock_shared_state();
+    // -1380 * (0.1f32 * 0.1f32 / 0.4f32) is just below -34.5.
+    // Scaling both operands before summing moves it above -34.5.
+    let bytes = build_qlinear_matmul_model(
+        vec![69., -69., -69., 69.],
+        vec![1, 2, 1, 2],
+        0.1,
+        0.,
+        vec![-101., -81., -101., -81.],
+        vec![1, 2, 2, 1],
+        0.1,
+        0.,
+        0.4,
+        0.,
+    );
+    let model = OnnxLoader::from_bytes(&bytes)
+        .optimization_level(OptimizationLevel::Disabled)
+        .build()?;
+    let out = run_onnx_model(&model, FxHashMap::default())?;
+    assert_eq!(out["y"].shape(), &[1, 2, 1, 1]);
+    assert_eq!(out["y"].data(), &[-35., 35.]);
+    Ok(())
+}
+
+#[test]
 fn qlinear_matching_dq_relu_q_runs_in_quant_domain() {
     let _guard = lock_shared_state();
     let inits = vec![
@@ -226,7 +292,9 @@ fn qlinear_matmul_symmetric_fast_path_with_nontrivial_scales() {
             for kk in 0..8 {
                 acc += a_int[i * 8 + kk] * b_int[kk * 4 + j];
             }
-            expected[i * 4 + j] = ((acc as f32) * composite).round().clamp(-128.0, 127.0);
+            expected[i * 4 + j] = ((acc as f32) * composite)
+                .round_ties_even()
+                .clamp(-128.0, 127.0);
         }
     }
     for (g, e) in out.iter().zip(expected.iter()) {

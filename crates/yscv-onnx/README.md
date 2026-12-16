@@ -54,6 +54,9 @@ A value of `0` requests automatic selection based on CPU topology.
 
 ## Capabilities
 
+- CPU `QLinearMatMul` with signed INT8 and scalar scales applies
+  `(a_scale * b_scale) / y_scale` once per completed dot product.
+  Halfway values round to even before adding the output zero point.
 - On CPU, `DequantizeLinear` preserves the internal NHWC layout of activations.
   For per-channel scales, specify the axis in ONNX order (axis 1 for NCHW).
 - **ONNX rounding**. `Round` rounds halfway values to the nearest even integer.

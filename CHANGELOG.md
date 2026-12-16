@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix signed INT8 `QLinearMatMul` rounding on CPU. Batched and asymmetric
+  inputs now use the same final scale and ties-to-even rule as the 2D
+  path, including when the output zero point is odd.
 - Preserve internal NHWC layout and map per-channel axes in CPU
   `DequantizeLinear`. A following convolution could interpret the image
   width as the channel count and panic on externally quantized ONNX models.
