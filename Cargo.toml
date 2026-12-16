@@ -24,7 +24,7 @@ exclude = [
 edition = "2024"
 # YSCV Community licensing update by @enthropy7, 2026-12-16.
 license-file = "LICENSE"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["yscv contributors"]
 rust-version = "1.94"
 description = "Rust ONNX inference, tensor kernels, image processing, video I/O and object detection"

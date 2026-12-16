@@ -1,12 +1,14 @@
 # yscv-video-mpp
 
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
 Hardware H.264 encoding for Rockchip boards running 64-bit Linux. The
 encoder accepts NV12 frames backed by DMA-BUF file descriptors and returns
 encoded bytes. The crate is independent of `yscv` and `yscv-video`.
 
 ```toml
 [dependencies]
-yscv-video-mpp = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["mpp"] }
+yscv-video-mpp = { version = "0.3", features = ["mpp"] }
 ```
 
 The `mpp` feature enables `MppEncoderConfig` and `MppH264Encoder`.

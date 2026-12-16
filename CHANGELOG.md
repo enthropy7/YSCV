@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-16
+
+### Added
+
 - **H.264 High 10 software decoding.** Decode progressive 4:2:0 I/P/B
   pictures with flat scaling, CABAC or CAVLC, multiple slices and 10-bit
   deblocking. Return RGB8 and RGB16.
@@ -645,7 +649,7 @@ Highlights:
   cross-BLAS variance between Accelerate (macOS) and OpenBLAS
   (Linux / Windows) on 3-element dot products.
 
-## [Unreleased]
+## Historical development notes
 
 ### Pipeline framework — RKNN matmul dispatcher
 

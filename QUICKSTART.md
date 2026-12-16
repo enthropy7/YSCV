@@ -1,8 +1,10 @@
 # Quickstart
 
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
 ## Run an example
 
-From a checkout of `main`, run the ONNX example in the crate documentation.
+From a checkout of `v0.3.0`, run the ONNX example in the crate documentation.
 It creates a ReLU model in memory, loads it and checks that `[-2, 0, 3]`
 becomes `[0, 0, 3]`.
 
@@ -33,12 +35,12 @@ If a model fails with mismatched tensor layouts, see
 
 ## Choose dependencies
 
-The `main` branch contains breaking changes since the `0.2.0` release.
-Use the same Git source for the YSCV dependencies in your project.
+Use the same minor version for all YSCV dependencies. To upgrade an
+existing project, see the [migration guide](docs/api-stability.md#migrating-from-020).
 
 ```toml
 [dependencies]
-yscv = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
+yscv = "0.3"
 ```
 
 [Load a model and run inference](crates/yscv/README.md) with

@@ -1,12 +1,14 @@
 # MPSGraph on Apple Silicon
 
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
 Use `metal-backend` on macOS to compile an ONNX executable into a reusable
 MPSGraph plan. The CPU runner is a useful reference for the same inputs.
 
 ```toml
 [dependencies]
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["metal-backend"] }
-yscv-tensor = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
+yscv-onnx = { version = "0.3", features = ["metal-backend"] }
+yscv-tensor = "0.3"
 ```
 
 ## Synchronous inference

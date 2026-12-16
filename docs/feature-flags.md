@@ -1,5 +1,7 @@
 # Feature flags — what they do and how to set them up
 
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
 Set features on the crate that provides the functionality. The `yscv`
 facade has no feature flags. Use the same source for all YSCV dependencies
 so Cargo can combine their features.
@@ -28,8 +30,8 @@ In your `Cargo.toml`:
 
 ```toml
 [dependencies]
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["native-camera", "vaapi"] }
+yscv-onnx = { version = "0.3", features = ["gpu"] }
+yscv-video = { version = "0.3", features = ["native-camera", "vaapi"] }
 ```
 
 On the command line:
@@ -201,7 +203,7 @@ access for the selected camera. macOS applications may need a camera
 usage description, and Windows applications need camera permission.
 
 ```toml
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["native-camera"] }
+yscv-video = { version = "0.3", features = ["native-camera"] }
 ```
 
 `CameraConfig::default()` selects device 0 at 640 × 480 and 30 frames
@@ -241,7 +243,7 @@ Unsupported frames return a decoding error.
 For example, to request VA-API on Linux, use the following dependency.
 
 ```toml
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["vaapi"] }
+yscv-video = { version = "0.3", features = ["vaapi"] }
 ```
 
 System deps per platform:
@@ -295,7 +297,7 @@ sudo usermod -aG video $USER
 ```
 
 ```toml
-yscv-video = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["drm"] }
+yscv-video = { version = "0.3", features = ["drm"] }
 ```
 
 ### `mpp` — Rockchip H.264 encoding
@@ -305,7 +307,7 @@ for NV12 DMA-BUF input on 64-bit Linux. `librockchip_mpp.so` is loaded
 at runtime. The feature is off by default and independent of `yscv-video`.
 
 ```toml
-yscv-video-mpp = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["mpp"] }
+yscv-video-mpp = { version = "0.3", features = ["mpp"] }
 ```
 
 ### `profile` — per-op ONNX profiling
@@ -316,7 +318,7 @@ in the default build. It takes an executable and an owned map of input
 names to tensors.
 
 ```toml
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["profile"] }
+yscv-onnx = { version = "0.3", features = ["profile"] }
 ```
 
 ```rust

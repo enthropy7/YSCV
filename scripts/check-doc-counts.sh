@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 
 # ── Expected counts ──────────────────────────────────────────────────
 EXPECTED_CRATES=10
-EXPECTED_VERSION="0.2.0"
+EXPECTED_VERSION="0.3.0"
 EXPECTED_ONNX_OPS=122                # several ops folded into fused kernels post-arc
 EXPECTED_TENSOR_METHODS=159          # ops.rs + tensor.rs + linalg.rs
 EXPECTED_IMGPROC_FNS=183             # +trace_pixel_polygons (pixel-edge polygons with holes from a mask)

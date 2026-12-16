@@ -11,10 +11,10 @@ categories.workspace = true
 keywords.workspace = true
 
 [dependencies]
-yscv-cpu = { version = "0.2", path = "../yscv-cpu" }
-yscv-tensor = { version = "0.2", path = "../yscv-tensor" }
-yscv-kernels = { version = "0.2", path = "../yscv-kernels" }
-yscv-onnx = { version = "0.2", path = "../yscv-onnx" }
+yscv-cpu = { version = "0.3", path = "../yscv-cpu" }
+yscv-tensor = { version = "0.3", path = "../yscv-tensor" }
+yscv-kernels = { version = "0.3", path = "../yscv-kernels" }
+yscv-onnx = { version = "0.3", path = "../yscv-onnx" }
 
 [package.metadata.docs.rs]
 all-features = true

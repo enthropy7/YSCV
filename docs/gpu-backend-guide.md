@@ -1,5 +1,7 @@
 # GPU inference with wgpu
 
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
 Enable `gpu` on `yscv-onnx`. Use the same source for `yscv-kernels` and
 `yscv-tensor`. The backend requests a high-performance adapter from wgpu.
 A successful compilation does not establish that the target host has a
@@ -7,9 +9,9 @@ working adapter or driver.
 
 ```toml
 [dependencies]
-yscv-onnx = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
-yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["gpu"] }
-yscv-tensor = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
+yscv-onnx = { version = "0.3", features = ["gpu"] }
+yscv-kernels = { version = "0.3", features = ["gpu"] }
+yscv-tensor = "0.3"
 ```
 
 ## One inference

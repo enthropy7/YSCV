@@ -1,6 +1,8 @@
 # Getting started with YSCV
 
-This tutorial uses the unreleased API on `main`. You need Rust 1.94 or later.
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
+This tutorial uses YSCV 0.3. You need Rust 1.94 or later.
 
 ## Step 1 — Create a project
 
@@ -14,8 +16,8 @@ inference types. Import image functions from `yscv_imgproc`.
 
 ```toml
 [dependencies]
-yscv = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
-yscv-imgproc = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
+yscv = "0.3"
+yscv-imgproc = "0.3"
 ```
 
 ## Step 2 — Process an image

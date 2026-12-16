@@ -22,7 +22,7 @@ A version bump or repackaging cannot revoke earlier grants. Check
 
 ## Migrating from 0.2.0
 
-| Previous import or task | On `main` |
+| Previous import or task | In 0.3.0 |
 |---|---|
 | `yscv::prelude` | CPU, tensor and ONNX types including `OnnxRunner` |
 | `yscv::imgproc`, `imread`, `imwrite` | Depend on `yscv-imgproc` and import from `yscv_imgproc` |
@@ -32,11 +32,11 @@ A version bump or repackaging cannot revoke earlier grants. Check
 | Inspect or export a graph | Use `decode()?` and build the executable after any edits |
 | CLI detection | [YOLO example](../examples/src/yolo_detect.rs) |
 
-For a complete removal list, see the [changelog](../CHANGELOG.md#unreleased).
+For a complete removal list, see the [changelog](../CHANGELOG.md#030--2026-12-16).
 If your application needs the removed training, tracking or evaluation APIs,
 keep its existing dependency versions until you have a replacement.
-Use the same Git revision for all related YSCV crates to avoid mixing types
-from incompatible dependency sources.
+Use the same minor version and dependency source for all YSCV crates
+to avoid mixing incompatible types.
 
 ## Stability tiers
 

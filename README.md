@@ -13,9 +13,8 @@ x86 devices. It also provides separate libraries for image processing,
 video I/O and object detection. The CPU inference path runs without a
 Python interpreter or an ONNX Runtime installation.
 
-**Development branch.** The API on `main` has changed since `0.2.0`.
-Existing applications can stay on the published release. For the new
-imports, see [migration notes](docs/api-stability.md#migrating-from-020).
+**Upgrading to 0.3.0?** The inference API and crate layout have changed.
+See the [migration guide](docs/api-stability.md#migrating-from-020).
 
 [Quickstart](QUICKSTART.md) · [Examples](examples/README.md) ·
 [Documentation](docs/README.md) · [Troubleshooting](docs/troubleshooting.md)
@@ -38,7 +37,7 @@ ONNX export and follow the [model checks](QUICKSTART.md#run-an-example).
 
 ```toml
 [dependencies]
-yscv = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
+yscv = "0.3"
 ```
 
 Build the model once and reuse the runner. Replace the input name and

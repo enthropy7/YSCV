@@ -1,8 +1,9 @@
 # YSCV capability matrix
 
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
 Use this page to choose a crate and identify what to test on the target
-device. The links describe the development branch. For changes since the
-published release, see [migration notes](api-stability.md#migrating-from-020).
+device. For changes in 0.3.0, see the [migration notes](api-stability.md#migrating-from-020).
 
 ## Inference and numerical operations
 

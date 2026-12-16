@@ -1,6 +1,8 @@
 # YSCV Cookbook
 
-Run Cargo commands from a checkout of `main`. Rust fragments without a
+<!-- Updated for YSCV 0.3.0 by @enthropy7, 2026-12-16. -->
+
+Run Cargo commands from a checkout of `v0.3.0`. Rust fragments without a
 `main` function assume the imports and values described in their section.
 
 ## Table of Contents
@@ -25,13 +27,13 @@ Run Cargo commands from a checkout of `main`. Rust fragments without a
 
 ## Installation
 
-Use the crates imported by each example. For a checkout of `main`,
+Use the crates imported by each example. For installation details,
 see [Getting started](getting-started.md) and the [feature guide](feature-flags.md).
 For example, the image recipe needs only this dependency.
 
 ```toml
 [dependencies]
-yscv-imgproc = { git = "https://github.com/enthropy7/YSCV", branch = "main" }
+yscv-imgproc = "0.3"
 ```
 
 ---
@@ -549,7 +551,7 @@ PNG files need decoding and resizing before this step.
 
 ```toml
 [dependencies]
-yscv-kernels = { git = "https://github.com/enthropy7/YSCV", branch = "main", features = ["rknn"] }
+yscv-kernels = { version = "0.3", features = ["rknn"] }
 ```
 
 ```rust
