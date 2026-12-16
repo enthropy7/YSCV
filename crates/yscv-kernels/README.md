@@ -13,6 +13,13 @@ shapes, element counts and downloaded values exclude the padding. If you
 construct a `GpuBuffer` from raw parts for these operations, provide the
 same capacity and pass the logical element count to the constructor.
 
+The regular wgpu convolution path keeps pointwise products in float32.
+On adapters with shader-f16, the default mixed spatial kernels can store
+weights in float16. Activations and accumulators stay in float32.
+Explicit float16 I/O kernels also widen products before summation and
+round the output to float16. Host conversion preserves representable
+subnormals and rounds halfway values to the nearest even significand.
+
 ## Backends
 
 | Backend | Platform | How |

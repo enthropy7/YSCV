@@ -147,3 +147,34 @@ fn gpu_device_vector_tails() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+// @enthropy7, 2026-12-16. The unit term is lost if the dot product
+// rounds to half precision after adding it to 2048.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a wgpu device with shader-f16"]
+fn gpu_mixed_precision_accumulates_in_f32() -> Result<(), Box<dyn std::error::Error>> {
+    let gpu = crate::GpuBackend::new()?;
+    if !gpu.has_f16_io() {
+        return Ok(());
+    }
+    let input = gpu.upload(&Tensor::from_vec(
+        vec![1, 1, 3, 1],
+        vec![2048., 1., -2048.],
+    )?);
+    let half_input = gpu.convert_f32_to_f16_on_device(&input)?;
+    for oc in [5, 65] {
+        let kernel = gpu.upload(&Tensor::from_vec(vec![1, 3, 1, oc], vec![1.; 3 * oc])?);
+        let bias = gpu.upload(&Tensor::from_vec(vec![oc], vec![0.25; oc])?);
+        let out = gpu.im2col_conv_on_device(&input, &kernel, &bias, 1, 1, [0; 4], 0);
+        assert_eq!(gpu.download(&out)?.data(), vec![1.25; oc]);
+        let half_kernel = gpu.convert_f32_to_f16_on_device(&kernel)?;
+        let out =
+            gpu.im2col_conv_f16_on_device(&half_input, &half_kernel, &bias, 1, 1, [0; 4], 0)?;
+        assert_eq!(
+            gpu.read_buf_f16(out.raw_buffer(), out.len())?,
+            vec![1.25; oc]
+        );
+    }
+    Ok(())
+}

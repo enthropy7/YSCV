@@ -9,7 +9,7 @@ use crate::{
 };
 
 use super::buffer::{BufferPool, GpuBuffer};
-use super::helpers::{div_ceil, f16_bits_to_f32, f32_to_f16_bits, same_shape_data};
+use super::helpers::{div_ceil, pack_half, same_shape_data, unpack_half};
 use super::recorded::RecordedOp;
 use super::shaders::*;
 
@@ -647,10 +647,7 @@ impl GpuBackend {
 
     /// Create an f16 storage buffer from f32 data (converts CPU-side).
     pub fn storage_buf_f16(&self, data: &[f32]) -> wgpu::Buffer {
-        let capacity = data.len().next_multiple_of(4);
-        let mut f16_data = Vec::with_capacity(capacity);
-        f16_data.extend(data.iter().copied().map(f32_to_f16_bits));
-        f16_data.resize(capacity, 0);
+        let f16_data = pack_half(data, data.len().next_multiple_of(4));
         let bytes: &[u8] = bytemuck::cast_slice(&f16_data);
         let size_bytes = bytes.len() as u64;
         if let Some(buf) = self.pool.take_storage(size_bytes) {
@@ -670,10 +667,7 @@ impl GpuBackend {
     /// Write f32 data into an f16 GPU buffer (converts CPU-side).
     pub fn write_buffer_f16(&self, buffer: &wgpu::Buffer, data: &[f32]) {
         // Transfers use four-byte units even when the last half is unpaired.
-        let len = data.len().next_multiple_of(2);
-        let mut f16_data = Vec::with_capacity(len);
-        f16_data.extend(data.iter().copied().map(f32_to_f16_bits));
-        f16_data.resize(len, 0);
+        let f16_data = pack_half(data, data.len().next_multiple_of(2));
         self.queue
             .write_buffer(buffer, 0, bytemuck::cast_slice(&f16_data));
     }
@@ -715,10 +709,7 @@ impl GpuBackend {
 
         let mapped = slice.get_mapped_range();
         let u16_data: &[u16] = bytemuck::cast_slice(&mapped);
-        let result: Vec<f32> = u16_data[..len]
-            .iter()
-            .map(|&bits| f16_bits_to_f32(bits))
-            .collect();
+        let result = unpack_half(&u16_data[..len]);
         drop(mapped);
         staging.unmap();
         Ok(result)
@@ -2309,7 +2300,9 @@ impl GpuBackend {
 
         // Select optimal tile size: BN=32 variant for small N, BN=64 otherwise.
         let use_n32 = oc <= 48;
-        let force_f32 = std::env::var("FORCE_F32_CONV").is_ok();
+        // @enthropy7, 2026-12-16. Keep pointwise channel mixing in f32.
+        // Spatial kernels stage half weights but preserve the input precision.
+        let force_f32 = (kh == 1 && kw == 1) || std::env::var("FORCE_F32_CONV").is_ok();
         let use_v2 = std::env::var("USE_V2_CONV").is_ok();
         let (pipeline, bn, bm) = if force_f32 {
             (&self.pipelines.conv_gemm, 64u32, 64u32)

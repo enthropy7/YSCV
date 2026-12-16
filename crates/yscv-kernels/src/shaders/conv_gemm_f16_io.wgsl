@@ -1,6 +1,8 @@
-// Fused conv2d with FULL f16 I/O + compute: implicit im2col + tiled GEMM + bias + activation.
-// Input/Weight/Output are f16 storage buffers. Bias is f32. All shared memory AND accumulation in f16.
+// Fused conv2d with f16 I/O: implicit im2col + tiled GEMM + bias + activation.
+// Input/Weight/Output are f16 storage buffers. Bias is f32.
 // Halves global memory bandwidth vs f32 I/O variant.
+// @enthropy7, 2026-12-16: store tiles in f16 and accumulate in f32.
+// Rounding each partial sum to f16 loses small terms in long reductions.
 enable f16;
 
 struct Params {
@@ -37,10 +39,10 @@ fn main(
     let row0 = wid.y * BM;
     let col0 = wid.x * BN;
 
-    var acc0 = vec4<f16>(0.0h);
-    var acc1 = vec4<f16>(0.0h);
-    var acc2 = vec4<f16>(0.0h);
-    var acc3 = vec4<f16>(0.0h);
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
 
     let tiles = (p.k + BK - 1u) / BK;
     for (var t = 0u; t < tiles; t++) {
@@ -104,7 +106,7 @@ fn main(
 
         workgroupBarrier();
 
-        // GEMM inner loop — FULL f16 FMA, 2x unrolled.
+        // GEMM inner loop — f32 FMA, 2x unrolled.
         let b_base = tx * TN;
         let a_base0 = (ty * TM + 0u) * SA_STRIDE;
         let a_base1 = (ty * TM + 1u) * SA_STRIDE;
@@ -117,10 +119,10 @@ fn main(
                 sb[kk * SB_STRIDE + b_base + 2u],
                 sb[kk * SB_STRIDE + b_base + 3u],
             );
-            acc0 = fma(vec4<f16>(sa[a_base0 + kk]), bv, acc0);
-            acc1 = fma(vec4<f16>(sa[a_base1 + kk]), bv, acc1);
-            acc2 = fma(vec4<f16>(sa[a_base2 + kk]), bv, acc2);
-            acc3 = fma(vec4<f16>(sa[a_base3 + kk]), bv, acc3);
+            acc0 = fma(vec4<f32>(f32(sa[a_base0 + kk])), vec4<f32>(bv), acc0);
+            acc1 = fma(vec4<f32>(f32(sa[a_base1 + kk])), vec4<f32>(bv), acc1);
+            acc2 = fma(vec4<f32>(f32(sa[a_base2 + kk])), vec4<f32>(bv), acc2);
+            acc3 = fma(vec4<f32>(f32(sa[a_base3 + kk])), vec4<f32>(bv), acc3);
             let kk1 = kk + 1u;
             bv = vec4<f16>(
                 sb[kk1 * SB_STRIDE + b_base],
@@ -128,23 +130,22 @@ fn main(
                 sb[kk1 * SB_STRIDE + b_base + 2u],
                 sb[kk1 * SB_STRIDE + b_base + 3u],
             );
-            acc0 = fma(vec4<f16>(sa[a_base0 + kk1]), bv, acc0);
-            acc1 = fma(vec4<f16>(sa[a_base1 + kk1]), bv, acc1);
-            acc2 = fma(vec4<f16>(sa[a_base2 + kk1]), bv, acc2);
-            acc3 = fma(vec4<f16>(sa[a_base3 + kk1]), bv, acc3);
+            acc0 = fma(vec4<f32>(f32(sa[a_base0 + kk1])), vec4<f32>(bv), acc0);
+            acc1 = fma(vec4<f32>(f32(sa[a_base1 + kk1])), vec4<f32>(bv), acc1);
+            acc2 = fma(vec4<f32>(f32(sa[a_base2 + kk1])), vec4<f32>(bv), acc2);
+            acc3 = fma(vec4<f32>(f32(sa[a_base3 + kk1])), vec4<f32>(bv), acc3);
         }
 
         workgroupBarrier();
     }
 
-    // Write results: f16 accumulator + f32 bias → f32 activation → f16 output.
     let c = col0 + tx * TN;
     if (c + 3u < p.n_out) {
         let bv = vec4<f32>(bias[c], bias[c + 1u], bias[c + 2u], bias[c + 3u]);
-        var r0 = vec4<f32>(acc0) + bv;
-        var r1 = vec4<f32>(acc1) + bv;
-        var r2 = vec4<f32>(acc2) + bv;
-        var r3 = vec4<f32>(acc3) + bv;
+        var r0 = acc0 + bv;
+        var r1 = acc1 + bv;
+        var r2 = acc2 + bv;
+        var r3 = acc3 + bv;
         var results = array<vec4<f32>, 4>(r0, r1, r2, r3);
         for (var ri = 0u; ri < TM; ri++) {
             let r = row0 + ty * TM + ri;
@@ -165,18 +166,17 @@ fn main(
         for (var ri = 0u; ri < TM; ri++) {
             let r = row0 + ty * TM + ri;
             if (r >= p.m) { continue; }
-            var acc_r: vec4<f16>;
+            var acc_r: vec4<f32>;
             switch ri {
                 case 0u: { acc_r = acc0; }
                 case 1u: { acc_r = acc1; }
                 case 2u: { acc_r = acc2; }
                 default: { acc_r = acc3; }
             }
-            let acc_f32 = vec4<f32>(acc_r);
             for (var ci = 0u; ci < TN; ci++) {
                 let col = c + ci;
                 if (col < p.n_out) {
-                    var val = acc_f32[ci] + bias[col];
+                    var val = acc_r[ci] + bias[col];
                     if (p.act == 1u) { val = max(val, 0.0); }
                     else if (p.act == 2u) { val = val / (1.0 + exp(-val)); }
                     out[r * p.n_out + col] = f16(val);

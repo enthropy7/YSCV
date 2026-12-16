@@ -14,7 +14,7 @@ keywords.workspace = true
 [features]
 default = ["neon-v7"]
 blas = ["dep:cblas-sys"]
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu = ["dep:half", "dep:wgpu", "dep:pollster", "dep:bytemuck"]
 metal-backend = ["dep:metal", "dep:objc", "dep:block", "dep:foreign-types"]
 rknn = ["dep:libc", "dep:tempfile"]
 # 32-bit ARM NEON. Needs a nightly compiler: the intrinsics and the arm
@@ -23,6 +23,7 @@ rknn = ["dep:libc", "dep:tempfile"]
 neon-v7 = []
 
 [dependencies]
+half = { version = "2.7", optional = true }
 bytemuck = { version = "1", optional = true, features = ["derive"] }
 pollster = { version = "0.4", optional = true }
 rayon = "1.11"

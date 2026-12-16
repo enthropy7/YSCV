@@ -1,7 +1,8 @@
 // Optimized conv_gemm: same tile sizes as f16 variant, but uses bitwise ops
 // instead of div/mod (avoids naga_div/naga_mod zero-check wrappers) and
 // fully unrolls the inner compute loop (avoids naga loop-bound overhead).
-// f16 shared memory + accumulators for 2x FMA throughput on Apple Silicon.
+// @enthropy7, 2026-12-16: keep activations and sums in f32, stage weights in f16.
+// Rounding each partial sum to f16 loses small terms in long reductions.
 enable f16;
 
 struct Params {
@@ -28,11 +29,11 @@ const TM: u32 = 4u;
 const TN: u32 = 4u;
 const SA_STRIDE: u32 = 17u;
 const SB_STRIDE: u32 = 66u;
-var<workgroup> sa: array<f16, 1088>;
+var<workgroup> sa: array<f32, 1088>;
 var<workgroup> sb: array<f16, 1056>;
 
 // Helper: load one element from the A tile (general conv, im2col addressing).
-fn load_a(gr: u32, gk: u32) -> f16 {
+fn load_a(gr: u32, gk: u32) -> f32 {
     let ow_idx = gr % p.ow;
     let oh_idx = (gr / p.ow) % p.oh;
     let b = gr / (p.oh * p.ow);
@@ -42,9 +43,9 @@ fn load_a(gr: u32, gk: u32) -> f16 {
     let iy = i32(oh_idx * p.sh + ky_idx) - i32(p.pad_h);
     let ix = i32(ow_idx * p.sw + kx_idx) - i32(p.pad_w);
     if (iy >= 0 && u32(iy) < p.ih && ix >= 0 && u32(ix) < p.iw) {
-        return f16(inp[((b * p.ih + u32(iy)) * p.iw + u32(ix)) * p.ic + ci]);
+        return inp[((b * p.ih + u32(iy)) * p.iw + u32(ix)) * p.ic + ci];
     }
-    return 0.0h;
+    return 0.0f;
 }
 
 @compute @workgroup_size(16, 16)
@@ -58,13 +59,10 @@ fn main(
     let row0 = wid.y * BM;
     let col0 = wid.x * BN;
 
-    var acc0 = vec4<f16>(0.0h);
-    var acc1 = vec4<f16>(0.0h);
-    var acc2 = vec4<f16>(0.0h);
-    var acc3 = vec4<f16>(0.0h);
-
-    let is_1x1 = p.kh == 1u && p.kw == 1u && p.sh == 1u && p.sw == 1u
-                 && p.pad_h == 0u && p.pad_w == 0u;
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
 
     let tiles = (p.k + BK - 1u) >> BK_SHIFT;
     for (var t = 0u; t < tiles; t++) {
@@ -77,82 +75,42 @@ fn main(
         let a2 = tid + 512u;
         let a3 = tid + 768u;
 
-        if (is_1x1) {
-            // Unrolled loads for 1x1 conv (simple addressing)
-            {
-                let r = a0 >> BK_SHIFT;
-                let c = a0 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    f16(inp[gr * p.ic + gk]),
-                    gr < p.m && gk < p.k);
-            }
-            {
-                let r = a1 >> BK_SHIFT;
-                let c = a1 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    f16(inp[gr * p.ic + gk]),
-                    gr < p.m && gk < p.k);
-            }
-            {
-                let r = a2 >> BK_SHIFT;
-                let c = a2 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    f16(inp[gr * p.ic + gk]),
-                    gr < p.m && gk < p.k);
-            }
-            {
-                let r = a3 >> BK_SHIFT;
-                let c = a3 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    f16(inp[gr * p.ic + gk]),
-                    gr < p.m && gk < p.k);
-            }
-        } else {
-            // Unrolled loads for general conv (im2col addressing)
-            {
-                let r = a0 >> BK_SHIFT;
-                let c = a0 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    load_a(gr, gk),
-                    gr < p.m && gk < p.k);
-            }
-            {
-                let r = a1 >> BK_SHIFT;
-                let c = a1 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    load_a(gr, gk),
-                    gr < p.m && gk < p.k);
-            }
-            {
-                let r = a2 >> BK_SHIFT;
-                let c = a2 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    load_a(gr, gk),
-                    gr < p.m && gk < p.k);
-            }
-            {
-                let r = a3 >> BK_SHIFT;
-                let c = a3 & BK_MASK;
-                let gr = row0 + r;
-                let gk = k0 + c;
-                sa[r * SA_STRIDE + c] = select(0.0h,
-                    load_a(gr, gk),
-                    gr < p.m && gk < p.k);
-            }
+        // Unrolled loads for general conv (im2col addressing)
+        {
+            let r = a0 >> BK_SHIFT;
+            let c = a0 & BK_MASK;
+            let gr = row0 + r;
+            let gk = k0 + c;
+            sa[r * SA_STRIDE + c] = select(0.0f,
+                load_a(gr, gk),
+                gr < p.m && gk < p.k);
+        }
+        {
+            let r = a1 >> BK_SHIFT;
+            let c = a1 & BK_MASK;
+            let gr = row0 + r;
+            let gk = k0 + c;
+            sa[r * SA_STRIDE + c] = select(0.0f,
+                load_a(gr, gk),
+                gr < p.m && gk < p.k);
+        }
+        {
+            let r = a2 >> BK_SHIFT;
+            let c = a2 & BK_MASK;
+            let gr = row0 + r;
+            let gk = k0 + c;
+            sa[r * SA_STRIDE + c] = select(0.0f,
+                load_a(gr, gk),
+                gr < p.m && gk < p.k);
+        }
+        {
+            let r = a3 >> BK_SHIFT;
+            let c = a3 & BK_MASK;
+            let gr = row0 + r;
+            let gk = k0 + c;
+            sa[r * SA_STRIDE + c] = select(0.0f,
+                load_a(gr, gk),
+                gr < p.m && gk < p.k);
         }
 
         // Load B tile: 4 elements per thread (16*64 / 256 = 4).
@@ -205,127 +163,126 @@ fn main(
         // kk = 0
         var bv = vec4<f16>(sb[0u * SB_STRIDE + b_base], sb[0u * SB_STRIDE + b_base + 1u],
                            sb[0u * SB_STRIDE + b_base + 2u], sb[0u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 0u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 0u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 0u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 0u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 0u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 0u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 0u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 0u]), vec4<f32>(bv), acc3);
         // kk = 1
         bv = vec4<f16>(sb[1u * SB_STRIDE + b_base], sb[1u * SB_STRIDE + b_base + 1u],
                        sb[1u * SB_STRIDE + b_base + 2u], sb[1u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 1u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 1u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 1u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 1u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 1u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 1u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 1u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 1u]), vec4<f32>(bv), acc3);
         // kk = 2
         bv = vec4<f16>(sb[2u * SB_STRIDE + b_base], sb[2u * SB_STRIDE + b_base + 1u],
                        sb[2u * SB_STRIDE + b_base + 2u], sb[2u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 2u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 2u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 2u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 2u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 2u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 2u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 2u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 2u]), vec4<f32>(bv), acc3);
         // kk = 3
         bv = vec4<f16>(sb[3u * SB_STRIDE + b_base], sb[3u * SB_STRIDE + b_base + 1u],
                        sb[3u * SB_STRIDE + b_base + 2u], sb[3u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 3u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 3u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 3u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 3u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 3u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 3u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 3u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 3u]), vec4<f32>(bv), acc3);
         // kk = 4
         bv = vec4<f16>(sb[4u * SB_STRIDE + b_base], sb[4u * SB_STRIDE + b_base + 1u],
                        sb[4u * SB_STRIDE + b_base + 2u], sb[4u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 4u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 4u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 4u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 4u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 4u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 4u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 4u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 4u]), vec4<f32>(bv), acc3);
         // kk = 5
         bv = vec4<f16>(sb[5u * SB_STRIDE + b_base], sb[5u * SB_STRIDE + b_base + 1u],
                        sb[5u * SB_STRIDE + b_base + 2u], sb[5u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 5u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 5u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 5u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 5u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 5u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 5u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 5u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 5u]), vec4<f32>(bv), acc3);
         // kk = 6
         bv = vec4<f16>(sb[6u * SB_STRIDE + b_base], sb[6u * SB_STRIDE + b_base + 1u],
                        sb[6u * SB_STRIDE + b_base + 2u], sb[6u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 6u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 6u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 6u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 6u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 6u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 6u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 6u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 6u]), vec4<f32>(bv), acc3);
         // kk = 7
         bv = vec4<f16>(sb[7u * SB_STRIDE + b_base], sb[7u * SB_STRIDE + b_base + 1u],
                        sb[7u * SB_STRIDE + b_base + 2u], sb[7u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 7u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 7u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 7u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 7u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 7u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 7u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 7u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 7u]), vec4<f32>(bv), acc3);
         // kk = 8
         bv = vec4<f16>(sb[8u * SB_STRIDE + b_base], sb[8u * SB_STRIDE + b_base + 1u],
                        sb[8u * SB_STRIDE + b_base + 2u], sb[8u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 8u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 8u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 8u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 8u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 8u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 8u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 8u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 8u]), vec4<f32>(bv), acc3);
         // kk = 9
         bv = vec4<f16>(sb[9u * SB_STRIDE + b_base], sb[9u * SB_STRIDE + b_base + 1u],
                        sb[9u * SB_STRIDE + b_base + 2u], sb[9u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 9u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 9u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 9u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 9u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 9u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 9u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 9u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 9u]), vec4<f32>(bv), acc3);
         // kk = 10
         bv = vec4<f16>(sb[10u * SB_STRIDE + b_base], sb[10u * SB_STRIDE + b_base + 1u],
                        sb[10u * SB_STRIDE + b_base + 2u], sb[10u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 10u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 10u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 10u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 10u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 10u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 10u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 10u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 10u]), vec4<f32>(bv), acc3);
         // kk = 11
         bv = vec4<f16>(sb[11u * SB_STRIDE + b_base], sb[11u * SB_STRIDE + b_base + 1u],
                        sb[11u * SB_STRIDE + b_base + 2u], sb[11u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 11u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 11u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 11u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 11u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 11u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 11u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 11u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 11u]), vec4<f32>(bv), acc3);
         // kk = 12
         bv = vec4<f16>(sb[12u * SB_STRIDE + b_base], sb[12u * SB_STRIDE + b_base + 1u],
                        sb[12u * SB_STRIDE + b_base + 2u], sb[12u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 12u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 12u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 12u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 12u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 12u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 12u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 12u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 12u]), vec4<f32>(bv), acc3);
         // kk = 13
         bv = vec4<f16>(sb[13u * SB_STRIDE + b_base], sb[13u * SB_STRIDE + b_base + 1u],
                        sb[13u * SB_STRIDE + b_base + 2u], sb[13u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 13u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 13u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 13u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 13u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 13u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 13u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 13u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 13u]), vec4<f32>(bv), acc3);
         // kk = 14
         bv = vec4<f16>(sb[14u * SB_STRIDE + b_base], sb[14u * SB_STRIDE + b_base + 1u],
                        sb[14u * SB_STRIDE + b_base + 2u], sb[14u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 14u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 14u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 14u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 14u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 14u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 14u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 14u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 14u]), vec4<f32>(bv), acc3);
         // kk = 15
         bv = vec4<f16>(sb[15u * SB_STRIDE + b_base], sb[15u * SB_STRIDE + b_base + 1u],
                        sb[15u * SB_STRIDE + b_base + 2u], sb[15u * SB_STRIDE + b_base + 3u]);
-        acc0 = fma(vec4<f16>(sa[a0b + 15u]), bv, acc0);
-        acc1 = fma(vec4<f16>(sa[a1b + 15u]), bv, acc1);
-        acc2 = fma(vec4<f16>(sa[a2b + 15u]), bv, acc2);
-        acc3 = fma(vec4<f16>(sa[a3b + 15u]), bv, acc3);
+        acc0 = fma(vec4<f32>(sa[a0b + 15u]), vec4<f32>(bv), acc0);
+        acc1 = fma(vec4<f32>(sa[a1b + 15u]), vec4<f32>(bv), acc1);
+        acc2 = fma(vec4<f32>(sa[a2b + 15u]), vec4<f32>(bv), acc2);
+        acc3 = fma(vec4<f32>(sa[a3b + 15u]), vec4<f32>(bv), acc3);
 
         workgroupBarrier();
     }
 
-    // Write results: f16 → f32 + bias + activation.
     let c = col0 + tx * TN;
     if (c + 3u < p.n_out) {
         let bv2 = vec4<f32>(bias[c], bias[c + 1u], bias[c + 2u], bias[c + 3u]);
-        var r0 = vec4<f32>(acc0) + bv2;
-        var r1 = vec4<f32>(acc1) + bv2;
-        var r2 = vec4<f32>(acc2) + bv2;
-        var r3 = vec4<f32>(acc3) + bv2;
+        var r0 = acc0 + bv2;
+        var r1 = acc1 + bv2;
+        var r2 = acc2 + bv2;
+        var r3 = acc3 + bv2;
         for (var ri = 0u; ri < TM; ri++) {
             let r = row0 + ty * TM + ri;
             if (r >= p.m) { continue; }
@@ -351,18 +308,17 @@ fn main(
         for (var ri = 0u; ri < TM; ri++) {
             let r = row0 + ty * TM + ri;
             if (r >= p.m) { continue; }
-            var acc_r: vec4<f16>;
+            var acc_r: vec4<f32>;
             switch ri {
                 case 0u: { acc_r = acc0; }
                 case 1u: { acc_r = acc1; }
                 case 2u: { acc_r = acc2; }
                 default: { acc_r = acc3; }
             }
-            let acc_f32 = vec4<f32>(acc_r);
             for (var ci = 0u; ci < TN; ci++) {
                 let col = c + ci;
                 if (col < p.n_out) {
-                    var val = acc_f32[ci] + bias[col];
+                    var val = acc_r[ci] + bias[col];
                     if (p.act == 1u) { val = max(val, 0.0); }
                     else if (p.act == 2u) { val = val / (1.0 + exp(-val)); }
                     out[r * p.n_out + col] = val;

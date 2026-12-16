@@ -1,7 +1,8 @@
 // V2 conv_gemm: BM=128, BN=64, BK=32, TM=8, TN=4.
 // Larger M-tile + wider K-tile = 2x better compute intensity.
-// f16 shared memory + accumulators for 2x FMA throughput on Apple Silicon.
 // Input/Weight/Bias/Output remain f32 in global memory.
+// @enthropy7, 2026-12-16: store tiles in f16 and accumulate in f32.
+// Rounding each partial sum to f16 loses small terms in long reductions.
 enable f16;
 
 struct Params {
@@ -42,14 +43,14 @@ fn main(
     let col0 = wid.x * BN;
 
     // 8 row accumulators × 4 columns = 32 outputs per thread.
-    var acc0 = vec4<f16>(0.0h);
-    var acc1 = vec4<f16>(0.0h);
-    var acc2 = vec4<f16>(0.0h);
-    var acc3 = vec4<f16>(0.0h);
-    var acc4 = vec4<f16>(0.0h);
-    var acc5 = vec4<f16>(0.0h);
-    var acc6 = vec4<f16>(0.0h);
-    var acc7 = vec4<f16>(0.0h);
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    var acc4 = vec4<f32>(0.0);
+    var acc5 = vec4<f32>(0.0);
+    var acc6 = vec4<f32>(0.0);
+    var acc7 = vec4<f32>(0.0);
 
     let tiles = (p.k + BK - 1u) / BK;
     for (var t = 0u; t < tiles; t++) {
@@ -137,14 +138,14 @@ fn main(
                 sb[kk * SB_STRIDE + b_base + 2u],
                 sb[kk * SB_STRIDE + b_base + 3u],
             );
-            acc0 = fma(vec4<f16>(sa[a_base0 + kk]), bv, acc0);
-            acc1 = fma(vec4<f16>(sa[a_base1 + kk]), bv, acc1);
-            acc2 = fma(vec4<f16>(sa[a_base2 + kk]), bv, acc2);
-            acc3 = fma(vec4<f16>(sa[a_base3 + kk]), bv, acc3);
-            acc4 = fma(vec4<f16>(sa[a_base4 + kk]), bv, acc4);
-            acc5 = fma(vec4<f16>(sa[a_base5 + kk]), bv, acc5);
-            acc6 = fma(vec4<f16>(sa[a_base6 + kk]), bv, acc6);
-            acc7 = fma(vec4<f16>(sa[a_base7 + kk]), bv, acc7);
+            acc0 = fma(vec4<f32>(f32(sa[a_base0 + kk])), vec4<f32>(bv), acc0);
+            acc1 = fma(vec4<f32>(f32(sa[a_base1 + kk])), vec4<f32>(bv), acc1);
+            acc2 = fma(vec4<f32>(f32(sa[a_base2 + kk])), vec4<f32>(bv), acc2);
+            acc3 = fma(vec4<f32>(f32(sa[a_base3 + kk])), vec4<f32>(bv), acc3);
+            acc4 = fma(vec4<f32>(f32(sa[a_base4 + kk])), vec4<f32>(bv), acc4);
+            acc5 = fma(vec4<f32>(f32(sa[a_base5 + kk])), vec4<f32>(bv), acc5);
+            acc6 = fma(vec4<f32>(f32(sa[a_base6 + kk])), vec4<f32>(bv), acc6);
+            acc7 = fma(vec4<f32>(f32(sa[a_base7 + kk])), vec4<f32>(bv), acc7);
 
             // kk+1
             let kk1 = kk + 1u;
@@ -154,14 +155,14 @@ fn main(
                 sb[kk1 * SB_STRIDE + b_base + 2u],
                 sb[kk1 * SB_STRIDE + b_base + 3u],
             );
-            acc0 = fma(vec4<f16>(sa[a_base0 + kk1]), bv, acc0);
-            acc1 = fma(vec4<f16>(sa[a_base1 + kk1]), bv, acc1);
-            acc2 = fma(vec4<f16>(sa[a_base2 + kk1]), bv, acc2);
-            acc3 = fma(vec4<f16>(sa[a_base3 + kk1]), bv, acc3);
-            acc4 = fma(vec4<f16>(sa[a_base4 + kk1]), bv, acc4);
-            acc5 = fma(vec4<f16>(sa[a_base5 + kk1]), bv, acc5);
-            acc6 = fma(vec4<f16>(sa[a_base6 + kk1]), bv, acc6);
-            acc7 = fma(vec4<f16>(sa[a_base7 + kk1]), bv, acc7);
+            acc0 = fma(vec4<f32>(f32(sa[a_base0 + kk1])), vec4<f32>(bv), acc0);
+            acc1 = fma(vec4<f32>(f32(sa[a_base1 + kk1])), vec4<f32>(bv), acc1);
+            acc2 = fma(vec4<f32>(f32(sa[a_base2 + kk1])), vec4<f32>(bv), acc2);
+            acc3 = fma(vec4<f32>(f32(sa[a_base3 + kk1])), vec4<f32>(bv), acc3);
+            acc4 = fma(vec4<f32>(f32(sa[a_base4 + kk1])), vec4<f32>(bv), acc4);
+            acc5 = fma(vec4<f32>(f32(sa[a_base5 + kk1])), vec4<f32>(bv), acc5);
+            acc6 = fma(vec4<f32>(f32(sa[a_base6 + kk1])), vec4<f32>(bv), acc6);
+            acc7 = fma(vec4<f32>(f32(sa[a_base7 + kk1])), vec4<f32>(bv), acc7);
 
             // kk+2
             let kk2 = kk + 2u;
@@ -171,14 +172,14 @@ fn main(
                 sb[kk2 * SB_STRIDE + b_base + 2u],
                 sb[kk2 * SB_STRIDE + b_base + 3u],
             );
-            acc0 = fma(vec4<f16>(sa[a_base0 + kk2]), bv, acc0);
-            acc1 = fma(vec4<f16>(sa[a_base1 + kk2]), bv, acc1);
-            acc2 = fma(vec4<f16>(sa[a_base2 + kk2]), bv, acc2);
-            acc3 = fma(vec4<f16>(sa[a_base3 + kk2]), bv, acc3);
-            acc4 = fma(vec4<f16>(sa[a_base4 + kk2]), bv, acc4);
-            acc5 = fma(vec4<f16>(sa[a_base5 + kk2]), bv, acc5);
-            acc6 = fma(vec4<f16>(sa[a_base6 + kk2]), bv, acc6);
-            acc7 = fma(vec4<f16>(sa[a_base7 + kk2]), bv, acc7);
+            acc0 = fma(vec4<f32>(f32(sa[a_base0 + kk2])), vec4<f32>(bv), acc0);
+            acc1 = fma(vec4<f32>(f32(sa[a_base1 + kk2])), vec4<f32>(bv), acc1);
+            acc2 = fma(vec4<f32>(f32(sa[a_base2 + kk2])), vec4<f32>(bv), acc2);
+            acc3 = fma(vec4<f32>(f32(sa[a_base3 + kk2])), vec4<f32>(bv), acc3);
+            acc4 = fma(vec4<f32>(f32(sa[a_base4 + kk2])), vec4<f32>(bv), acc4);
+            acc5 = fma(vec4<f32>(f32(sa[a_base5 + kk2])), vec4<f32>(bv), acc5);
+            acc6 = fma(vec4<f32>(f32(sa[a_base6 + kk2])), vec4<f32>(bv), acc6);
+            acc7 = fma(vec4<f32>(f32(sa[a_base7 + kk2])), vec4<f32>(bv), acc7);
 
             // kk+3
             let kk3 = kk + 3u;
@@ -188,29 +189,28 @@ fn main(
                 sb[kk3 * SB_STRIDE + b_base + 2u],
                 sb[kk3 * SB_STRIDE + b_base + 3u],
             );
-            acc0 = fma(vec4<f16>(sa[a_base0 + kk3]), bv, acc0);
-            acc1 = fma(vec4<f16>(sa[a_base1 + kk3]), bv, acc1);
-            acc2 = fma(vec4<f16>(sa[a_base2 + kk3]), bv, acc2);
-            acc3 = fma(vec4<f16>(sa[a_base3 + kk3]), bv, acc3);
-            acc4 = fma(vec4<f16>(sa[a_base4 + kk3]), bv, acc4);
-            acc5 = fma(vec4<f16>(sa[a_base5 + kk3]), bv, acc5);
-            acc6 = fma(vec4<f16>(sa[a_base6 + kk3]), bv, acc6);
-            acc7 = fma(vec4<f16>(sa[a_base7 + kk3]), bv, acc7);
+            acc0 = fma(vec4<f32>(f32(sa[a_base0 + kk3])), vec4<f32>(bv), acc0);
+            acc1 = fma(vec4<f32>(f32(sa[a_base1 + kk3])), vec4<f32>(bv), acc1);
+            acc2 = fma(vec4<f32>(f32(sa[a_base2 + kk3])), vec4<f32>(bv), acc2);
+            acc3 = fma(vec4<f32>(f32(sa[a_base3 + kk3])), vec4<f32>(bv), acc3);
+            acc4 = fma(vec4<f32>(f32(sa[a_base4 + kk3])), vec4<f32>(bv), acc4);
+            acc5 = fma(vec4<f32>(f32(sa[a_base5 + kk3])), vec4<f32>(bv), acc5);
+            acc6 = fma(vec4<f32>(f32(sa[a_base6 + kk3])), vec4<f32>(bv), acc6);
+            acc7 = fma(vec4<f32>(f32(sa[a_base7 + kk3])), vec4<f32>(bv), acc7);
         }
 
         workgroupBarrier();
     }
 
-    // Write results: f16 → f32 + bias + activation.
     let c = col0 + tx * TN;
-    let accs = array<vec4<f16>, 8>(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
+    let accs = array<vec4<f32>, 8>(acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7);
 
     if (c + 3u < p.n_out) {
         let bv = vec4<f32>(bias[c], bias[c + 1u], bias[c + 2u], bias[c + 3u]);
         for (var ri = 0u; ri < TM; ri++) {
             let r = row0 + ty * TM + ri;
             if (r >= p.m) { continue; }
-            var v = vec4<f32>(accs[ri]) + bv;
+            var v = accs[ri] + bv;
             if (p.act == 1u) {
                 v = max(v, vec4<f32>(0.0));
             } else if (p.act == 2u) {
@@ -227,11 +227,10 @@ fn main(
         for (var ri = 0u; ri < TM; ri++) {
             let r = row0 + ty * TM + ri;
             if (r >= p.m) { continue; }
-            let acc_f32 = vec4<f32>(accs[ri]);
             for (var ci = 0u; ci < TN; ci++) {
                 let col = c + ci;
                 if (col < p.n_out) {
-                    var val = acc_f32[ci] + bias[col];
+                    var val = accs[ri][ci] + bias[col];
                     if (p.act == 1u) { val = max(val, 0.0); }
                     else if (p.act == 2u) { val = val / (1.0 + exp(-val)); }
                     out[r * p.n_out + col] = val;
