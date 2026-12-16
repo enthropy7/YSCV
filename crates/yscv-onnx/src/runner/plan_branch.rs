@@ -498,10 +498,9 @@ pub(crate) fn execute_plan_branch(
                 let fused_result: Option<Tensor> = if fused_result.is_some() {
                     fused_result
                 } else if fused_pointwise {
-                    // Scoped block so all `env.get` immutable borrows drop
-                    // before the mutable `env.insert` below.
-                    let input_ok = env.is_nhwc(&conv_node.inputs[0]);
-                    if input_ok {
+                    // The GEMM epilogue reads one NHWC residual per output
+                    // element. Equal lengths alone do not imply matching layouts.
+                    if env.is_nhwc(&conv_node.inputs[0]) && env.is_nhwc(skip_name) {
                         let input_tensor = env.get(&conv_node.inputs[0]);
                         let w_tensor = env.get(&conv_node.inputs[1]);
                         let skip_tensor = env.get(skip_name);
@@ -514,7 +513,14 @@ pub(crate) fn execute_plan_branch(
                                 if i.rank() == 4
                                     && w.rank() == 4
                                     && w.shape()[0] == 1
-                                    && w.shape()[1] == 1 =>
+                                    && w.shape()[1] == 1
+                                    && s.shape()
+                                        == [
+                                            i.shape()[0],
+                                            i.shape()[1],
+                                            i.shape()[2],
+                                            w.shape()[3],
+                                        ] =>
                             {
                                 let prepacked = prepacked_for_conv_node(model, *conv_idx);
                                 yscv_kernels::conv2d_nhwc_pointwise_with_residual_relu(
@@ -636,50 +642,50 @@ pub(crate) fn execute_plan_branch(
                     prepacked,
                     planned_conv_kernel(model, *conv_idx),
                 )?;
-                // cached slot IDs for the fallback path too.
-                let conv_out_id = model
-                    .runtime_index
-                    .node_output_ids
-                    .get(*conv_idx)
-                    .and_then(|v| v.first())
-                    .and_then(|o| *o);
-                let add_out_id = model
-                    .runtime_index
-                    .node_output_ids
-                    .get(*add_idx)
-                    .and_then(|v| v.first())
-                    .and_then(|o| *o);
-                if let Some(oid) = conv_out_id {
-                    env.mark_nhwc_by_id(oid);
-                } else {
-                    env.mark_nhwc(conv_out);
-                }
-                if let Some(mut conv_tensor) = env.remove(conv_out) {
-                    if let Some(skip_tensor) = env.get(skip_name) {
-                        if *post_activation == 1 {
-                            yscv_kernels::add_relu_inplace(&mut conv_tensor, skip_tensor);
-                        } else {
-                            yscv_kernels::add_inplace(&mut conv_tensor, skip_tensor);
-                        }
-                        let add_out = &add_node.outputs[0];
-                        if let Some(oid) = add_out_id {
-                            env.insert_by_id(oid, conv_tensor);
-                            env.mark_nhwc_by_id(oid);
-                        } else {
-                            env.insert(add_out.clone(), conv_tensor);
-                            env.mark_nhwc(add_out);
-                        }
-                        if *post_activation == 1 {
-                            let relu_out = &nodes[*relu_idx as usize].outputs[0];
-                            env.alias(relu_out, add_out);
+                // exec_conv_with_params records its actual layout (BNNS can
+                // produce NCHW). Preserve it across removal of the conv slot.
+                let nhwc = env.is_nhwc(conv_out);
+                let add_out = &add_node.outputs[0];
+                if nhwc == env.is_nhwc(skip_name)
+                    && get_tensor(env, &add_node.name, conv_out)?.shape()
+                        == get_tensor(env, &add_node.name, skip_name)?.shape()
+                    && let Some(mut conv_tensor) = env.remove(conv_out)
+                {
+                    let skip = get_tensor(env, &add_node.name, skip_name)?;
+                    if *post_activation == 1 {
+                        yscv_kernels::add_relu_inplace(&mut conv_tensor, skip);
+                    } else {
+                        yscv_kernels::add_inplace(&mut conv_tensor, skip);
+                    }
+                    if let Some(id) = model
+                        .runtime_index
+                        .node_output_ids
+                        .get(*add_idx)
+                        .and_then(|ids| ids.first())
+                        .copied()
+                        .flatten()
+                    {
+                        env.insert_by_id(id, conv_tensor);
+                        if nhwc {
+                            env.mark_nhwc_by_id(id);
                         }
                     } else {
-                        env.insert(conv_out.clone(), conv_tensor);
-                        execute_node_with_layout_kind(
-                            add_node,
-                            env,
-                            node_kind(&model.runtime_index.node_kinds, nodes, *add_idx),
-                        )?;
+                        env.insert(add_out.clone(), conv_tensor);
+                        if nhwc {
+                            env.mark_nhwc(add_out);
+                        }
+                    }
+                    if *post_activation == 1 {
+                        env.alias(&nodes[*relu_idx as usize].outputs[0], add_out);
+                    }
+                } else {
+                    // ONNX broadcasting aligns trailing dimensions in the
+                    // logical layout, even for a rank-one width vector.
+                    ensure_nchw(env, conv_out)?;
+                    ensure_nchw(env, skip_name)?;
+                    exec_add(add_node, env)?;
+                    if *post_activation == 1 {
+                        exec_relu(&nodes[*relu_idx as usize], env)?;
                     }
                 }
             }

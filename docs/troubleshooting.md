@@ -160,9 +160,11 @@ For repeated timeouts, check the following.
 
 ### ONNX tensor layout mismatch
 
-If CPU inference reports incompatible shapes such as `[1, 20, 20, 128]`
-and `[1, 128, 20, 20]`, retry with graph optimization disabled. This
-workaround was verified on a YOLO11n export.
+Older builds could panic on a YOLO11n residual add with shapes
+`[1, 20, 20, 128]` and `[1, 128, 20, 20]`. The CPU runner now checks
+the residual layout before fusion. Retest with default settings first.
+For a new mismatch, compare the same model and input with graph passes
+disabled. Plan-level dispatch remains enabled.
 
 ```bash
 YSCV_ONNX_OPTIMIZE_OFF=1 cargo run --example yolo_detect -- yolo11n.onnx examples/src/testtraffic.png

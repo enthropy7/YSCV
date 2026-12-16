@@ -93,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **ONNX residual addition.** Use the actual memory layout and shape
+  for Conv + Add, including the optional ReLU. Mixed NCHW and NHWC
+  inputs and broadcast operands now use the logical ONNX layout.
+  This fixes a YOLO11n inference panic and incorrect pointwise sums.
 - **HEVC software IDRs.** Fixed CABAC alignment, coefficient parsing,
   quantization and reconstruction for 4:2:0 Main and Main 10. The software
   path supports split coding and transform trees, clipped CTUs, directional

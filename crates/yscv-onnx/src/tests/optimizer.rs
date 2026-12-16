@@ -1532,6 +1532,90 @@ fn plan_fuses_conv_add_with_the_later_producer_of_a_residual() {
     assert_eq!(out["y"].data(), &[5.0_f32; 4]);
 }
 
+#[test]
+fn conv_add_respects_layout_and_broadcasting() -> Result<(), Box<dyn std::error::Error>> {
+    let identity = onnx::TensorProto {
+        name: Some("weight".into()),
+        dims: vec![2, 2, 1, 1],
+        data_type: Some(1),
+        float_data: vec![1., 0., 0., 1.],
+        ..Default::default()
+    };
+    let conv = onnx::NodeProto {
+        op_type: Some("Conv".into()),
+        input: vec!["x".into(), "weight".into()],
+        output: vec!["conv".into()],
+        attribute: vec![make_ints_attr("kernel_shape", vec![1, 1])],
+        ..Default::default()
+    };
+    let add = onnx::NodeProto {
+        op_type: Some("Add".into()),
+        input: vec!["skip".into(), "conv".into()],
+        output: vec!["sum".into()],
+        ..Default::default()
+    };
+    for with_relu in [false, true] {
+        let mut nodes = vec![conv.clone(), add.clone()];
+        let output = if with_relu {
+            nodes.push(onnx::NodeProto {
+                op_type: Some("Relu".into()),
+                input: vec!["sum".into()],
+                output: vec!["y".into()],
+                ..Default::default()
+            });
+            "y"
+        } else {
+            "sum"
+        };
+        let bytes = build_minimal_onnx_model(
+            nodes,
+            vec![identity.clone()],
+            vec!["x", "skip"],
+            vec![output],
+        );
+        let model = optimized_model(&bytes);
+        assert!(matches!(
+            model.runtime_index.execution_plan.first(),
+            Some(crate::plan::NodeAction::ConvAdd { .. })
+        ));
+        let runner = crate::OnnxRunner::new(&model)?;
+        let x = Tensor::from_vec(vec![1, 2, 1, 3], vec![-4., -3., -2., 1., 2., 3.])?;
+        let nhwc = x.permute(&[0, 2, 3, 1])?;
+        let skip = Tensor::from_vec(x.shape().to_vec(), vec![1., 2., 3., 4., 5., 6.])?;
+        let expected = if with_relu {
+            [0., 0., 1., 5., 7., 9.]
+        } else {
+            [-3., -1., 1., 5., 7., 9.]
+        };
+        // Same element count, different memory order. Test both the fused
+        // pointwise candidate and the separate convolution fallback.
+        let skip_nhwc = skip.permute(&[0, 2, 3, 1])?;
+        for outputs in [
+            runner.run_nhwc(&[("x", &nhwc), ("skip", &skip)], &["x"])?,
+            runner.run(&[("x", &x), ("skip", &skip)])?,
+            runner.run_nhwc(&[("x", &nhwc), ("skip", &skip_nhwc)], &["x", "skip"])?,
+        ] {
+            assert_eq!(outputs[output].shape(), x.shape());
+            assert_eq!(outputs[output].data(), expected);
+        }
+        let row = Tensor::from_vec(vec![3], vec![1., 2., 3.])?;
+        let outputs = runner.run(&[("x", &x), ("skip", &row)])?;
+        let expected = if with_relu {
+            [0., 0., 1., 2., 4., 6.]
+        } else {
+            [-3., -1., 1., 2., 4., 6.]
+        };
+        assert_eq!(outputs[output].data(), expected);
+        let invalid = Tensor::zeros(vec![1, 3, 2, 1])?;
+        assert!(
+            runner
+                .run_nhwc(&[("x", &nhwc), ("skip", &invalid)], &["x"])
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
 /// Two chained depthwise+pointwise blocks, both wide enough for the AVX-512
 /// NCHWc16 kernel. The first should hand its output to the second in blocked
 /// form; the second has no eligible consumer and must convert back.
