@@ -116,3 +116,34 @@ fn gpu_transpose_matches_cpu() {
         }
     }
 }
+
+// @enthropy7, 2026-12-16: a vec4 shader must see the final partial vector.
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a wgpu device"]
+fn gpu_device_vector_tails() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{GpuBackend, GpuBuffer};
+    let gpu = GpuBackend::new()?;
+    for n in [65, 66, 67, 68, 2058, 1, 2, 3] {
+        let data: Vec<_> = (0..n).map(|i| (i % 31 + 1) as f32).collect();
+        let twice: Vec<_> = data.iter().map(|x| x * 2.).collect();
+        let x = gpu.upload(&Tensor::from_vec(vec![n], data.clone())?);
+        let y = gpu.relu_on_device(&x);
+        assert_eq!(gpu.download(&y)?.data(), data);
+        let sum = gpu.add_on_device(&x, &y);
+        assert_eq!(gpu.download(&sum)?.data(), twice);
+        if gpu.has_f16_io() {
+            let raw = gpu.storage_buf_f16(&data);
+            gpu.write_buffer_f16(&raw, &data);
+            let half = GpuBuffer::from_raw_parts(raw, n, vec![n]);
+            let relu = gpu.relu_f16_on_device(&half)?;
+            let sum = gpu.add_f16_on_device(&half, &relu)?;
+            assert_eq!(gpu.read_buf_f16(sum.raw_buffer(), n)?, twice);
+            let (raw, len) = sum.into_raw();
+            gpu.return_output_buf(len, raw);
+            let roundtrip = gpu.convert_f16_to_f32_on_device(&relu)?;
+            assert_eq!(gpu.download(&roundtrip)?.data(), data);
+        }
+    }
+    Ok(())
+}

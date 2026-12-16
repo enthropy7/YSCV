@@ -613,7 +613,9 @@ impl GpuBackend {
     }
 
     fn output_buf(&self, len: usize) -> wgpu::Buffer {
-        let size_bytes = (len * 4) as u64;
+        // @enthropy7, 2026-12-16: a trailing partial vec4 must still fit
+        // inside the binding when a scalar producer feeds a vector shader.
+        let size_bytes = (len.next_multiple_of(4) * 4) as u64;
         if let Some(buf) = self.pool.take_output(size_bytes) {
             return buf;
         }
@@ -629,7 +631,7 @@ impl GpuBackend {
 
     /// Allocate an f16 output buffer (2 bytes per element).
     fn output_buf_f16(&self, len: usize) -> wgpu::Buffer {
-        let size_bytes = (len * 2) as u64;
+        let size_bytes = (len.next_multiple_of(4) * 2) as u64;
         if let Some(buf) = self.pool.take_output(size_bytes) {
             return buf;
         }
@@ -645,7 +647,10 @@ impl GpuBackend {
 
     /// Create an f16 storage buffer from f32 data (converts CPU-side).
     pub fn storage_buf_f16(&self, data: &[f32]) -> wgpu::Buffer {
-        let f16_data: Vec<u16> = data.iter().map(|&v| f32_to_f16_bits(v)).collect();
+        let capacity = data.len().next_multiple_of(4);
+        let mut f16_data = Vec::with_capacity(capacity);
+        f16_data.extend(data.iter().copied().map(f32_to_f16_bits));
+        f16_data.resize(capacity, 0);
         let bytes: &[u8] = bytemuck::cast_slice(&f16_data);
         let size_bytes = bytes.len() as u64;
         if let Some(buf) = self.pool.take_storage(size_bytes) {
@@ -656,20 +661,26 @@ impl GpuBackend {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
             })
     }
 
     /// Write f32 data into an f16 GPU buffer (converts CPU-side).
     pub fn write_buffer_f16(&self, buffer: &wgpu::Buffer, data: &[f32]) {
-        let f16_data: Vec<u16> = data.iter().map(|&v| f32_to_f16_bits(v)).collect();
+        // Transfers use four-byte units even when the last half is unpaired.
+        let len = data.len().next_multiple_of(2);
+        let mut f16_data = Vec::with_capacity(len);
+        f16_data.extend(data.iter().copied().map(f32_to_f16_bits));
+        f16_data.resize(len, 0);
         self.queue
             .write_buffer(buffer, 0, bytemuck::cast_slice(&f16_data));
     }
 
     /// Read an f16 GPU buffer back as f32 Vec.
     pub fn read_buf_f16(&self, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<f32>, KernelError> {
-        let size = (len * 2) as u64;
+        let size = (len.next_multiple_of(2) * 2) as u64;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -704,15 +715,18 @@ impl GpuBackend {
 
         let mapped = slice.get_mapped_range();
         let u16_data: &[u16] = bytemuck::cast_slice(&mapped);
-        let result: Vec<f32> = u16_data.iter().map(|&bits| f16_bits_to_f32(bits)).collect();
+        let result: Vec<f32> = u16_data[..len]
+            .iter()
+            .map(|&bits| f16_bits_to_f32(bits))
+            .collect();
         drop(mapped);
         staging.unmap();
         Ok(result)
     }
 
     /// Returns a buffer to the output pool (f16: 2 bytes per element).
-    pub fn return_output_buf_f16(&self, len: usize, buf: wgpu::Buffer) {
-        self.pool.return_output((len * 2) as u64, buf);
+    pub fn return_output_buf_f16(&self, _len: usize, buf: wgpu::Buffer) {
+        self.pool.return_output(buf.size(), buf);
     }
 
     /// Returns whether f16 I/O pipelines are available.
@@ -725,14 +739,15 @@ impl GpuBackend {
         self.pool.cache_hits()
     }
 
-    /// Returns a buffer to the output pool for future reuse.
-    pub fn return_output_buf(&self, len: usize, buf: wgpu::Buffer) {
-        self.pool.return_output((len * 4) as u64, buf);
+    /// Recycle by actual allocation size. A logical length alone cannot
+    /// identify the capacity of a padded or mixed-precision allocation.
+    pub fn return_output_buf(&self, _len: usize, buf: wgpu::Buffer) {
+        self.pool.return_output(buf.size(), buf);
     }
 
     /// Returns a buffer to the storage pool for future reuse.
-    pub fn return_storage_buf(&self, len: usize, buf: wgpu::Buffer) {
-        self.pool.return_storage((len * 4) as u64, buf);
+    pub fn return_storage_buf(&self, _len: usize, buf: wgpu::Buffer) {
+        self.pool.return_storage(buf.size(), buf);
     }
 
     fn uniform_buf(&self, data: &[u8]) -> wgpu::Buffer {
@@ -750,15 +765,24 @@ impl GpuBackend {
     /// The buffer supports both compute input (STORAGE) and readback (COPY_SRC).
     pub fn upload(&self, tensor: &Tensor) -> GpuBuffer {
         let data = tensor.data();
-        let buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(data),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-            });
+        // A vec4 load reads four lanes even if fewer are observable. Copy
+        // the logical values once and leave the final padding zeroed.
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (data.len().next_multiple_of(4) * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: !data.is_empty(),
+        });
+        if !data.is_empty() {
+            let bytes = bytemuck::cast_slice(data);
+            buffer
+                .get_mapped_range_mut(..)
+                .slice(..bytes.len())
+                .copy_from_slice(bytes);
+            buffer.unmap();
+        }
         GpuBuffer {
             buffer,
             size: data.len(),

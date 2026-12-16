@@ -6,6 +6,13 @@ Use `dispatch_report()` for the full CPU dispatch snapshot, or
 `cpu_dispatch_report()` when you only need standalone single-op SIMD/backend
 paths.
 
+<!-- @enthropy7, 2026-12-16: clarify GPU padding and shape contracts. -->
+GPU elementwise operations accept lengths that are not divisible by four.
+The backend pads device allocations to a whole four-lane vector. Tensor
+shapes, element counts and downloaded values exclude the padding. If you
+construct a `GpuBuffer` from raw parts for these operations, provide the
+same capacity and pass the logical element count to the constructor.
+
 ## Backends
 
 | Backend | Platform | How |
