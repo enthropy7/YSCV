@@ -290,6 +290,7 @@ pub(super) fn repack_depthwise_kernel_once(
 }
 
 mod fused;
+mod ordered;
 pub(crate) use fused::*;
 
 pub(super) fn exec_conv(
@@ -441,6 +442,32 @@ pub(super) fn exec_conv_with_params(
         input_nhwc_owned = nchw_to_nhwc(input)?;
         &input_nhwc_owned
     };
+
+    // @enthropy7, 2026-12-16: quantizing a dot product near a half-integer
+    // can amplify a reduction-order difference into a whole activation step.
+    if let Some(params) = precomputed
+        && params.ordered_qdq
+        && (params.group == 1
+            || (input_nhwc.shape().last() == Some(&params.group)
+                && !env.is_group_khwc_weight(&node.inputs[1])
+                && if env.is_dw_khwc_weight(&node.inputs[1]) {
+                    weight.shape().last() == Some(&1)
+                } else {
+                    weight.shape().first() == Some(&params.group)
+                }))
+        && activation == yscv_kernels::Activation::None
+    {
+        let out = ordered::conv(
+            input_nhwc,
+            weight,
+            bias,
+            env.is_khwc_weight(&node.inputs[1]) || env.is_dw_khwc_weight(&node.inputs[1]),
+            params,
+        )?;
+        env.insert(node.outputs[0].clone(), out);
+        env.mark_nhwc(&node.outputs[0]);
+        return Ok(());
+    }
 
     let output = conv_compute_nhwc(
         node,

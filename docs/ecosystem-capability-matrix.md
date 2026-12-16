@@ -12,6 +12,7 @@ device. For changes in 0.3.0, see the [migration notes](api-stability.md#migrati
 | Start a CPU application | [`yscv::prelude`](../crates/yscv/README.md) | Import image, video and detection APIs from their own crates. |
 | Load and run ONNX | [`OnnxLoader` and `OnnxRunner`](onnx-inference.md) | Check names, shapes, data types, opset and operator attributes against a known input and output. |
 | Check operator support | [CPU dispatch](../crates/yscv-onnx/src/runner/dispatch.rs) | The count of dispatch entries does not establish full coverage of an opset. Check the relevant operator implementation and tests. |
+| Investigate QDQ rounding | [CPU reduction order](feature-flags.md#yscv_qdq_ordered) | Compare intermediate values, raw outputs and selected detections with the same input and quantization parameters. |
 | Edit or quantize a model | [`yscv-onnx`](../crates/yscv-onnx/README.md) | Edit the decoded model and build another executable. Validate quantized outputs against a floating-point reference. |
 | Run a decoder with cached keys and values | [KV cache](../crates/yscv-onnx/src/runner/kv_cache.rs) and [LLM benchmark](../apps/llm-bench/README.md) | Match the export's cache names and shapes. Measure prefill and token generation separately. |
 | Create and transform tensors | [`yscv-tensor`](../crates/yscv-tensor/README.md) | Verify layout, strides and broadcast dimensions. Reshaping alone preserves element order. |

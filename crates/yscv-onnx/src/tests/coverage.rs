@@ -1559,3 +1559,17 @@ fn conv_integer_treats_inputs_as_offset_quantized_int_conv() {
     // exactly that.
     assert_close(result["y"].data(), &[0.0, 1.0, 2.0, 3.0], 1e-5);
 }
+
+// @enthropy7, 2026-12-16: per-axis Q and DQ must agree on logical channels.
+#[test]
+fn quantize_linear_per_axis_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    let x = Tensor::from_vec(vec![2,2,2], vec![1.,-1., 1.,-1., 0.25,0.75, 5.,7.])?;
+    let scale=Tensor::from_vec(vec![2], vec![0.5,2.])?;
+    let zero=Tensor::from_vec(vec![2],vec![1.,-3.])?;
+    let run=|op, x| run_single_op(op,vec![("x",x),("s",scale.clone()),("z",zero.clone())],vec![],vec![make_int_attr("axis",-2)],vec!["x","s","z"],"y");
+    let q=run("QuantizeLinear",x);
+    assert_eq!(q.data(), &[3.,-1.,-3.,-3.,1.,3.,-1.,1.]);
+    let dq=run("DequantizeLinear",q);
+    assert_eq!(dq.data(), &[1.,-1.,0.,0.,0.,1.,4.,8.]);
+    Ok(())
+}

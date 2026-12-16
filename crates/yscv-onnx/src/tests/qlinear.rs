@@ -54,14 +54,16 @@ fn qdq_preserves_nhwc_activations() -> Result<(), Box<dyn std::error::Error>> {
         },
     ];
     let x = Tensor::from_vec(vec![1, 1, 3, 2], vec![1., 4., 2., 5., 3., 6.])?;
-    for (scales, expected) in [
-        (vec![1.], [1., 2., 3., 4., 5., 6.]),
-        (vec![1., 2.], [1., 2., 3., 8., 10., 12.]),
+    // @enthropy7, 2026-12-16: exercise the per-axis quantizer as well as DQ.
+    for (q, scales, expected) in [
+        (vec![1.], vec![1.], [1., 2., 3., 4., 5., 6.]),
+        (vec![1.], vec![1., 2.], [1., 2., 3., 8., 10., 12.]),
+        (vec![1., 2.], vec![1., 2.], [1., 2., 3., 4., 4., 6.]),
     ] {
         let bytes = build_minimal_onnx_model(
             nodes.clone(),
             vec![
-                scalar_init("scale", 1.),
+                vec_init("scale", vec![q.len() as i64], q),
                 vec_init("dq_scale", vec![scales.len() as i64], scales),
             ],
             vec!["x"],
@@ -71,6 +73,33 @@ fn qdq_preserves_nhwc_activations() -> Result<(), Box<dyn std::error::Error>> {
         let outputs = crate::OnnxRunner::new(&model)?.run_nhwc(&[("x", &x)], &["x"])?;
         assert_eq!(outputs["y"].shape(), &[1, 2, 1, 3]);
         assert_eq!(outputs["y"].data(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn qdq_rejects_mismatched_zero_points() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = lock_shared_state();
+    let x = Tensor::from_vec(vec![1, 2], vec![1., 4.])?;
+    for op in ["QuantizeLinear", "DequantizeLinear"] {
+        let bytes = build_minimal_onnx_model(
+            vec![onnx::NodeProto {
+                op_type: Some(op.into()),
+                input: vec!["x".into(), "s".into(), "zp".into()],
+                output: vec!["y".into()],
+                ..Default::default()
+            }],
+            vec![vec_init("s", vec![2], vec![1., 2.]), scalar_init("zp", 0.)],
+            vec!["x"],
+            vec!["y"],
+        );
+        let model = OnnxLoader::from_bytes(&bytes).build()?;
+        let result = crate::OnnxRunner::new(&model)?.run(&[("x", &x)]);
+        assert!(matches!(
+            result,
+            Err(crate::OnnxError::AtNode { op_type, source, .. })
+                if op_type == op && matches!(*source, crate::OnnxError::InvalidAttribute { .. })
+        ));
     }
     Ok(())
 }

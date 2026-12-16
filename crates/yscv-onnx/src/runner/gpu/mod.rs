@@ -112,17 +112,26 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
     let nodes = &model.nodes;
 
     // ── Precompute tensor last-use index ────────────────────────────
+    // @enthropy7, 2026-12-16: a fused intermediate must have no other
+    // consumers, including a graph output or an earlier branch.
+    let mut uses = FxHashMap::<&str, usize>::default();
     let mut last_use: FxHashMap<String, usize> = FxHashMap::default();
     for (i, node) in nodes.iter().enumerate() {
         for inp in &node.inputs {
             if !inp.is_empty() {
+                *uses.entry(inp).or_default() += 1;
                 last_use.insert(inp.clone(), i);
             }
         }
     }
     for name in &model.outputs {
+        *uses.entry(name).or_default() += 1;
         last_use.insert(name.clone(), usize::MAX);
     }
+
+    let private = |n: &OnnxNode, count| {
+        n.outputs.len() == 1 && uses.get(n.outputs[0].as_str()) == Some(&count)
+    };
 
     // ── Build per-node action vector (mirrors the fusion block) ─────
     let mut actions: Vec<GpuExecAction> = vec![GpuExecAction::Normal; nodes.len()];
@@ -133,8 +142,10 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
 
         // Conv → Sigmoid → Mul → Conv+SiLU
         if node.op_type == "Conv"
+            && private(node, 2)
             && let Some(sig) = nodes.get(i + 1)
             && sig.op_type == "Sigmoid"
+            && private(sig, 1)
             && sig.inputs.len() == 1
             && sig.inputs[0] == node.outputs[0]
             && let Some(mul) = nodes.get(i + 2)
@@ -155,7 +166,7 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
         }
 
         // Sigmoid → Mul → SiLU (scan forward for matching Mul, skip claimed nodes)
-        if node.op_type == "Sigmoid" && node.inputs.len() == 1 {
+        if node.op_type == "Sigmoid" && node.inputs.len() == 1 && private(node, 1) {
             let mut silu_matched = false;
             for offset in 1..12 {
                 let mul_idx = i + offset;
@@ -188,8 +199,10 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
 
         // Conv → BatchNorm → Relu
         if node.op_type == "Conv"
+            && private(node, 1)
             && let Some(next) = nodes.get(i + 1)
             && next.op_type == "BatchNormalization"
+            && private(next, 1)
             && !next.inputs.is_empty()
             && next.inputs[0] == node.outputs[0]
             && let Some(next2) = nodes.get(i + 2)
@@ -211,6 +224,7 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
 
         // Conv + Relu
         if node.op_type == "Conv"
+            && private(node, 1)
             && let Some(next) = nodes.get(i + 1)
             && next.op_type == "Relu"
             && next.inputs.len() == 1
@@ -228,6 +242,7 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
 
         // BatchNorm + Relu
         if node.op_type == "BatchNormalization"
+            && private(node, 1)
             && let Some(next) = nodes.get(i + 1)
             && next.op_type == "Relu"
             && next.inputs.len() == 1
@@ -245,6 +260,7 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
 
         // Gemm + Relu
         if node.op_type == "Gemm"
+            && private(node, 1)
             && let Some(next) = nodes.get(i + 1)
             && next.op_type == "Relu"
             && next.inputs.len() == 1
@@ -262,6 +278,7 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
 
         // Add + Relu
         if node.op_type == "Add"
+            && private(node, 1)
             && let Some(next) = nodes.get(i + 1)
             && next.op_type == "Relu"
             && next.inputs.len() == 1
@@ -279,6 +296,7 @@ pub fn plan_gpu_execution(model: &OnnxExecutable) -> GpuExecPlan {
 
         // MatMul + Add
         if node.op_type == "MatMul"
+            && private(node, 1)
             && let Some(next) = nodes.get(i + 1)
             && next.op_type == "Add"
             && next.inputs.len() == 2
@@ -1499,66 +1517,67 @@ fn binary(
     to_gpu(gpu, a_name, env, gc);
     to_gpu(gpu, b_name, env, gc);
 
-    let result = {
-        let a = gc.get(a_name);
-        let b = gc.get(b_name);
-        match (a, b) {
-            (Some(a), Some(b)) if a.buf.len() == b.buf.len() => {
-                Some((op(gpu, &a.buf, &b.buf), a.nhwc))
-            }
-            _ => None,
-        }
-    };
-
-    if let Some((out, nhwc)) = result {
-        gc.insert(
-            node.outputs[0].clone(),
-            GpuTensor {
-                buf: out,
-                nhwc,
-                f16_io: false,
-            },
-        );
-        Ok(())
-    } else {
-        // Try broadcasting on GPU
-        let bcast_result = {
-            let a = gc.get(a_name);
-            let b = gc.get(b_name);
-            if let (Some(a), Some(b)) = (a, b) {
-                let op_code = match node.op_type.as_str() {
-                    "Add" => 0u32,
-                    "Sub" => 1,
-                    "Mul" => 2,
-                    "Div" => 3,
-                    _ => 255,
-                };
-                if op_code < 255 {
-                    let out = gpu.broadcast_binary_on_device(&a.buf, &b.buf, op_code);
-                    Some((out, a.nhwc))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some((out, nhwc)) = bcast_result {
+    // A reshape produces NCHW while a convolution may leave its result
+    // NHWC. Align both rank-four operands before comparing shapes. Lower
+    // ranks broadcast against logical trailing axes, so use CPU in that case.
+    if let Some((a, b)) = gc.get(a_name).zip(gc.get(b_name))
+        && a.nhwc != b.nhwc
+        && a.buf.shape().len() == 4
+        && b.buf.shape().len() == 4
+    {
+        ensure_nhwc(gpu, a_name, gc)?;
+        ensure_nhwc(gpu, b_name, gc)?;
+    }
+    if let Some((a, b)) = gc.get(a_name).zip(gc.get(b_name))
+        && a.nhwc == b.nhwc
+    {
+        let left = a.buf.shape();
+        let right = b.buf.shape();
+        if left == right && a.buf.len() >= 4 {
+            let buf = op(gpu, &a.buf, &b.buf);
+            let nhwc = a.nhwc;
             gc.insert(
                 node.outputs[0].clone(),
                 GpuTensor {
-                    buf: out,
+                    buf,
                     nhwc,
                     f16_io: false,
                 },
             );
-            Ok(())
-        } else {
-            inputs_to_cpu(gpu, node, env, gc)?;
-            super::execute_node_cpu_fallback(node, env)
+            return Ok(());
+        }
+        let rank = left.len().max(right.len());
+        if (1..=6).contains(&rank)
+            && !left.contains(&0)
+            && !right.contains(&0)
+            && left
+                .iter()
+                .rev()
+                .zip(right.iter().rev())
+                .all(|(&x, &y)| x == y || x == 1 || y == 1)
+        {
+            let code = match node.op_type.as_str() {
+                "Add" => 0,
+                "Sub" => 1,
+                "Mul" => 2,
+                "Div" => 3,
+                _ => unreachable!("binary dispatch only handles arithmetic"),
+            };
+            let buf = gpu.broadcast_binary_on_device(&a.buf, &b.buf, code);
+            let nhwc = a.nhwc;
+            gc.insert(
+                node.outputs[0].clone(),
+                GpuTensor {
+                    buf,
+                    nhwc,
+                    f16_io: false,
+                },
+            );
+            return Ok(());
         }
     }
+    inputs_to_cpu(gpu, node, env, gc)?;
+    super::execute_node_cpu_fallback(node, env)
 }
 
 // ── Winograd F(2,3) weight transform ────────────────────────────
@@ -2877,6 +2896,80 @@ fn exec_expand_gpu(
 mod tests {
     use super::*;
     use crate::runner::tensor_env::ConstEvalTables;
+
+    #[test]
+    fn gpu_plan_keeps_shared_and_exported_intermediates() -> Result<(), OnnxError> {
+        use crate::{OnnxLoader, OptimizationLevel, proto::onnx, tests::build_minimal_onnx_model};
+        let node = |op: &str, inputs: &[&str], out: &str| onnx::NodeProto {
+            op_type: Some(op.into()),
+            name: Some(out.into()),
+            input: inputs.iter().map(|s| s.to_string()).collect(),
+            output: vec![out.into()],
+            ..Default::default()
+        };
+        let nodes = vec![
+            node("Sigmoid", &["x"], "sig"),
+            node("Relu", &["sig"], "branch"),
+            node("Mul", &["sig", "x"], "silu"),
+            node("Add", &["silu", "branch"], "sum"),
+            node("Relu", &["sum"], "out"),
+        ];
+        let bytes = build_minimal_onnx_model(nodes, vec![], vec!["x"], vec!["sum", "out"]);
+        let model = OnnxLoader::from_bytes(&bytes)
+            .optimization_level(OptimizationLevel::Disabled)
+            .build()?;
+        let plan = plan_gpu_execution(&model);
+        assert!(
+            plan.actions
+                .iter()
+                .all(|op| matches!(op, GpuExecAction::Normal))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu device"]
+    fn gpu_add_aligns_layouts_and_broadcasts_equal_lengths() -> Result<(), OnnxError> {
+        let gpu = GpuBackend::new()?;
+        let tables = ConstEvalTables::default();
+        let data: Vec<f32> = (0..64).map(|v| v as f32).collect();
+        let add = OnnxNode {
+            op_type: crate::OnnxOp::Add,
+            name: "add".into(),
+            inputs: vec!["a".into(), "b".into()],
+            outputs: vec!["result".into()],
+            attributes: FxHashMap::default(),
+        };
+        for (lhs, rhs, mixed) in [
+            (vec![1, 4, 4, 4], vec![1, 4, 4, 4], true),
+            (vec![1, 4, 2, 8], vec![1, 4, 2, 8], true),
+            (vec![64, 1], vec![1, 64], false),
+        ] {
+            let a = Tensor::from_vec(lhs, data.clone())?;
+            let b = Tensor::from_vec(rhs, data.clone())?;
+            let expected = a.add(&b)?;
+            let mut env = TensorEnv::for_const_eval(&tables);
+            let mut gc = GpuCache::default();
+            let b = if mixed { b.permute(&[0, 2, 3, 1])? } else { b };
+            env.insert("a".into(), a);
+            gc.insert(
+                "b".into(),
+                GpuTensor {
+                    buf: gpu.upload(&b),
+                    nhwc: mixed,
+                    f16_io: false,
+                },
+            );
+            binary(&gpu, &add, &mut gc, &mut env, |g, x, y| {
+                g.add_on_device(x, y)
+            })?;
+            to_cpu(&gpu, "result", &mut env, &mut gc)?;
+            let out = get_tensor(&env, "add", "result")?;
+            assert_eq!(out.shape(), expected.shape());
+            assert_eq!(out.data(), expected.data());
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu device"]

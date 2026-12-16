@@ -249,6 +249,8 @@ pub(crate) struct ConvParams {
     pub is_depthwise: bool,
     /// True if kernel is 1×1 (pointwise convolution).
     pub is_pointwise: bool,
+    /// @enthropy7, 2026-12-16: preserve channel-first accumulation before Q.
+    pub ordered_qdq: bool,
 }
 
 /// Pre-compiled execution action for JIT dispatch.

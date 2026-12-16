@@ -22,6 +22,18 @@ pub(super) fn resolve_conv_params(
     node_kinds: &[NodeKind],
     initializers: &FxHashMap<String, Tensor>,
 ) -> Vec<Option<ConvParams>> {
+    // @enthropy7, 2026-12-16: resolve the optional numerical comparison
+    // mode at build time. Other graphs keep their normal dispatch.
+    let ordered_inputs: rustc_hash::FxHashSet<&str> =
+        if std::env::var("YSCV_QDQ_ORDERED").as_deref() == Ok("1") {
+            nodes
+                .iter()
+                .filter(|n| n.op_type == "QuantizeLinear")
+                .filter_map(|n| n.inputs.first().map(String::as_str))
+                .collect()
+        } else {
+            Default::default()
+        };
     // Pre-parse Conv attributes to avoid FxHashMap lookups in hot path.
     nodes
         .iter()
@@ -98,6 +110,13 @@ pub(super) fn resolve_conv_params(
                 has_padding: pt > 0 || pl > 0 || pb > 0 || pr > 0,
                 is_depthwise,
                 is_pointwise,
+                ordered_qdq: node
+                    .outputs
+                    .first()
+                    .is_some_and(|s| ordered_inputs.contains(s.as_str()))
+                    && node.attributes.get(&Attr::Dilations).is_none_or(
+                        |a| matches!(a,OnnxAttribute::Ints(d) if d.iter().all(|&x|x==1)),
+                    ),
             })
         })
         .collect()

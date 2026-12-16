@@ -80,7 +80,11 @@ fn binary_f16(
         let a = gc.get(a_name);
         let b = gc.get(b_name);
         match (a, b) {
-            (Some(a), Some(b)) if a.buf.len() == b.buf.len() && a.buf.len() >= 4 => {
+            // @enthropy7, 2026-12-16: mixed layouts and broadcasting need
+            // the alignment checks in the f32 path.
+            (Some(a), Some(b))
+                if a.nhwc == b.nhwc && a.buf.shape() == b.buf.shape() && a.buf.len() >= 4 =>
+            {
                 Some((op(gpu, &a.buf, &b.buf)?, a.nhwc))
             }
             _ => None,

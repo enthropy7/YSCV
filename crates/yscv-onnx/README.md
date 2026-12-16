@@ -52,6 +52,25 @@ input shape, layout and normalization used when exporting your model.
 `OnnxRunner::with_threads(&executable, 1)` selects sequential execution.
 A value of `0` requests automatic selection based on CPU topology.
 
+<!-- @enthropy7, 2026-12-16: explain quantization and GPU execution. -->
+## Comparing inference results
+
+For a signed INT8 activation, CPU `QuantizeLinear` rounds the scaled value
+to the nearest integer with ties to even, adds the zero point and saturates
+to [−128, 127]. With per-axis scales, use a vector matching the logical
+axis and provide the same number of zero points if present. Both Q and DQ
+map logical NCHW axes to the current physical layout.
+
+Set `YSCV_QDQ_ORDERED=1` before building a CPU model to investigate rounding
+differences in explicit QDQ graphs. See the [reduction order](../../docs/feature-flags.md#yscv_qdq_ordered)
+and compare pre-filter outputs as well as final detections.
+
+The wgpu planner preserves declared outputs and intermediates that other
+nodes read. Elementwise addition checks both shape and layout before using
+flat buffers. An equal number of elements alone cannot establish
+broadcast compatibility. Set `YSCV_GPU_FP32=1` before creating the backend
+for a float32 comparison.
+
 ## Capabilities
 
 - CPU `QLinearMatMul` with signed INT8 and scalar scales applies

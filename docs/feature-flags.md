@@ -141,6 +141,23 @@ constant weight DQ nodes for reload; dead quantized tensors/scales are pruned
 after fold/strip. Set `YSCV_QUANT_FAST=0` when debugging the fully explicit
 QDQ graph.
 
+<!-- @enthropy7, 2026-12-16: document opt-in reduction order. -->
+### `YSCV_QDQ_ORDERED`
+
+Set this variable to `1` before loading a model to diagnose CPU rounding
+near quantization thresholds. The execution plan selects this path for
+unfused, non-dilated 2D convolutions feeding `QuantizeLinear`. Ordinary
+convolutions reduce input channels first in the flattened order
+`[input channel, kernel row, kernel column]`, sum partial products in
+blocks of 128 and add bias last. Depthwise convolution with multiplier
+one visits taps in row order. Other grouped convolutions and explicit
+`QLinearConv` use the standard kernels.
+
+The extra packing and scratch storage can increase latency. Leave the
+variable unset for normal inference. For node comparisons, disable graph
+optimizations in the reference runtime. Differences in fused operators,
+math libraries or instruction sets can still affect rounding.
+
 ### `YSCV_QUANT_INT8_FAST`
 
 Runtime A/B knob for quantized ONNX execution. By default yscv folds

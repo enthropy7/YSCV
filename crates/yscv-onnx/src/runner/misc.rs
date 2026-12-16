@@ -34,20 +34,88 @@ pub(super) fn exec_identity(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), 
     Ok(())
 }
 
+// @enthropy7, 2026-12-16: validate both parameter arrays before indexing.
+// ONNX uses a logical axis even when the activation is stored in NHWC.
+fn quant_params<'a>(
+    node: &OnnxNode,
+    env: &'a TensorEnv,
+) -> Result<(&'a [f32], Option<&'a [f32]>), OnnxError> {
+    let scale = get_tensor(env, &node.name, &node.inputs[1])?.data();
+    let zero = node
+        .inputs
+        .get(2)
+        .filter(|s| !s.is_empty())
+        .map(|name| get_tensor(env, &node.name, name).map(Tensor::data))
+        .transpose()?;
+    if scale.is_empty() || zero.is_some_and(|zp| zp.len() != scale.len()) {
+        return Err(OnnxError::InvalidAttribute {
+            node: node.name.clone(),
+            attr: "scale/zero_point",
+        });
+    }
+    Ok((scale, zero))
+}
+
+fn quant_axis(
+    node: &OnnxNode,
+    shape: &[usize],
+    nhwc: bool,
+    len: usize,
+) -> Result<usize, OnnxError> {
+    let op = if node.op_type == "QuantizeLinear" {
+        "QuantizeLinear"
+    } else {
+        "DequantizeLinear"
+    };
+    let axis = normalize_axis(get_attr_int(node, Attr::Axis).unwrap_or(1), shape.len(), op)?;
+    let axis = if nhwc && shape.len() == 4 {
+        nchw_axis_to_nhwc(axis)
+    } else {
+        axis
+    };
+    if len != shape[axis] {
+        return Err(OnnxError::ScaleLenMismatch {
+            node: node.name.clone(),
+            len,
+            axis,
+            shape: shape.to_vec(),
+        });
+    }
+    Ok(axis)
+}
+
 pub(super) fn exec_quantize_linear(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
-    let scale = get_tensor(env, &node.name, &node.inputs[1])?;
-    let zero_point = if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
-        Some(get_tensor(env, &node.name, &node.inputs[2])?)
-    } else {
-        None
-    };
-
-    // Preserve the physical layout: an NHWC-resident activation quantizes to an
-    // NHWC-resident i8 tensor. `env.insert` clears the flag, so re-apply it.
+    let (scale, zero) = quant_params(node, env)?;
     let input_nhwc = env.is_nhwc(&node.inputs[0]);
-    let s = scale.data()[0];
-    let zp = zero_point.map_or(0.0f32, |t| t.data()[0]);
+    if scale.len() > 1 {
+        let axis = quant_axis(node, input.shape(), input_nhwc, scale.len())?;
+        let inner = input.shape()[axis + 1..].iter().product::<usize>().max(1);
+        // QuantTensor stores a single scale. Keep per-axis values in the
+        // normal float container so downstream consumers see all channels.
+        let mut out = Tensor::zeros(input.shape().to_vec())?;
+        for (i, (dst, src)) in out
+            .data_mut()
+            .chunks_exact_mut(inner)
+            .zip(input.data().chunks_exact(inner))
+            .enumerate()
+        {
+            let c = i % scale.len();
+            yscv_kernels::quantize_linear_f32_to_f32_i8_dispatch(
+                src,
+                scale[c],
+                zero.map_or(0.0, |zp| zp[c]),
+                dst,
+            );
+        }
+        env.insert(node.outputs[0].clone(), out);
+        if input_nhwc {
+            env.mark_nhwc(&node.outputs[0]);
+        }
+        return Ok(());
+    }
+    let s = scale[0];
+    let zp = zero.map_or(0.0, |t| t[0]);
     if !node
         .outputs
         .first()
@@ -102,130 +170,58 @@ pub(super) fn exec_dequantize_linear(
     node: &OnnxNode,
     env: &mut TensorEnv,
 ) -> Result<(), OnnxError> {
-    let scale = get_tensor(env, &node.name, &node.inputs[1])?;
-    let zero_point = if node.inputs.len() > 2 && !node.inputs[2].is_empty() {
-        Some(get_tensor(env, &node.name, &node.inputs[2])?)
+    let (scale, zero) = quant_params(node, env)?;
+    let (out, nhwc) = if let Some(input) = env.get_quant_i8(&node.inputs[0]) {
+        (
+            dequantize(node, &input.data, &input.shape, input.nhwc, scale, zero)?,
+            input.nhwc,
+        )
     } else {
-        None
+        let input = get_tensor(env, &node.name, &node.inputs[0])?;
+        let nhwc = env.is_nhwc(&node.inputs[0]);
+        (
+            dequantize(node, input.data(), input.shape(), nhwc, scale, zero)?,
+            nhwc,
+        )
     };
-
-    // ONNX axes refer to logical dimensions even when the activation
-    // stays NHWC through the QuantizeLinear / DequantizeLinear pair.
-    let channel_axis = |rank, nhwc| -> Result<usize, OnnxError> {
-        let axis = normalize_axis(
-            get_attr_int(node, Attr::Axis).unwrap_or(1),
-            rank,
-            "DequantizeLinear",
-        )?;
-        Ok(if nhwc && rank == 4 {
-            nchw_axis_to_nhwc(axis)
-        } else {
-            axis
-        })
-    };
-
-    if let Some(input) = env.get_quant_i8(&node.inputs[0]) {
-        let in_shape = input.shape.clone();
-        let input_nhwc = input.nhwc;
-        let scale_data = scale.data();
-        let data: Vec<f32> = if scale_data.len() == 1 {
-            let s = scale_data[0];
-            let zp = zero_point.map_or(0.0f32, |t| t.data()[0]);
-            input.data.iter().map(|&v| ((v as f32) - zp) * s).collect()
-        } else {
-            let axis = channel_axis(in_shape.len(), input_nhwc)?;
-            let chan = in_shape[axis];
-            if scale_data.len() != chan {
-                return Err(OnnxError::ScaleLenMismatch {
-                    node: node.name.clone(),
-                    len: scale_data.len(),
-                    axis,
-                    shape: in_shape.to_vec(),
-                });
-            }
-            let zp_storage: Vec<f32>;
-            let zp_data: &[f32] = match zero_point {
-                Some(t) => t.data(),
-                None => {
-                    zp_storage = vec![0.0_f32; chan];
-                    &zp_storage
-                }
-            };
-            let outer = in_shape[..axis].iter().product::<usize>();
-            let inner = in_shape[axis + 1..].iter().product::<usize>();
-            let mut out = vec![0.0_f32; input.data.len()];
-            for o in 0..outer {
-                for c in 0..chan {
-                    let s = scale_data[c];
-                    let zp = zp_data[c];
-                    let base = (o * chan + c) * inner;
-                    for i in 0..inner {
-                        out[base + i] = ((input.data[base + i] as f32) - zp) * s;
-                    }
-                }
-            }
-            out
-        };
-        let out = Tensor::from_vec(in_shape, data)?;
-        env.insert(node.outputs[0].clone(), out);
-        if input_nhwc {
-            env.mark_nhwc(&node.outputs[0]);
-        }
-        return Ok(());
-    }
-
-    let input_nhwc = env.is_nhwc(&node.inputs[0]);
-    let input = get_tensor(env, &node.name, &node.inputs[0])?;
-    let in_shape = input.shape();
-    let scale_data = scale.data();
-    let data: Vec<f32> = if scale_data.len() == 1 {
-        // Per-tensor.
-        let s = scale_data[0];
-        let zp = zero_point.map_or(0.0f32, |t| t.data()[0]);
-        input.data().iter().map(|&v| (v - zp) * s).collect()
-    } else {
-        // Per-channel along `axis` attribute (default 1 per ONNX spec, but
-        // most exporters write the attribute explicitly).
-        let axis = channel_axis(in_shape.len(), input_nhwc)?;
-        let chan = in_shape[axis];
-        if scale_data.len() != chan {
-            return Err(OnnxError::ScaleLenMismatch {
-                node: node.name.clone(),
-                len: scale_data.len(),
-                axis,
-                shape: in_shape.to_vec(),
-            });
-        }
-        let zp_storage: Vec<f32>;
-        let zp_data: &[f32] = match zero_point {
-            Some(t) => t.data(),
-            None => {
-                zp_storage = vec![0.0_f32; chan];
-                &zp_storage
-            }
-        };
-        let outer = in_shape[..axis].iter().product::<usize>();
-        let inner = in_shape[axis + 1..].iter().product::<usize>();
-        let in_data = input.data();
-        let mut out = vec![0.0_f32; in_data.len()];
-        for o in 0..outer {
-            for c in 0..chan {
-                let s = scale_data[c];
-                let zp = zp_data[c];
-                let base = (o * chan + c) * inner;
-                for i in 0..inner {
-                    out[base + i] = (in_data[base + i] - zp) * s;
-                }
-            }
-        }
-        out
-    };
-    let out = Tensor::from_vec(in_shape.to_vec(), data)?;
     env.insert(node.outputs[0].clone(), out);
-    if input_nhwc {
+    if nhwc {
         env.mark_nhwc(&node.outputs[0]);
     }
     Ok(())
+}
+
+fn dequantize<T: Copy + Into<f32>>(
+    node: &OnnxNode,
+    input: &[T],
+    shape: &[usize],
+    nhwc: bool,
+    scale: &[f32],
+    zero: Option<&[f32]>,
+) -> Result<Tensor, OnnxError> {
+    if scale.len() == 1 {
+        let s = scale[0];
+        let zp = zero.map_or(0.0, |t| t[0]);
+        let data = input.iter().map(|&v| (v.into() - zp) * s).collect();
+        return Ok(Tensor::from_vec(shape.to_vec(), data)?);
+    }
+    let axis = quant_axis(node, shape, nhwc, scale.len())?;
+    let inner = shape[axis + 1..].iter().product::<usize>().max(1);
+    let mut out = Tensor::zeros(shape.to_vec())?;
+    for (i, (dst, src)) in out
+        .data_mut()
+        .chunks_exact_mut(inner)
+        .zip(input.chunks_exact(inner))
+        .enumerate()
+    {
+        let c = i % scale.len();
+        let zp = zero.map_or(0.0, |t| t[c]);
+        let s = scale[c];
+        for (y, &x) in dst.iter_mut().zip(src) {
+            *y = (x.into() - zp) * s;
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn exec_dynamic_quantize_linear(
