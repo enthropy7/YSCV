@@ -38,7 +38,13 @@ pub fn conv2d_nhwc_indirect_padded(
     }
     let (batch, in_h, in_w, c_in) = (in_shape[0], in_shape[1], in_shape[2], in_shape[3]);
     let k_shape = kernel.shape();
-    let (kh, kw, _k_cin, c_out) = (k_shape[0], k_shape[1], k_shape[2], k_shape[3]);
+    let (kh, kw, k_cin, c_out) = (k_shape[0], k_shape[1], k_shape[2], k_shape[3]);
+    if k_cin != c_in {
+        return Err(KernelError::ConvChannelMismatch {
+            input_channels: c_in,
+            kernel_in_channels: k_cin,
+        });
+    }
 
     let out_h = (in_h + pad_top + pad_bottom - kh) / stride_h + 1;
     let out_w = (in_w + pad_left + pad_right - kw) / stride_w + 1;
@@ -749,7 +755,13 @@ pub fn conv2d_nhwc_padded(
     }
     let (batch, in_h, in_w, c_in) = (in_shape[0], in_shape[1], in_shape[2], in_shape[3]);
     let k_shape = kernel.shape();
-    let (kh, kw, _k_cin, c_out) = (k_shape[0], k_shape[1], k_shape[2], k_shape[3]);
+    let (kh, kw, k_cin, c_out) = (k_shape[0], k_shape[1], k_shape[2], k_shape[3]);
+    if k_cin != c_in {
+        return Err(KernelError::ConvChannelMismatch {
+            input_channels: c_in,
+            kernel_in_channels: k_cin,
+        });
+    }
 
     let padded_h = in_h + pad_top + pad_bottom;
     let padded_w = in_w + pad_left + pad_right;

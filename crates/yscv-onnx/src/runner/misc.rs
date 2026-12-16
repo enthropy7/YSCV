@@ -109,6 +109,21 @@ pub(super) fn exec_dequantize_linear(
         None
     };
 
+    // ONNX axes refer to logical dimensions even when the activation
+    // stays NHWC through the QuantizeLinear / DequantizeLinear pair.
+    let channel_axis = |rank, nhwc| -> Result<usize, OnnxError> {
+        let axis = normalize_axis(
+            get_attr_int(node, Attr::Axis).unwrap_or(1),
+            rank,
+            "DequantizeLinear",
+        )?;
+        Ok(if nhwc && rank == 4 {
+            nchw_axis_to_nhwc(axis)
+        } else {
+            axis
+        })
+    };
+
     if let Some(input) = env.get_quant_i8(&node.inputs[0]) {
         let in_shape = input.shape.clone();
         let input_nhwc = input.nhwc;
@@ -118,15 +133,7 @@ pub(super) fn exec_dequantize_linear(
             let zp = zero_point.map_or(0.0f32, |t| t.data()[0]);
             input.data.iter().map(|&v| ((v as f32) - zp) * s).collect()
         } else {
-            let axis = match node.attributes.get(&Attr::Axis) {
-                Some(crate::loader::OnnxAttribute::Int(a)) => *a,
-                _ => 1,
-            };
-            let axis = if axis < 0 {
-                (in_shape.len() as i64 + axis) as usize
-            } else {
-                axis as usize
-            };
+            let axis = channel_axis(in_shape.len(), input_nhwc)?;
             let chan = in_shape[axis];
             if scale_data.len() != chan {
                 return Err(OnnxError::ScaleLenMismatch {
@@ -167,6 +174,7 @@ pub(super) fn exec_dequantize_linear(
         return Ok(());
     }
 
+    let input_nhwc = env.is_nhwc(&node.inputs[0]);
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
     let in_shape = input.shape();
     let scale_data = scale.data();
@@ -178,15 +186,7 @@ pub(super) fn exec_dequantize_linear(
     } else {
         // Per-channel along `axis` attribute (default 1 per ONNX spec, but
         // most exporters write the attribute explicitly).
-        let axis = match node.attributes.get(&Attr::Axis) {
-            Some(crate::loader::OnnxAttribute::Int(a)) => *a,
-            _ => 1,
-        };
-        let axis = if axis < 0 {
-            (in_shape.len() as i64 + axis) as usize
-        } else {
-            axis as usize
-        };
+        let axis = channel_axis(in_shape.len(), input_nhwc)?;
         let chan = in_shape[axis];
         if scale_data.len() != chan {
             return Err(OnnxError::ScaleLenMismatch {
@@ -222,6 +222,9 @@ pub(super) fn exec_dequantize_linear(
     };
     let out = Tensor::from_vec(in_shape.to_vec(), data)?;
     env.insert(node.outputs[0].clone(), out);
+    if input_nhwc {
+        env.mark_nhwc(&node.outputs[0]);
+    }
     Ok(())
 }
 

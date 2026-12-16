@@ -95,6 +95,36 @@ fn conv2d_nhwc_rejects_channel_mismatch() {
 }
 
 #[test]
+fn padded_convolutions_reject_mismatched_channels() -> Result<(), yscv_tensor::TensorError> {
+    let input = Tensor::zeros(vec![1, 4, 4, 3])?;
+    let kernel = Tensor::zeros(vec![3, 3, 2, 4])?;
+    for conv in [
+        crate::conv2d_nhwc_padded,
+        crate::conv2d_nhwc_indirect_padded,
+    ] {
+        assert!(matches!(
+            conv(
+                &input,
+                &kernel,
+                None,
+                2,
+                2,
+                1,
+                1,
+                1,
+                1,
+                crate::Activation::None
+            ),
+            Err(KernelError::ConvChannelMismatch {
+                input_channels: 3,
+                kernel_in_channels: 2
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn conv2d_nhwc_rejects_kernel_larger_than_input() {
     let input = Tensor::from_vec(vec![1, 3, 3, 1], vec![0.0; 9]).unwrap();
     let kernel = Tensor::from_vec(vec![4, 3, 1, 1], vec![0.0; 12]).unwrap();

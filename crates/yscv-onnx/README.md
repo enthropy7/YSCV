@@ -54,6 +54,8 @@ A value of `0` requests automatic selection based on CPU topology.
 
 ## Capabilities
 
+- On CPU, `DequantizeLinear` preserves the internal NHWC layout of activations.
+  For per-channel scales, specify the axis in ONNX order (axis 1 for NCHW).
 - **ONNX rounding**. `Round` rounds halfway values to the nearest even integer.
   Signed INT8 `QuantizeLinear` rounds `x / scale` before adding the zero point.
 - `Slice` supports negative strides, `Flatten` accepts negative axes, and `Expand` preserves zero-length broadcast dimensions. `TopK` keeps values and indices in tensor order along any axis. `ArgMax` and `ArgMin` honor `select_last_index` when extrema tie.

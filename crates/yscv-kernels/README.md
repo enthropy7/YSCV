@@ -21,6 +21,8 @@ paths.
 - **Elementwise**: add, mul, relu, sigmoid, silu, gelu, mish, tanh, exp
 - **MatMul**: blocked GEMM + row GEMM, BLAS dispatch, f16 support (see below)
 - **Conv2d**: im2col + GEMM, depthwise SIMD, separable, transpose (see below)
+  Both `conv2d_nhwc_padded` and `conv2d_nhwc_indirect_padded` return
+  `KernelError::ConvChannelMismatch` if input and kernel channel counts differ.
 - **Pooling**: max, average, global average
 - **Normalization**: batch norm, layer norm, group norm, RMS norm
 - **Attention**: multi-head scaled dot-product

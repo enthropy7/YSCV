@@ -36,6 +36,45 @@ fn vec_init(name: &str, dims: Vec<i64>, data: Vec<f32>) -> onnx::TensorProto {
     }
 }
 
+#[test]
+fn qdq_preserves_nhwc_activations() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = lock_shared_state();
+    let nodes = vec![
+        onnx::NodeProto {
+            op_type: Some("QuantizeLinear".into()),
+            input: vec!["x".into(), "scale".into()],
+            output: vec!["q".into()],
+            ..Default::default()
+        },
+        onnx::NodeProto {
+            op_type: Some("DequantizeLinear".into()),
+            input: vec!["q".into(), "dq_scale".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        },
+    ];
+    let x = Tensor::from_vec(vec![1, 1, 3, 2], vec![1., 4., 2., 5., 3., 6.])?;
+    for (scales, expected) in [
+        (vec![1.], [1., 2., 3., 4., 5., 6.]),
+        (vec![1., 2.], [1., 2., 3., 8., 10., 12.]),
+    ] {
+        let bytes = build_minimal_onnx_model(
+            nodes.clone(),
+            vec![
+                scalar_init("scale", 1.),
+                vec_init("dq_scale", vec![scales.len() as i64], scales),
+            ],
+            vec!["x"],
+            vec!["y"],
+        );
+        let model = OnnxLoader::from_bytes(&bytes).build()?;
+        let outputs = crate::OnnxRunner::new(&model)?.run_nhwc(&[("x", &x)], &["x"])?;
+        assert_eq!(outputs["y"].shape(), &[1, 2, 1, 3]);
+        assert_eq!(outputs["y"].data(), expected);
+    }
+    Ok(())
+}
+
 fn build_qlinear_matmul_model(
     a_data: Vec<f32>,
     a_shape: Vec<i64>,

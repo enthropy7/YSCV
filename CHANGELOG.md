@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve internal NHWC layout and map per-channel axes in CPU
+  `DequantizeLinear`. A following convolution could interpret the image
+  width as the channel count and panic on externally quantized ONNX models.
+  Padded NHWC convolutions now reject mismatched channel counts before GEMM.
 - **ONNX residual addition.** Use the actual memory layout and shape
   for Conv + Add, including the optional ReLU. Mixed NCHW and NHWC
   inputs and broadcast operands now use the logical ONNX layout.
