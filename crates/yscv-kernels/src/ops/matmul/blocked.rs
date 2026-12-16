@@ -11,8 +11,8 @@ use super::*;
 
 /// Sequential blocked GEMM: 3-level cache blocking with MR×NR micro-kernel.
 /// If `pre_packed_b` is `Some`, uses it directly (load-time pre-packed kernel
-/// weights). Otherwise falls back to a thread-local runtime cache keyed by
-/// B's pointer — constant kernels still pay the pack cost only once per thread.
+/// weights). Otherwise reuse the previous runtime pack on this thread
+/// only if B has identical dimensions and contents.
 #[allow(unsafe_code)]
 pub(super) fn blocked_gemm_sequential(
     left: &[f32],
@@ -86,7 +86,7 @@ pub(super) fn blocked_gemm_8x8(
     let relu = matches!(epilogue.activation, Activation::Relu) as usize;
     let bias = epilogue.bias;
 
-    // Constant weight → pack [jt][k][8] once per thread, cached by pointer.
+    // Constant weight → pack [jt][k][8] once for consecutive calls with the same weight.
     // (The streaming PW-expand calls this per output row; a per-call pack
     // would erase the kernel win.)
     let bpack = get_or_pack_b_8x8(b, k, n);

@@ -124,3 +124,35 @@ fn exec_matmul_batched_4d() {
     // head 1: [[7+9, 8+9],[10+12, 11+12]] = [[16,17],[22,23]]
     assert_eq!(out.data(), &[4.0, 5.0, 10.0, 11.0, 16.0, 17.0, 22.0, 23.0]);
 }
+
+// @enthropy7, 2026-12-16. Exercise singleton axes on opposite operands
+// and the synthetic row/column dimensions used to multiply vectors.
+#[test]
+fn exec_matmul_broadcast_and_vectors() -> Result<(), Box<dyn std::error::Error>> {
+    let multiply = |a, b| {
+        run_single_op(
+            "MatMul",
+            vec![("a", a), ("b", b)],
+            vec![],
+            vec![],
+            vec!["a", "b"],
+            "y",
+        )
+    };
+    let a = Tensor::from_vec(vec![2, 1, 1, 2], vec![1., 2., 3., 4.])?;
+    let b = Tensor::from_vec(vec![1, 3, 2, 1], vec![1., 0., 0., 1., 1., 1.])?;
+    let out = multiply(a.clone(), b.clone());
+    assert_eq!(out.shape(), &[2, 3, 1, 1]);
+    assert_eq!(out.data(), &[1., 2., 3., 3., 4., 7.]);
+    let v = Tensor::from_vec(vec![2], vec![2., 3.])?;
+    let col = multiply(a, v.clone());
+    assert_eq!(col.shape(), &[2, 1, 1]);
+    assert_eq!(col.data(), &[8., 18.]);
+    let row = multiply(v.clone(), b);
+    assert_eq!(row.shape(), &[1, 3, 1]);
+    assert_eq!(row.data(), &[2., 3., 5.]);
+    let scalar = multiply(v.clone(), v);
+    assert!(scalar.shape().is_empty());
+    assert_eq!(scalar.data(), &[13.]);
+    Ok(())
+}

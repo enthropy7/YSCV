@@ -20,6 +20,11 @@ Explicit float16 I/O kernels also widen products before summation and
 round the output to float16. Host conversion preserves representable
 subnormals and rounds halfway values to the nearest even significand.
 
+For repeated CPU matrix products with constant weights, use
+`pack_b_for_session`. The fallback cache retains the last packed matrix
+per thread and layout. It checks dimensions and all input bits before reuse,
+so an update to a reused input buffer takes effect on the next call.
+
 ## Backends
 
 | Backend | Platform | How |

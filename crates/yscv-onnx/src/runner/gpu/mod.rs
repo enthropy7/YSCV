@@ -2077,20 +2077,27 @@ fn exec_matmul(
     let a_name = &node.inputs[0];
     let b_name = &node.inputs[1];
 
-    // Check rank — GPU matmul is 2D only; batched goes to CPU
-    let a_rank = gc
-        .get(a_name)
-        .map(|gt| gt.buf.shape().len())
-        .or_else(|| env.get(a_name).map(|t| t.rank()))
-        .unwrap_or(0);
-    let b_rank = gc
-        .get(b_name)
-        .map(|gt| gt.buf.shape().len())
-        .or_else(|| env.get(b_name).map(|t| t.rank()))
-        .unwrap_or(0);
+    // @enthropy7, 2026-12-16. The GPU shader advances both operands by
+    // one matrix per batch. Only equal batch shapes have that stride.
+    let shape = |key: &str| {
+        gc.get(key)
+            .map(|t| t.buf.shape())
+            .or_else(|| env.get(key).map(Tensor::shape))
+    };
+    let rank = match (shape(a_name), shape(b_name)) {
+        (Some(a @ [ab @ .., _, k]), Some(b @ [bb @ .., inner, _]))
+            if ab == bb && k == inner && !a.contains(&0) && !b.contains(&0) =>
+        {
+            a.len()
+        }
+        _ => {
+            inputs_to_cpu(gpu, node, env, gc)?;
+            return super::execute_node_cpu_fallback(node, env);
+        }
+    };
 
     // Batched matmul for rank > 2 (attention etc.)
-    if a_rank > 2 || b_rank > 2 {
+    if rank > 2 {
         to_gpu(gpu, a_name, env, gc);
         to_gpu(gpu, b_name, env, gc);
         let a_buf = gc.get(a_name);
@@ -2924,6 +2931,37 @@ mod tests {
                 .iter()
                 .all(|op| matches!(op, GpuExecAction::Normal))
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu device"]
+    fn gpu_matmul_broadcasts_independent_batch_axes() -> Result<(), OnnxError> {
+        let gpu = GpuBackend::new()?;
+        let tables = ConstEvalTables::default();
+        let mut env = TensorEnv::for_const_eval(&tables);
+        let mut gc = GpuCache::default();
+        let node = OnnxNode {
+            op_type: crate::OnnxOp::MatMul,
+            name: "batched".into(),
+            inputs: vec!["a".into(), "b".into()],
+            outputs: vec!["y".into()],
+            attributes: FxHashMap::default(),
+        };
+        env.insert(
+            "a".into(),
+            Tensor::from_vec(vec![2, 1, 1, 1], vec![2., 3.])?,
+        );
+        env.insert(
+            "b".into(),
+            Tensor::from_vec(vec![1, 3, 1, 1], vec![5., 7., 11.])?,
+        );
+        to_gpu(&gpu, "a", &env, &mut gc);
+        exec_matmul(&gpu, &node, &mut env, &mut gc)?;
+        to_cpu(&gpu, "y", &mut env, &mut gc)?;
+        let out = get_tensor(&env, "batched", "y")?;
+        assert_eq!(out.shape(), &[2, 3, 1, 1]);
+        assert_eq!(out.data(), &[10., 14., 22., 15., 21., 33.]);
         Ok(())
     }
 

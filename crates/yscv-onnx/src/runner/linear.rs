@@ -258,123 +258,90 @@ pub(super) fn exec_matmul(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), On
     let a = get_tensor(env, &node.name, &node.inputs[0])?;
     let b = get_tensor(env, &node.name, &node.inputs[1])?;
 
-    if a.rank() == 2 && b.rank() == 2 {
-        let m = a.shape()[0];
-        let k = a.shape()[1];
-        let n = b.shape()[1];
-        if k != b.shape()[0] {
-            return Err(OnnxError::IncompatibleShapes {
-                op: "MatMul",
-                left: a.shape().to_vec(),
-                right: b.shape().to_vec(),
-            });
-        }
-        let mut out_data = vec![0.0_f32; m * n];
-        yscv_kernels::matmul_2d_slices_fused_maybe_packed(
-            a.data(),
-            m,
-            k,
-            b.data(),
-            n,
-            &mut out_data,
-            env.prepacked_b(&node.inputs[1]),
-            yscv_kernels::GemmEpilogue::new(None, yscv_kernels::Activation::None),
-            yscv_kernels::ParallelMatmulConfig::default(),
-            None,
-        );
-        let out = Tensor::from_vec(vec![m, n], out_data)?;
-        env.insert(node.outputs[0].clone(), out);
-        return Ok(());
-    } else if a.rank() <= 2 && b.rank() <= 2 {
-        let out = matmul_2d(a, b)?;
-        env.insert(node.outputs[0].clone(), out);
-        return Ok(());
-    }
-
-    // Batched matmul: [..., M, K] @ [..., K, N] → [..., M, N]
-    // Delegates each 2D slice to matmul_2d (SIMD/blocked GEMM kernel).
-    let a_shape = a.shape();
-    let b_shape = b.shape();
-    let a_rank = a_shape.len();
-    let b_rank = b_shape.len();
-
-    let m = a_shape[a_rank - 2];
-    let k = a_shape[a_rank - 1];
-    let n = b_shape[b_rank - 1];
-
-    // Broadcast batch dimensions
-    let a_batch = &a_shape[..a_rank - 2];
-    let b_batch = &b_shape[..b_rank - 2];
-    let max_batch_rank = a_batch.len().max(b_batch.len());
-    let mut out_batch = Vec::with_capacity(max_batch_rank);
-    for i in 0..max_batch_rank {
-        let ad = if i < max_batch_rank - a_batch.len() {
-            1
-        } else {
-            a_batch[i - (max_batch_rank - a_batch.len())]
-        };
-        let bd = if i < max_batch_rank - b_batch.len() {
-            1
-        } else {
-            b_batch[i - (max_batch_rank - b_batch.len())]
-        };
-        out_batch.push(ad.max(bd));
-    }
-
-    let batch_size: usize = out_batch.iter().product::<usize>().max(1);
-    let a_mat_stride = m * k;
-    let b_mat_stride = k * n;
-    let out_mat_stride = m * n;
-    let a_data = a.data();
-    let b_data = b.data();
-    let a_batch_total: usize = a_batch.iter().product::<usize>().max(1);
-    let b_batch_total: usize = b_batch.iter().product::<usize>().max(1);
-
-    let mut out_data = vec![0.0f32; batch_size * out_mat_stride];
-    let packed_b = if b_batch_total == 1 {
-        env.prepacked_b(&node.inputs[1])
-    } else {
-        None
-    };
-    for batch_idx in 0..batch_size {
-        let a_idx = if a_batch_total == 1 {
-            0
-        } else {
-            batch_idx % a_batch_total
-        };
-        let b_idx = if b_batch_total == 1 {
-            0
-        } else {
-            batch_idx % b_batch_total
-        };
-        let a_slice = &a_data[a_idx * a_mat_stride..(a_idx + 1) * a_mat_stride];
-        let b_slice = &b_data[b_idx * b_mat_stride..(b_idx + 1) * b_mat_stride];
-        let dst = &mut out_data[batch_idx * out_mat_stride..(batch_idx + 1) * out_mat_stride];
-
-        // Zero-copy: call the fused GEMM slice path directly, no Tensor
-        // wrapping. This rank-3 path is the common LLM linear projection
-        // shape (`[1, seq, hidden] @ [hidden, out]`), so it must use the
-        // same parallel/prepacked-B route as rank-2 MatMul.
-        yscv_kernels::matmul_2d_slices_fused_maybe_packed(
-            a_slice,
-            m,
-            k,
-            b_slice,
-            n,
-            dst,
-            if b_idx == 0 { packed_b } else { None },
-            yscv_kernels::GemmEpilogue::new(None, yscv_kernels::Activation::None),
-            yscv_kernels::ParallelMatmulConfig::default(),
-            None,
-        );
-    }
-
-    let mut out_shape = out_batch;
-    out_shape.push(m);
-    out_shape.push(n);
-    let out = Tensor::from_vec(out_shape, out_data)?;
+    let out = matmul_inputs(a, b, env.prepacked_b(&node.inputs[1]))?;
     env.insert(node.outputs[0].clone(), out);
     Ok(())
+}
+
+// @enthropy7, 2026-12-16. Broadcast each leading axis independently.
+// Taking the flat batch index modulo the input count interleaves matrices
+// when a singleton axis follows a non-singleton one.
+fn matmul_inputs(
+    a: &Tensor,
+    b: &Tensor,
+    packed: Option<&yscv_kernels::PackedB>,
+) -> Result<Tensor, OnnxError> {
+    let bad_shape = || OnnxError::IncompatibleShapes {
+        op: "MatMul",
+        left: a.shape().to_vec(),
+        right: b.shape().to_vec(),
+    };
+    let (a_batch, m, k) = match a.shape() {
+        [k] => (&[][..], 1, *k),
+        [batch @ .., m, k] => (batch, *m, *k),
+        [] => return Err(bad_shape()),
+    };
+    let (b_batch, n) = match b.shape() {
+        [inner] if *inner == k => (&[][..], 1),
+        [batch @ .., inner, n] if *inner == k => (batch, *n),
+        _ => return Err(bad_shape()),
+    };
+    let rank = a_batch.len().max(b_batch.len());
+    let mut shape = Vec::with_capacity(rank + 2);
+    for i in 0..rank {
+        let dim = |dims: &[usize]| {
+            dims.get(i.wrapping_sub(rank - dims.len()))
+                .copied()
+                .unwrap_or(1)
+        };
+        shape.push(match (dim(a_batch), dim(b_batch)) {
+            (1, d) | (d, 1) => d,
+            (x, y) if x == y => x,
+            _ => return Err(bad_shape()),
+        });
+    }
+    if a.rank() > 1 {
+        shape.push(m);
+    }
+    if b.rank() > 1 {
+        shape.push(n);
+    }
+    let mut out = Tensor::zeros(shape.clone())?;
+    if out.is_empty() || k == 0 {
+        return Ok(out);
+    }
+    let batch_dims = &shape[..rank];
+    fn index(mut pos: usize, dims: &[usize], output: &[usize]) -> usize {
+        if dims == output {
+            return pos;
+        }
+        let (mut offset, mut stride) = (0, 1);
+        for (&d, &size) in dims.iter().rev().zip(output.iter().rev()) {
+            if d != 1 {
+                offset += pos % size * stride;
+            }
+            pos /= size;
+            stride *= d;
+        }
+        offset
+    }
+    for (i, dst) in out.data_mut().chunks_exact_mut(m * n).enumerate() {
+        let x = index(i, a_batch, batch_dims) * m * k;
+        let y = index(i, b_batch, batch_dims) * k * n;
+        yscv_kernels::matmul_2d_slices_fused_maybe_packed(
+            &a.data()[x..x + m * k],
+            m,
+            k,
+            &b.data()[y..y + k * n],
+            n,
+            dst,
+            if b_batch.is_empty() { packed } else { None },
+            yscv_kernels::GemmEpilogue::new(None, yscv_kernels::Activation::None),
+            yscv_kernels::ParallelMatmulConfig::default(),
+            None,
+        );
+    }
+    Ok(out)
 }
 
 pub(super) fn exec_einsum(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
@@ -484,25 +451,7 @@ pub(super) fn exec_qlinear_matmul(node: &OnnxNode, env: &mut TensorEnv) -> Resul
     };
     let centered_a = center(a, a_zp)?;
     let centered_b = center(b, b_zp)?;
-    let float_node = OnnxNode {
-        name: node.name.clone(),
-        op_type: "MatMul".into(),
-        inputs: vec!["__qa".into(), "__qb_mat".into()],
-        outputs: vec!["__qmm_out".into()],
-        attributes: FxHashMap::default(),
-    };
-    env.insert("__qa".into(), centered_a);
-    env.insert("__qb_mat".into(), centered_b);
-    exec_matmul(&float_node, env)?;
-    let mut out = env
-        .remove("__qmm_out")
-        .ok_or_else(|| OnnxError::MissingInput {
-            node: node.name.clone(),
-            input: "__qmm_out".into(),
-        })?;
-    env.remove("__qa");
-    env.remove("__qb_mat");
-
+    let mut out = matmul_inputs(&centered_a, &centered_b, None)?;
     requantize(out.data_mut());
     env.insert(node.outputs[0].clone(), out);
     Ok(())

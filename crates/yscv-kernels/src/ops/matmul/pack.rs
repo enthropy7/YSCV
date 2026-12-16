@@ -286,9 +286,7 @@ pub(super) fn pack_b_panel_nr12(
 }
 
 // ---------------------------------------------------------------------------
-// Packed-B cache: kernel weights are constant across inferences, so packing
-// them every call is pure waste. Cache the fully-packed form keyed by the B
-// buffer's pointer + (K, N) so repeat calls with the same kernel are free.
+// Packed B matrices for immutable weights and runtime operands.
 // ---------------------------------------------------------------------------
 
 /// One packed B contains every (pc_idx, jc_idx) block of a (K × N) matrix,
@@ -296,7 +294,7 @@ pub(super) fn pack_b_panel_nr12(
 ///
 /// Publicly exposed so the ONNX loader can pre-pack constant Conv/MatMul
 /// weights at session-create and hand them out as `Arc<PackedB>` — the
-/// per-inference hot path then skips both the fingerprint lookup and the
+/// per-inference hot path then skips both the content comparison and the
 /// pack itself. Pre-packed data is immutable after construction, so `PackedB`
 /// is `Send + Sync` (the internal `Vec<f32>` is never mutated post-build).
 pub struct PackedB {
@@ -518,13 +516,50 @@ pub(super) fn full_pack_b(b: &[f32], k: usize, n: usize) -> PackedB {
     }
 }
 
+// @enthropy7, 2026-12-16. A new frame can reuse an allocation with
+// identical first, middle and last elements. Verify the entire operand,
+// including signed zero. Keep only the last pack per layout and thread.
+struct LastPack<T> {
+    shape: (usize, usize),
+    bits: Vec<u32>,
+    packed: std::rc::Rc<T>,
+}
+
+impl<T> LastPack<T> {
+    fn get(
+        cache: &std::cell::RefCell<Option<Self>>,
+        b: &[f32],
+        k: usize,
+        n: usize,
+        pack: impl FnOnce(&[f32], usize, usize) -> T,
+    ) -> std::rc::Rc<T> {
+        let data = &b[..k * n];
+        if let Some(last) = cache.borrow().as_ref()
+            && last.shape == (k, n)
+            && last
+                .bits
+                .iter()
+                .copied()
+                .eq(data.iter().map(|x| x.to_bits()))
+        {
+            return last.packed.clone();
+        }
+        let packed = std::rc::Rc::new(pack(data, k, n));
+        cache.replace(Some(Self {
+            shape: (k, n),
+            bits: data.iter().map(|x| x.to_bits()).collect(),
+            packed: packed.clone(),
+        }));
+        packed
+    }
+}
+
 thread_local! {
-    /// Runtime cache for callers that don't pre-pack. Key includes a few
-    /// fingerprint samples of the B buffer so we don't return a stale pack
-    /// when a temporary buffer is reallocated at the same address.
-    static PACKED_B_CACHE: std::cell::RefCell<
-        rustc_hash::FxHashMap<(usize, usize, usize, u32, u32, u32), std::rc::Rc<PackedB>>,
-    > = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    static PACKED_B_CACHE: std::cell::RefCell<Option<LastPack<PackedB>>> = const { std::cell::RefCell::new(None) };
+    #[cfg(target_arch="aarch64")]
+    static PACKED_B_NR12_CACHE: std::cell::RefCell<Option<LastPack<PackedBNr12>>> = const { std::cell::RefCell::new(None) };
+    #[cfg(target_arch="aarch64")]
+    static PACKED_B_8X8_CACHE: std::cell::RefCell<Option<LastPack<Vec<f32>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// aarch64-only NR=12 packed B companion to `PackedB`. Shares the
@@ -536,8 +571,6 @@ pub(crate) struct PackedBNr12 {
     pub(crate) data: Vec<f32>,
     pub(crate) block_slots: usize,
     pub(crate) num_jc: usize,
-    pub(crate) k: usize,
-    pub(crate) n: usize,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -582,43 +615,12 @@ pub(super) fn full_pack_b_nr12(b: &[f32], k: usize, n: usize) -> PackedBNr12 {
         data,
         block_slots,
         num_jc,
-        k,
-        n,
     }
 }
 
 #[cfg(target_arch = "aarch64")]
-thread_local! {
-    static PACKED_B_NR12_CACHE: std::cell::RefCell<
-        rustc_hash::FxHashMap<
-            (usize, usize, usize, u32, u32, u32),
-            std::rc::Rc<PackedBNr12>,
-        >,
-    > = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
-}
-
-#[cfg(target_arch = "aarch64")]
 pub(super) fn get_or_pack_b_nr12(b: &[f32], k: usize, n: usize) -> std::rc::Rc<PackedBNr12> {
-    let ptr_key = b.as_ptr() as usize;
-    // Fingerprint 3 evenly-spaced elements so same-address re-allocations
-    // of different tensors don't silently alias. Matches the NR=8 cache.
-    let len = b.len().max(1);
-    let fp0 = if !b.is_empty() { b[0].to_bits() } else { 0 };
-    let fp1 = b[len / 2].to_bits();
-    let fp2 = b[len - 1].to_bits();
-    let key = (ptr_key, k, n, fp0, fp1, fp2);
-
-    PACKED_B_NR12_CACHE.with(|cache| {
-        if let Some(hit) = cache.borrow().get(&key)
-            && hit.k == k
-            && hit.n == n
-        {
-            return std::rc::Rc::clone(hit);
-        }
-        let packed = std::rc::Rc::new(full_pack_b_nr12(b, k, n));
-        cache.borrow_mut().insert(key, std::rc::Rc::clone(&packed));
-        packed
-    })
+    PACKED_B_NR12_CACHE.with(|cache| LastPack::get(cache, b, k, n, full_pack_b_nr12))
 }
 
 thread_local! {
@@ -661,57 +663,24 @@ pub(super) fn with_packed_a_tls<R>(pa_size: usize, f: impl FnOnce(&mut [f32]) ->
 }
 
 pub(super) fn get_or_pack_b(b: &[f32], k: usize, n: usize) -> std::rc::Rc<PackedB> {
-    // Cache key = (pointer, K, N) ALONE is unsound: if the caller hands us a
-    // temporary buffer (e.g. a per-inference layout-converted kernel), the
-    // allocator can reuse the same address across calls with different data.
-    // Fingerprint a few sample f32 values so we detect aliasing and re-pack.
-    let key_ptr = b.as_ptr() as usize;
-    let sample0 = b.first().copied().unwrap_or(0.0).to_bits();
-    let sample1 = b.get(b.len() / 2).copied().unwrap_or(0.0).to_bits();
-    let sample2 = b.last().copied().unwrap_or(0.0).to_bits();
-    let key = (key_ptr, k, n, sample0, sample1, sample2);
-    PACKED_B_CACHE.with(|cache| {
-        if let Some(rc) = cache.borrow().get(&key) {
-            return rc.clone();
-        }
-        let packed = std::rc::Rc::new(full_pack_b(b, k, n));
-        cache.borrow_mut().insert(key, packed.clone());
-        packed
-    })
+    PACKED_B_CACHE.with(|cache| LastPack::get(cache, b, k, n, full_pack_b))
 }
 
-// NR=8 tile-major B-pack for the pipelined 8×8 kernel: [n/8][k][8] (k-major,
-// 8 cols per k). Cached by pointer+fingerprint so the per-row streaming PW-
-// expand packs the constant weight once per thread (not once per call).
-#[cfg(target_arch = "aarch64")]
-thread_local! {
-    static PACKED_B_8X8_CACHE: std::cell::RefCell<
-       rustc_hash::FxHashMap<(usize, usize, usize, u32, u32, u32), std::rc::Rc<Vec<f32>>>,
-    > = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
-}
-
+// NR=8 tile-major B pack for the pipelined 8×8 kernel, [n/8][k][8].
 #[cfg(target_arch = "aarch64")]
 pub(super) fn get_or_pack_b_8x8(b: &[f32], k: usize, n: usize) -> std::rc::Rc<Vec<f32>> {
-    let key_ptr = b.as_ptr() as usize;
-    let s0 = b.first().copied().unwrap_or(0.0).to_bits();
-    let s1 = b.get(b.len() / 2).copied().unwrap_or(0.0).to_bits();
-    let s2 = b.last().copied().unwrap_or(0.0).to_bits();
-    let key = (key_ptr, k, n, s0, s1, s2);
     PACKED_B_8X8_CACHE.with(|cache| {
-        if let Some(rc) = cache.borrow().get(&key) {
-            return rc.clone();
-        }
-        let nt = n / 8;
-        let mut bpack = vec![0.0f32; n * k];
-        for jt in 0..nt {
-            let base = jt * k * 8;
-            for kk in 0..k {
-                let src = kk * n + jt * 8;
-                bpack[base + kk * 8..base + kk * 8 + 8].copy_from_slice(&b[src..src + 8]);
+        LastPack::get(cache, b, k, n, |b, k, n| {
+            let nt = n / 8;
+            let mut bpack = vec![0.0f32; n * k];
+            for jt in 0..nt {
+                let base = jt * k * 8;
+                for kk in 0..k {
+                    let src = kk * n + jt * 8;
+                    bpack[base + kk * 8..base + kk * 8 + 8].copy_from_slice(&b[src..src + 8]);
+                }
             }
-        }
-        let packed = std::rc::Rc::new(bpack);
-        cache.borrow_mut().insert(key, packed.clone());
-        packed
+            bpack
+        })
     })
 }

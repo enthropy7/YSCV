@@ -649,23 +649,27 @@ fn infer_matmul(shapes: &ShapeMap, node: &OnnxNode) -> Result<Vec<TensorShape>, 
         .ok_or_else(|| ShapeError::MissingInputShape {
             name: node.inputs[1].clone(),
         })?;
-    if a.rank() < 2 || b.rank() < 2 {
+    if a.rank() < 1 || b.rank() < 1 {
         return Err(ShapeError::RankTooSmall {
             op_type: node.op_type.to_string(),
-            min: 2,
+            min: 1,
             actual: a.rank().min(b.rank()),
         });
     }
     let a_batch = TensorShape {
-        dims: a.dims[..a.rank() - 2].to_vec(),
+        dims: a.dims[..a.rank().saturating_sub(2)].to_vec(),
     };
     let b_batch = TensorShape {
-        dims: b.dims[..b.rank() - 2].to_vec(),
+        dims: b.dims[..b.rank().saturating_sub(2)].to_vec(),
     };
     let batch = broadcast_shapes(&a_batch, &b_batch)?.dims;
     let mut dims = batch;
-    dims.push(a.dims[a.rank() - 2]);
-    dims.push(b.dims[b.rank() - 1]);
+    if a.rank() > 1 {
+        dims.push(a.dims[a.rank() - 2]);
+    }
+    if b.rank() > 1 {
+        dims.push(b.dims[b.rank() - 1]);
+    }
     Ok(vec![TensorShape { dims }])
 }
 

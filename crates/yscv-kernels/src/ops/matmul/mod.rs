@@ -412,7 +412,7 @@ pub(crate) unsafe fn dw3s2_creuse_neon(
 /// Sequential blocked GEMM with a bias/activation epilogue, routed straight to
 /// `blocked_gemm_sequential` (8×12 NEON asm microkernel + cached B-pack). The
 /// streaming PW-expand uses this — the broadcast kernel runs ~2.4× slower on
-/// the same `[in_w, c_in] × [c_in, c_exp]` shape. B-pack is cached by pointer
+/// the same `[in_w, c_in] × [c_in, c_exp]` shape. B-pack is cached by content
 /// via `get_or_pack_b`, so the per-row calls share one packed weight.
 #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
 pub fn matmul_2d_slices_blocked_fused(

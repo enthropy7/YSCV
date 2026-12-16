@@ -65,6 +65,11 @@ Set `YSCV_QDQ_ORDERED=1` before building a CPU model to investigate rounding
 differences in explicit QDQ graphs. See the [reduction order](../../docs/feature-flags.md#yscv_qdq_ordered)
 and compare pre-filter outputs as well as final detections.
 
+`MatMul` broadcasts leading dimensions from the right. For example,
+`[2,1,M,K] × [1,3,K,N]` produces `[2,3,M,N]`. A vector on the left
+contributes no row dimension. A vector on the right contributes no column
+dimension. The wgpu runner delegates vector and broadcast cases to CPU.
+
 The wgpu planner preserves declared outputs and intermediates that other
 nodes read. Elementwise addition checks both shape and layout before using
 flat buffers. An equal number of elements alone cannot establish

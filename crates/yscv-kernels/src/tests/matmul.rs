@@ -991,3 +991,21 @@ fn asm_4x24_conv_add_relu_tracker_shape() {
         reference[max_i],
     );
 }
+
+// @enthropy7, 2026-12-16. Attention reuses the same allocation across
+// frames. The first, middle and last elements can all stay zero.
+#[test]
+fn matmul_reused_rhs_observes_interior_updates() {
+    const N: usize = 64;
+    let a = vec![1.; N * N];
+    let mut b = vec![0.; N * N];
+    let mut output = vec![0.; N * N];
+    for value in [0., 7., -3., 0.] {
+        b[N + 1] = value;
+        crate::matmul_2d_slices(&a, N, N, &b, N, &mut output);
+        for row in output.as_chunks::<N>().0 {
+            assert_eq!(row[1], value);
+            assert_eq!(row[0], 0.);
+        }
+    }
+}
