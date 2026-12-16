@@ -1,6 +1,6 @@
 //! H.264 YUV-to-RGB conversion, deinterlacing, and FMO helpers.
 
-use super::h264_params::{Pps, Sps};
+use super::h264_params::{H264Vui, Pps, Sps};
 use crate::VideoError;
 
 // ---------------------------------------------------------------------------
@@ -309,21 +309,142 @@ pub fn mono_to_rgb8(y_plane: &[u8], width: usize, height: usize) -> Result<Vec<u
     Ok(rgb)
 }
 
-/// Dispatches YUV-to-RGB conversion based on `chroma_format_idc`.
-pub(crate) fn yuv_to_rgb8_by_format(
-    y_plane: &[u8],
-    u_plane: &[u8],
-    v_plane: &[u8],
-    width: usize,
-    height: usize,
-    chroma_format_idc: u32,
-) -> Result<Vec<u8>, VideoError> {
-    match chroma_format_idc {
-        0 => mono_to_rgb8(y_plane, width, height),
-        1 => yuv420_to_rgb8(y_plane, u_plane, v_plane, width, height),
-        2 => yuv422_to_rgb8(y_plane, u_plane, v_plane, width, height),
-        3 => yuv444_to_rgb8(y_plane, u_plane, v_plane, width, height),
-        _ => yuv420_to_rgb8(y_plane, u_plane, v_plane, width, height),
+// @enthropy7, 2026-12-16: apply SPS color metadata only to decoded pictures.
+// Raw conversion APIs have no SPS and keep their original interpretation.
+impl H264Vui {
+    // Precompute Q14 gains once per picture. Center both chroma channels
+    // before scaling. Clamp after combining the luma and chroma terms.
+    fn converter(self, bits: u8) -> impl Fn(i32, i32, i32) -> [i32; 3] {
+        let (kr, kb) = match self.matrix {
+            1 => (0.2126, 0.0722), // BT.709
+            4 => (0.30, 0.11),     // FCC
+            7 => (0.2122, 0.0865), // SMPTE 240M
+            9 => (0.2627, 0.0593), // BT.2020 non-constant luminance
+            _ => (0.299, 0.114),   // BT.601, including unspecified matrix
+        };
+        let kg = 1.0 - kr - kb;
+        let shift = bits - 8;
+        let max = (1 << bits) - 1;
+        let (black, luma_range, chroma_range) = if self.full_range {
+            (0, max, max)
+        } else {
+            (16 << shift, 219 << shift, 224 << shift)
+        };
+        let gain = |factor: f64, range: i32| {
+            (factor * f64::from(max) * 16384.0 / f64::from(range)).round() as i32
+        };
+        let cy = gain(1.0, luma_range);
+        let rv = gain(2.0 * (1.0 - kr), chroma_range);
+        let bu = gain(2.0 * (1.0 - kb), chroma_range);
+        let gu = gain(2.0 * kb * (1.0 - kb) / kg, chroma_range);
+        let gv = gain(2.0 * kr * (1.0 - kr) / kg, chroma_range);
+        move |y, u, v| {
+            let y = (y - black) * cy + 8192;
+            let u = u - (128 << shift);
+            let v = v - (128 << shift);
+            [y + rv * v, y - gu * u - gv * v, y + bu * u].map(|value| (value >> 14).clamp(0, max))
+        }
+    }
+
+    pub(crate) fn rgb8(
+        self,
+        [y, u, v]: [&[u8]; 3],
+        [stride_y, stride_c]: [usize; 2],
+        w: usize,
+        h: usize,
+        format: u32,
+    ) -> Result<Vec<u8>, VideoError> {
+        use rayon::prelude::*;
+
+        let (cw, ch) = chroma_dimensions(w, h, format);
+        if w == 0
+            || h == 0
+            || stride_y < w
+            || stride_c < cw
+            || y.len() < (h - 1) * stride_y + w
+            || u.len().min(v.len()) < ch.saturating_sub(1) * stride_c + cw
+            || format > 3
+            || (matches!(format, 1 | 2) && !w.is_multiple_of(2))
+            || (format == 1 && !h.is_multiple_of(2))
+        {
+            return Err(VideoError::InvalidDimensions {
+                what: "H.264 picture",
+                width: w,
+                height: h,
+            });
+        }
+        let pixel = self.converter(8);
+        let mut rgb = vec![0; w * h * 3];
+        let row = |(r, dst): (usize, &mut [u8])| {
+            let luma = &y[r * stride_y..r * stride_y + w];
+            let base = (r >> usize::from(format == 1)) * stride_c;
+            if matches!(format, 1 | 2) {
+                let (pixels, tail) = dst.as_chunks_mut::<24>();
+                let (lumas, rest) = luma.as_chunks::<8>();
+                let (cb, cb_tail) = u[base..base + cw].as_chunks::<4>();
+                let (cr, cr_tail) = v[base..base + cw].as_chunks::<4>();
+                for (((out, ys), us), vs) in pixels.iter_mut().zip(lumas).zip(cb).zip(cr) {
+                    // Separate the eight channel calculations from RGB interleaving
+                    // so the compiler can vectorize the fixed-point products.
+                    let mut r = [0; 8];
+                    let mut g = [0; 8];
+                    let mut b = [0; 8];
+                    for i in 0..8 {
+                        [r[i], g[i], b[i]] =
+                            pixel(ys[i].into(), us[i / 2].into(), vs[i / 2].into())
+                                .map(|x| x as u8);
+                    }
+                    for i in 0..8 {
+                        out[i * 3..i * 3 + 3].copy_from_slice(&[r[i], g[i], b[i]]);
+                    }
+                }
+                for (i, dst) in tail.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let values =
+                        pixel(rest[i].into(), cb_tail[i / 2].into(), cr_tail[i / 2].into());
+                    dst.copy_from_slice(&values.map(|c| c as u8));
+                }
+            } else {
+                for (x, (out, &sample)) in
+                    dst.as_chunks_mut::<3>().0.iter_mut().zip(luma).enumerate()
+                {
+                    let (cb, cr) = if format == 0 {
+                        (128, 128)
+                    } else {
+                        (u[base + x], v[base + x])
+                    };
+                    out.copy_from_slice(
+                        &pixel(sample.into(), cb.into(), cr.into()).map(|c| c as u8),
+                    );
+                }
+            }
+        };
+        if y.len() < 65_536 {
+            rgb.chunks_exact_mut(3 * w).enumerate().for_each(row);
+        } else {
+            rgb.par_chunks_mut(3 * w)
+                .with_min_len(8)
+                .enumerate()
+                .for_each(row);
+        }
+        Ok(rgb)
+    }
+
+    pub(crate) fn rgb10(self, [y, u, v]: &[Vec<u16>; 3], width: usize) -> Vec<u16> {
+        use rayon::prelude::*;
+
+        let pixel = self.converter(10);
+        let mut rgb = vec![0; y.len() * 3];
+        rgb.par_chunks_mut(width * 3)
+            .with_min_len(16)
+            .enumerate()
+            .for_each(|(r, dst)| {
+                for (x, out) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let i = (r / 2) * (width / 2) + x / 2;
+                    let values = pixel(y[r * width + x].into(), u[i].into(), v[i].into());
+                    out.copy_from_slice(&values.map(|c| (c as u16) << 6));
+                }
+            });
+        rgb
     }
 }
 
@@ -1799,6 +1920,84 @@ unsafe fn yuyv_to_rgb8_sse2(data: &[u8], w: usize, h: usize, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_uses_sps_signal_range_and_matrix() -> Result<(), VideoError> {
+        use super::super::h264_params::parse_sps_details;
+
+        // Baseline 64x64 SPS with absent signal type, full range and limited BT.709.
+        let (_, _, default) = parse_sps_details(&[
+            0x42, 0xc0, 10, 0xdc, 0x42, 0x6c, 4, 0x40, 0, 0, 3, 0, 0x40, 0, 0, 3, 0, 0x83, 0xc4,
+            0x89, 0xe0,
+        ])?;
+        let (_, _, full) = parse_sps_details(&[
+            0x42, 0xc0, 10, 0xdc, 0x42, 0x6c, 5, 0xb2, 0, 0, 3, 0, 2, 0, 0, 3, 0, 4, 0x1e, 0x24,
+            0x4f,
+        ])?;
+        let (_, _, hd) = parse_sps_details(&[
+            0x42, 0xc0, 10, 0xdc, 0x42, 0x6c, 5, 0x48, 8, 8, 10, 0, 0, 3, 0, 2, 0, 0, 3, 0, 4,
+            0x1e, 0x24, 0x4f,
+        ])?;
+        let gray = [16, 235, 0, 255];
+        assert_eq!(
+            default.rgb8([&gray, &[128], &[128]], [2, 1], 2, 2, 1)?,
+            [0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255]
+        );
+        assert_eq!(
+            full.rgb8([&gray, &[128], &[128]], [2, 1], 2, 2, 1)?,
+            [16, 16, 16, 235, 235, 235, 0, 0, 0, 255, 255, 255]
+        );
+        assert_eq!(hd.matrix, 1);
+        assert_eq!(hd.converter(8)(63, 102, 240), [255, 1, 0]);
+        assert_eq!(default.converter(8)(81, 90, 240), [254, 0, 0]);
+        let planes = [vec![64, 940, 64, 940], vec![512], vec![512]];
+        assert_eq!(
+            hd.rgb10(&planes, 2),
+            [0, 0, 0, 65472, 65472, 65472].repeat(2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn padded_decoder_rows_match_color_equation() -> Result<(), VideoError> {
+        for (w, h) in [(2, 2), (18, 8), (322, 240)] {
+            let stride = w + 16;
+            let y = pattern(stride * h, 54);
+            let u = pattern(stride * h / 4, 17);
+            let v = pattern(stride * h / 4, 71);
+            for (matrix, kr, kb) in [(6, 0.299, 0.114), (1, 0.2126, 0.0722), (9, 0.2627, 0.0593)] {
+                for full_range in [false, true] {
+                    let vui = H264Vui {
+                        matrix,
+                        full_range,
+                        ..H264Vui::DEFAULT
+                    };
+                    let rgb = vui.rgb8([&y, &u, &v], [stride, stride / 2], w, h, 1)?;
+                    for (i, pixel) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                        let (r, x) = (i / w, i % w);
+                        let c = (r / 2) * (stride / 2) + x / 2;
+                        let yy = f64::from(y[r * stride + x]);
+                        let yy = if full_range {
+                            yy
+                        } else {
+                            (yy - 16.0) * 255.0 / 219.0
+                        };
+                        let chroma = |value| {
+                            (f64::from(value) - 128.0)
+                                * if full_range { 1.0 } else { 255.0 / 224.0 }
+                        };
+                        let red = yy + 2.0 * (1.0 - kr) * chroma(v[c]);
+                        let blue = yy + 2.0 * (1.0 - kb) * chroma(u[c]);
+                        let green = (yy - kr * red - kb * blue) / (1.0 - kr - kb);
+                        for (a, b) in pixel.iter().zip([red, green, blue]) {
+                            assert!(a.abs_diff(b.round().clamp(0.0, 255.0) as u8) <= 1);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// A byte pattern that walks the whole 0..=255 range, so the conversions are
     /// exercised where they saturate as well as where they do not.

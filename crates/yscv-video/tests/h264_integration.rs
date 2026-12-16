@@ -1,15 +1,13 @@
 //! H.264 integration tests against committed test fixtures.
 //!
-//! Runs end-to-end through `Mp4VideoReader::open` → `next_frame()` against
-//! pre-generated Constrained Baseline (CAVLC) clips at `tests/fixtures/h264/`.
-//! The clips are encoded with deblocking disabled, so the decoder's
-//! reconstruction can be compared *bit-exactly* against an ffmpeg-decoded YUV
-//! reference (converted through the same YUV→RGB path the decoder uses). This
-//! locks in the intra and inter (P-slice) decode paths — the issue #20
-//! regression.
+//! @enthropy7, 2026-12-16: derive reference RGB from FFmpeg YUV with
+//! independent limited-range BT.601 Q14 conversion. The High 10 hashes
+//! use yuv420p10le, black 64, neutral 512 and coefficients 19133, 26226,
+//! 6438, 13359, 33148. Shift RGB10 right two for RGB8 or left six for
+//! little-endian RGB16 before hashing each frame in display order.
 
 use std::path::PathBuf;
-use yscv_video::{Mp4VideoReader, VideoCodec, parse_mp4_boxes, yuv420_to_rgb8};
+use yscv_video::{Mp4VideoReader, VideoCodec, parse_mp4_boxes};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -25,19 +23,19 @@ fn software_h264_high10_intra_matches_ffmpeg() -> Result<(), Box<dyn std::error:
         (
             "high10_i_cabac_slices_176x142.mp4",
             [
-                (0xe30c70a2d6faf3f2, 0x460ebae727748259),
-                (0x38b23650922397b5, 0x960aa294d3e3b1d7),
-                (0xc744a5610e78c969, 0xbe8377dd0b338ce8),
-                (0xc565b114a9135c5c, 0x36d7c4c836c60b79),
+                (0x25acee8d5f005d68, 0x731ef80a996c8064),
+                (0xefb546ba087c4303, 0x85f403b7d39923bd),
+                (0x93e273b35377233c, 0xeaf5b59195be9888),
+                (0x825c73ca9c7c1027, 0x342cbcd4a5d845b5),
             ],
         ),
         (
             "high10_i_cavlc_qp50_176x142.mp4",
             [
-                (0xd123b8b4ab24f2c1, 0x09bebe189ffc278f4),
-                (0x59098af4125a8b31, 0x65610f9f60d6e8db),
-                (0xd7bee4e28cbb92bc, 0xd7660fe0bb3eb569),
-                (0x3e8a02a6a01aea2d, 0x4c234f635e732508),
+                (0x33282d29b2410b0f, 0xa6ae233c26f0300f),
+                (0x3e6d94002a2c3bba, 0x99e12b147d45275c),
+                (0x857277a42326d291, 0x66faf9b3ea77a2eb),
+                (0xc00fc02dc0e39fee, 0x2b4facb1df99f350),
             ],
         ),
     ];
@@ -72,48 +70,48 @@ fn software_h264_high10_inter_matches_ffmpeg() -> Result<(), Box<dyn std::error:
         (
             "high10_b_temporal_176x142.mp4",
             &[
-                (0x079f16a2dbb6cf1a, 0x4c5e1f8ec331db7b),
-                (0x94f5a25ed4599edb, 0x8240b07cd087fb8d),
-                (0x3155812d08533b0d, 0xf8e2e42fabd52272),
-                (0x12190d47e62165cf, 0x718a523ef0bee453),
-                (0x81ca7ea970f11f22, 0x1834bdcdcf135b62),
-                (0x5f8a69d1588ec26c, 0x1683c0a7eeab05cf),
-                (0xe2a3567c05188c34, 0xb07a234504c44de6),
-                (0x225e0509a20d02f3, 0x90e1b4efd8c63e68),
-                (0xd3b3e166a903475f, 0x1a4b16935fcab983),
-                (0x867449497f0dd33c, 0xe33548f8f7847959),
-                (0x80729f0530178a09, 0x9be0796da88e3dff),
-                (0x380e7b9bea8c0371, 0x0e4f261bd6254d76),
-                (0x813199b2c7f7a8c7, 0x120f76ccfa1d1034),
-                (0x72f841b3ff14e452, 0x9db9b3abbafedd4d),
-                (0x2124f12961b23d6b, 0x61687628d32f3ff3),
-                (0x1d7153c708ca2c1e, 0x9c0a79453bad2bb2),
-                (0xbfb131de9a23f2cc, 0x979c2444e1d3523b),
-                (0x418ad38c674d8aee, 0x3143755c9b38d198),
-                (0xc5fcdcf18d781709, 0x81b2973a15f56d56),
-                (0x7a8ba4e5775d4ba2, 0x79a677b8545d3678),
-                (0x0726c298e664c8a8, 0x38d2eb44cb44bc09),
-                (0xaa4482fce1a5e66a, 0x07499dc5bff17afb),
-                (0x69e1719be1280fbe, 0x1e3572c058db189c),
+                (0x988d74e89d56744f, 0xf5911296ba624ea3),
+                (0x1d48799c667e8bcf, 0x9af0b7d0da50e51b),
+                (0x90acfcc81b25eef9, 0xab41b34452f2ce05),
+                (0x8c5db35b6ed9aec4, 0x047aafc8364c9f9e),
+                (0x494942ccc1205681, 0x044486bae11f19d1),
+                (0x9166151a08996bc7, 0xba01f878b7aebe13),
+                (0x8a5ce84bc745270f, 0x1c2852a346fed5ab),
+                (0xc81511bf5a3fd97b, 0x16299fdc3f108c53),
+                (0x1ffcb082c42c2875, 0x3eb07b15dbe339b7),
+                (0x150f2960c6764a08, 0x32135f2f20f338f2),
+                (0xd9a55c10bb9f0a55, 0x873547f0f299f835),
+                (0x2b4152eb2f99a9e2, 0x4fab9b697b6c6e78),
+                (0x39dab252d0dc13d7, 0x148e741029f6cedd),
+                (0xf2652b103bc6143e, 0x74588c19b91f82ba),
+                (0x580ffe6703bfa1ee, 0x3703087821e09034),
+                (0x4e383bc60441e9c0, 0x4c12a3b14c69d844),
+                (0x53fe898b9072470a, 0x52bcc986c45b00fc),
+                (0x9a9907e9374fba9b, 0x8bdbec5e10626431),
+                (0xaf47cf21bda242db, 0x5b9dd028a707be39),
+                (0x3b2cddf174975f0d, 0x449535c72465f94b),
+                (0x86516b1ee9911486, 0x54d0e9905cc67788),
+                (0xe0704d00ff00a997, 0xff8277cd708d7f13),
+                (0xd1f5fee7de816a7d, 0xd71a093f0c703779),
             ],
         ),
         (
             "high10_b_cavlc_176x142.mp4",
             &[
-                (0xc7069758de95320b, 0xe2101cd5ab4efbd1),
-                (0x6f5620e03b8b80fc, 0x154da75f0ea3f7ab),
-                (0x480ce945a0a57e28, 0x0afeee8c1397f4b8),
-                (0xb3f0ff1ff95b093c, 0x3e0586f08471062b),
-                (0xa6df94d8789eb4fd, 0x7e164c4d567a3477),
-                (0xfcc0738842de38d5, 0x99d5f8c3d0b95423),
-                (0xab4ac19586ba16a9, 0xef4c8866e2f14688),
-                (0x0abe0c0da690b200, 0xb11941e76b51ea3a),
-                (0xa473a28817784214, 0x20da1bb88d337d90),
-                (0x8fc514f1fee3144f, 0xd46fc6f4b7fb38a4),
-                (0xf8e328dea1fac99b, 0x2324a0352fd662d9),
-                (0x4819fba2bebcb55b, 0xaae2eb6268a761ca),
-                (0xeab80a905b08455d, 0x80deed0c49bcd8e4),
-                (0x1b27f78a00de4efb, 0xa512c0abe258680a),
+                (0x2a9dd47dcd82f693, 0x2f94c47f4aadb135),
+                (0x8fd09ed18dfdc329, 0xe7aa6851be51513f),
+                (0xf641bea1d8722d7e, 0x37caa8387822ab90),
+                (0x3463b32d58404029, 0xdfcce82dafe11451),
+                (0x9af581fb352a5919, 0x8fd622cfd37f27c1),
+                (0x64fa724eae545fcd, 0x1df5421998a3bee7),
+                (0x27eb5a06a2a14e4c, 0xf8bb8b95bade61a2),
+                (0xdd90ef2451ad3e51, 0x438fa0b75198165d),
+                (0x80a54222fce11161, 0xfd3921e8dcc86765),
+                (0x889a928f44a6890b, 0x16f847c067dd39f5),
+                (0x155eede74cfa1183, 0x953747b44cc51e77),
+                (0x108bf28f836b6007, 0x5c31c31d7bfd8e1f),
+                (0x7ca09a1b8f762d0f, 0x01688f354574562b),
+                (0xfbc8793a19441436, 0x9d2f90de5902387a),
             ],
         ),
     ];
@@ -184,8 +182,7 @@ fn vaapi_h264_high_b_frames_match_ffmpeg() -> Result<(), Box<dyn std::error::Err
 }
 
 /// Decodes every frame of `clip` and asserts each matches the corresponding
-/// frame of the raw yuv420p reference bit-exactly (through the decoder's own
-/// YUV→RGB conversion, so the comparison isolates entropy + reconstruction).
+/// frame of the raw yuv420p reference converted to limited-range BT.601 RGB.
 fn assert_clip_bit_exact(clip: &str, reference: &str, w: usize, h: usize, expect_frames: usize) {
     let path = fixture(clip);
     assert!(path.exists(), "fixture missing: {}", path.display());
@@ -206,7 +203,18 @@ fn assert_clip_bit_exact(clip: &str, reference: &str, w: usize, h: usize, expect
             &ref_yuv[base + w * h..base + w * h + cw * ch],
             &ref_yuv[base + w * h + cw * ch..base + frame_bytes],
         );
-        let ref_rgb = yuv420_to_rgb8(y, u, v, w, h).expect("convert reference yuv to rgb");
+        let ref_rgb: Vec<u8> = y
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &luma)| {
+                let j = (i / w / 2) * cw + (i % w) / 2;
+                let l = 19077 * (i32::from(luma) - 16) + 8192;
+                let cb = i32::from(u[j]) - 128;
+                let cr = i32::from(v[j]) - 128;
+                [l + 26149 * cr, l - 6419 * cb - 13320 * cr, l + 33050 * cb]
+                    .map(|v| (v >> 14).clamp(0, 255) as u8)
+            })
+            .collect();
 
         assert_eq!((frame.width, frame.height), (w, h));
         assert_eq!(frame.rgb8_data.len(), ref_rgb.len(), "RGB size mismatch");
@@ -383,4 +391,58 @@ fn h264_baseline_pframes_deblock_decode_bit_exact() {
         64,
         6,
     );
+}
+
+#[test]
+fn h264_visible_origin_follows_left_and_top_crop() -> Result<(), Box<dyn std::error::Error>> {
+    use yscv_video::{H264Decoder, VideoDecoder, find_box};
+
+    let path = fixture("idr_baseline_64x64_nodeblock.mp4");
+    let full = Mp4VideoReader::open(&path)?
+        .next_frame()?
+        .ok_or("missing IDR")?;
+    let bytes = std::fs::read(path)?;
+    let boxes = parse_mp4_boxes(&bytes)?;
+    let mdat = find_box(&boxes, b"mdat").ok_or("missing mdat")?;
+    let start = usize::try_from(mdat.offset)? + usize::from(mdat.header_size);
+    let mut sample = &bytes[start..usize::try_from(mdat.offset + mdat.size)?];
+
+    // Same PPS and slice as the fixture. The SPS is from FFmpeg's
+    // h264_metadata filter with a 16-pixel crop on each side.
+    let mut stream = vec![
+        0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xdc, 0x42, 0x71, 0x22, 0x44, 0x89, 0xc0, 0x44, 0, 0, 3,
+        0, 4, 0, 0, 3, 0, 8, 0x3c, 0x48, 0x9e, 0, 0, 1, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+    ];
+    while !sample.is_empty() {
+        let n = u32::from_be_bytes(sample[..4].try_into()?) as usize;
+        stream.extend_from_slice(&[0, 0, 1]);
+        stream.extend_from_slice(&sample[4..4 + n]);
+        sample = &sample[4 + n..];
+    }
+    let mut decoder = H264Decoder::new();
+    // One Annex B buffer can contain multiple access units. Each new
+    // IDR releases the preceding picture from the reorder buffer.
+    let first = decoder
+        .decode(&stream.repeat(4), 1234)?
+        .ok_or("missing first frame")?;
+    let remaining = decoder.flush()?;
+    assert_eq!(remaining.len(), 3);
+    for frame in std::iter::once(first).chain(remaining) {
+        assert_eq!(
+            (frame.width, frame.height, frame.timestamp_us),
+            (32, 32, 1234)
+        );
+        assert_eq!(frame.rgb8_data.len(), 32 * 32 * 3);
+        for (row, pixels) in frame
+            .rgb8_data
+            .as_chunks::<{ 32 * 3 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let origin = ((row + 16) * full.width + 16) * 3;
+            assert_eq!(pixels, &full.rgb8_data[origin..origin + 32 * 3]);
+        }
+    }
+    Ok(())
 }

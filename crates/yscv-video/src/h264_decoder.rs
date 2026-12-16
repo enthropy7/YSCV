@@ -33,16 +33,14 @@ use crate::{DecodedFrame, NalUnit, NalUnitType, VideoCodec, VideoDecoder, VideoE
 use super::h264_bitstream::BitstreamReader;
 use super::h264_cabac::CabacDecoder;
 use super::h264_params::{
-    H264RefMarking, Pps, SliceHeader, Sps, parse_pps_with_constraints, parse_slice_header,
+    H264RefMarking, H264Vui, Pps, SliceHeader, Sps, parse_pps_with_constraints, parse_slice_header,
     parse_slice_header_with_marking, parse_sps_details, remove_emulation_prevention,
 };
 use super::h264_transform::{
     MAX_COEFF, MAX_LEVEL, clamp_coeffs, dequant_4x4_at_depth, dequant_8x8_at_depth,
     inverse_dct_4x4, inverse_dct_8x8, unscan_4x4, unscan_8x8,
 };
-use super::h264_yuv::{
-    chroma_dimensions, deinterlace_fields, generate_slice_group_map, yuv_to_rgb8_by_format,
-};
+use super::h264_yuv::{chroma_dimensions, deinterlace_fields, generate_slice_group_map};
 
 // ---------------------------------------------------------------------------
 // Adapter: BitstreamReader -> cavlc::BitReader
@@ -4751,7 +4749,8 @@ pub struct H264Decoder {
     second_chroma_qp_offset: Option<i32>,
     high10_picture: Option<High10Picture>,
     high10_dpb: Vec<RefPic<u16>>,
-    high10_reorder_depth: usize,
+    // @enthropy7, 2026-12-16: update signal range and matrix with each SPS.
+    vui: H264Vui,
     high10_size: (usize, usize),
     _pending_nals: Vec<NalUnit>,
     /// Cached top-field RGB data for interlaced field-pair reconstruction.
@@ -5188,7 +5187,7 @@ impl H264Decoder {
             second_chroma_qp_offset: None,
             high10_picture: None,
             high10_dpb: Vec::new(),
-            high10_reorder_depth: 0,
+            vui: H264Vui::DEFAULT,
             high10_size: (0, 0),
             _pending_nals: Vec::new(),
             pending_top_field: None,
@@ -5251,10 +5250,10 @@ impl H264Decoder {
                 } else {
                     &nal.data
                 };
-                let (sps, transform_bypass, reorder_depth) = parse_sps_details(sps_data)?;
+                let (sps, transform_bypass, vui) = parse_sps_details(sps_data)?;
                 self.sps = Some(sps);
                 self.transform_bypass = transform_bypass;
-                self.high10_reorder_depth = reorder_depth;
+                self.vui = vui;
                 Ok(None)
             }
             NalUnitType::Pps => {
@@ -5794,23 +5793,15 @@ impl H264Decoder {
         });
         let (rgb8_data, rgb16_data) = if self.skip_rgb {
             (vec![128; 3], None)
+        } else if self.dump_yuv {
+            (
+                cropped.iter().flatten().map(|&v| (v >> 2) as u8).collect(),
+                None,
+            )
         } else {
-            let [y8, u8, v8] = cropped.each_ref().map(|plane| {
-                plane
-                    .iter()
-                    .map(|&sample| (sample >> 2) as u8)
-                    .collect::<Vec<_>>()
-            });
-            let rgb = if self.dump_yuv {
-                [y8, u8, v8].concat()
-            } else {
-                crate::yuv420_to_rgb8(&y8, &u8, &v8, w, h)?
-            };
-            let [y, u, v] = &cropped;
-            let wide = (!self.dump_yuv)
-                .then(|| crate::yuv420_p16_to_rgb16(y, u, v, w, h, 10))
-                .transpose()?;
-            (rgb, wide)
+            let rgb16 = self.vui.rgb10(&cropped, w);
+            let rgb = rgb16.iter().map(|&v| (v >> 8) as u8).collect();
+            (rgb, Some(rgb16))
         };
         if is_ref {
             let col = is_inter.then(|| ColMotion {
@@ -5868,7 +5859,7 @@ impl H264Decoder {
             rgb8_data,
             rgb16_data,
         };
-        self.emit_picture(picture.poc, frame, is_idr, self.high10_reorder_depth);
+        self.emit_picture(picture.poc, frame, is_idr, self.vui.reorder_depth);
         Ok(self.emit_queue.pop_front())
     }
 
@@ -6848,22 +6839,36 @@ impl H264Decoder {
         drop(list0);
         drop(list1);
 
-        // Convert YUV to RGB8 through the contiguous scratch copies (the
-        // decode planes are padded, the converter expects packed rows). When
-        // only bottom rows are cropped — the common 4:2:0 pad-to-macroblock
-        // case — extract exactly the displayed region and skip the full-frame
-        // conversion plus the row-copy crop.
-        let bottom_crop_only =
-            full_w == w && h <= full_h && sps.chroma_format_idc == 1 && h.is_multiple_of(2);
+        // Annex B decode planes have a padded border. Start both raw and
+        // RGB output at the visible picture, including left and top crops.
+        let format = sps.chroma_format_idc;
+        let sub_x = usize::from(matches!(format, 1 | 2));
+        let sub_y = usize::from(format == 1);
+        let x = sps.frame_crop_left as usize;
+        let y = (sps.frame_crop_top as usize).saturating_mul(if sps.frame_mbs_only_flag {
+            1
+        } else {
+            2
+        });
+        if w > full_w || h > full_h || x > (full_w - w) >> sub_x || y > (full_h - h) >> sub_y {
+            return Err(VideoError::InvalidDimensions {
+                what: "H.264 cropped frame",
+                width: w,
+                height: h,
+            });
+        }
+        let visible_y = origin_y + (y << sub_y) * stride_y + (x << sub_x);
+        let visible_c = if format == 0 {
+            origin_c
+        } else {
+            origin_c + y * stride_c + x
+        };
         let rgb8_data = if self.dump_yuv {
-            // Conformance testing: pack the cropped YUV planes (Y then U then V,
-            // 4:2:0) into the frame's data so they survive display reordering.
-            let cw = w.div_ceil(2);
-            let ch = h.div_ceil(2);
+            let (cw, ch) = chroma_dimensions(w, h, format);
             let [ys, us, vs] = &mut self.yuv_scratch;
-            extract_plane(&y_plane, stride_y, origin_y, w, h, ys);
-            extract_plane(&u_plane, stride_c, origin_c, cw, ch, us);
-            extract_plane(&v_plane, stride_c, origin_c, cw, ch, vs);
+            extract_plane(&y_plane, stride_y, visible_y, w, h, ys);
+            extract_plane(&u_plane, stride_c, visible_c, cw, ch, us);
+            extract_plane(&v_plane, stride_c, visible_c, cw, ch, vs);
             let mut packed = Vec::with_capacity(w * h + 2 * cw * ch);
             packed.extend_from_slice(ys);
             packed.extend_from_slice(us);
@@ -6873,35 +6878,17 @@ impl H264Decoder {
             // Luma-only benchmarking: placeholder output, decode side intact.
             vec![128u8; 3]
         } else {
-            let [ys, us, vs] = &mut self.yuv_scratch;
-            if bottom_crop_only {
-                extract_plane(&y_plane, stride_y, origin_y, w, h, ys);
-                extract_plane(&u_plane, stride_c, origin_c, w / 2, h / 2, us);
-                extract_plane(&v_plane, stride_c, origin_c, w / 2, h / 2, vs);
-                yuv_to_rgb8_by_format(ys, us, vs, w, h, sps.chroma_format_idc)?
-            } else if w <= full_w && h <= full_h {
-                extract_plane(&y_plane, stride_y, origin_y, full_w, full_h, ys);
-                extract_plane(&u_plane, stride_c, origin_c, geo.cw, geo.ch, us);
-                extract_plane(&v_plane, stride_c, origin_c, geo.cw, geo.ch, vs);
-                let rgb8_full =
-                    yuv_to_rgb8_by_format(ys, us, vs, full_w, full_h, sps.chroma_format_idc)?;
-                let mut cropped = vec![0u8; w * h * 3];
-                for row in 0..h {
-                    let src_start = row * full_w * 3;
-                    let dst_start = row * w * 3;
-                    if src_start + w * 3 <= rgb8_full.len() && dst_start + w * 3 <= cropped.len() {
-                        cropped[dst_start..dst_start + w * 3]
-                            .copy_from_slice(&rgb8_full[src_start..src_start + w * 3]);
-                    }
-                }
-                cropped
-            } else {
-                return Err(VideoError::InvalidDimensions {
-                    what: "H.264 cropped frame (exceeds coded size)",
-                    width: w,
-                    height: h,
-                });
-            }
+            self.vui.rgb8(
+                [
+                    &y_plane[visible_y..],
+                    &u_plane[visible_c..],
+                    &v_plane[visible_c..],
+                ],
+                [stride_y, stride_c],
+                w,
+                h,
+                format,
+            )?
         };
 
         // Reference picture handling (clause 8.2.5.3 sliding window): an IDR
@@ -7054,17 +7041,24 @@ impl VideoDecoder for H264Decoder {
         timestamp_us: u64,
     ) -> Result<Option<DecodedFrame>, VideoError> {
         let nals = crate::parse_annex_b(data);
-        let mut last_frame = None;
-
+        // @enthropy7, 2026-12-16: a single Annex B input may produce
+        // several pictures. Return the first and preserve display order
+        // ahead of any pictures still queued by the final slice.
+        let mut first = None;
+        let mut extra = Vec::new();
         for nal in &nals {
             if let Some(frame) = self.process_nal_at(nal, timestamp_us)? {
-                last_frame = Some(frame);
+                if first.is_none() {
+                    first = Some(frame);
+                } else {
+                    extra.push(frame);
+                }
             }
         }
-
-        // Hand out one display-ordered frame per call (reorder latency): the
-        // interlaced path returns directly above, the progressive path queues.
-        Ok(last_frame.or_else(|| self.emit_queue.pop_front()))
+        for frame in extra.into_iter().rev() {
+            self.emit_queue.push_front(frame);
+        }
+        Ok(first.or_else(|| self.emit_queue.pop_front()))
     }
 
     fn flush(&mut self) -> Result<Vec<DecodedFrame>, VideoError> {

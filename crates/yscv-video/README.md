@@ -57,6 +57,20 @@ backend fails before returning a frame. When both Linux backends are enabled, it
 NVDEC decoder. AV1 tracks can initialize decoding from configuration OBUs in
 the MP4 sample entry.
 
+<!-- @enthropy7, 2026-12-16: describe decoder color and crop handling. -->
+Software H.264 reads the signal range and matrix from the active SPS.
+The default is limited range with BT.601 coefficients. RGB conversion also
+supports BT.709, FCC, SMPTE 240M and BT.2020 non-constant luminance.
+Other matrix codes use BT.601. The decoder applies the visible crop before
+conversion. Standalone YUV conversion functions have no stream metadata and
+keep their documented coefficients. High 10 stores RGB16 samples in the
+upper ten bits and derives RGB8 from the high byte.
+
+`H264Decoder::decode` accepts Annex B input and returns at most one
+display-ready frame per call. If a buffer contains several pictures,
+the decoder keeps additional frames for later calls. Call `flush()` at
+the end of the stream to retrieve all remaining frames in display order.
+
 Software H.264 High 10 supports progressive 4:2:0 I/P/B pictures with flat
 scaling lists, equal Cb and Cr QP offsets, POC 0 or 2, and raster-ordered slices
 of the same type within a picture. The decoder preserves 10-bit samples through

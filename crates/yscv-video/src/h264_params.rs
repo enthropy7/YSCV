@@ -63,9 +63,13 @@ impl Sps {
 
     /// Cropped frame width.
     ///
-    /// Returns the full width if cropping would underflow (malformed SPS).
+    /// Clamps to one pixel if the signaled crop removes the whole width.
     pub fn cropped_width(&self) -> usize {
-        let sub_width_c = if self.chroma_format_idc == 1 { 2 } else { 1 };
+        let sub_width_c = if matches!(self.chroma_format_idc, 1 | 2) {
+            2
+        } else {
+            1
+        };
         let crop = (self.frame_crop_left as usize)
             .saturating_add(self.frame_crop_right as usize)
             .saturating_mul(sub_width_c);
@@ -74,7 +78,7 @@ impl Sps {
 
     /// Cropped frame height.
     ///
-    /// Returns the full height if cropping would underflow (malformed SPS).
+    /// Clamps to one pixel if the signaled crop removes the whole height.
     pub fn cropped_height(&self) -> usize {
         let sub_height_c = if self.chroma_format_idc == 1 { 2 } else { 1 };
         let factor = if self.frame_mbs_only_flag { 1 } else { 2 };
@@ -90,11 +94,27 @@ pub fn parse_sps(nal_data: &[u8]) -> Result<Sps, VideoError> {
     parse_sps_info(nal_data, false).map(|(sps, _, _)| sps)
 }
 
-pub(crate) fn parse_sps_details(nal_data: &[u8]) -> Result<(Sps, bool, usize), VideoError> {
+// @enthropy7, 2026-12-16: retain Annex E color information for software decoding.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct H264Vui {
+    pub full_range: bool,
+    pub matrix: u8,
+    pub reorder_depth: usize,
+}
+
+impl H264Vui {
+    pub const DEFAULT: Self = Self {
+        full_range: false,
+        matrix: 2,
+        reorder_depth: 0,
+    };
+}
+
+pub(crate) fn parse_sps_details(nal_data: &[u8]) -> Result<(Sps, bool, H264Vui), VideoError> {
     parse_sps_info(nal_data, true)
 }
 
-fn parse_sps_info(nal_data: &[u8], read_reorder: bool) -> Result<(Sps, bool, usize), VideoError> {
+fn parse_sps_info(nal_data: &[u8], read_vui: bool) -> Result<(Sps, bool, H264Vui), VideoError> {
     if nal_data.is_empty() {
         return Err(VideoError::Truncated { what: "H.264 SPS" });
     }
@@ -229,18 +249,18 @@ fn parse_sps_info(nal_data: &[u8], read_reorder: bool) -> Result<(Sps, bool, usi
         frame_crop_bottom = r.read_ue()?;
     }
 
-    let reorder = if read_reorder && profile_idc == 110 && bit_depth_luma == 10 {
-        let vui = if r.read_bit()? != 0 {
-            parse_vui_reorder(&mut r)?
-        } else {
-            None
-        };
-        // Annex E: constrained High 10 implies no reordering. The maximum DPB
-        // size in frames is a safe upper bound in the absence of a restriction.
-        vui.unwrap_or(if constraint_flags & 0x10 != 0 { 0 } else { 16 })
-    } else {
-        0
-    };
+    let mut vui = H264Vui::DEFAULT;
+    if read_vui {
+        let high10 = profile_idc == 110 && bit_depth_luma == 10;
+        // Annex E: constrained High 10 implies no reordering. Otherwise
+        // use the maximum DPB size if no buffering restriction is present.
+        if high10 && constraint_flags & 0x10 == 0 {
+            vui.reorder_depth = 16;
+        }
+        if r.read_bit()? != 0 {
+            parse_vui(&mut r, &mut vui, high10)?;
+        }
+    }
 
     Ok((
         Sps {
@@ -268,12 +288,15 @@ fn parse_sps_info(nal_data: &[u8], read_reorder: bool) -> Result<(Sps, bool, usi
             scaling_list_8x8,
         },
         transform_bypass,
-        reorder,
+        vui,
     ))
 }
 
-/// Parse Annex E through bitstream_restriction_flag, keeping num_reorder_frames.
-fn parse_vui_reorder(r: &mut BitstreamReader<'_>) -> Result<Option<usize>, VideoError> {
+fn parse_vui(
+    r: &mut BitstreamReader<'_>,
+    vui: &mut H264Vui,
+    high10: bool,
+) -> Result<(), VideoError> {
     if r.read_bit()? != 0 && r.read_bits(8)? == 255 {
         r.read_bits(16)?;
         r.read_bits(16)?;
@@ -282,10 +305,15 @@ fn parse_vui_reorder(r: &mut BitstreamReader<'_>) -> Result<Option<usize>, Video
         r.read_bit()?;
     }
     if r.read_bit()? != 0 {
-        r.read_bits(4)?;
+        r.read_bits(3)?; // video_format
+        vui.full_range = r.read_bit()? != 0;
         if r.read_bit()? != 0 {
-            r.read_bits(24)?;
+            r.read_bits(16)?; // colour_primaries and transfer_characteristics
+            vui.matrix = r.read_bits(8)? as u8;
         }
+    }
+    if !high10 {
+        return Ok(());
     }
     if r.read_bit()? != 0 {
         r.read_ue()?;
@@ -309,7 +337,7 @@ fn parse_vui_reorder(r: &mut BitstreamReader<'_>) -> Result<Option<usize>, Video
     }
     r.read_bit()?; // pic_struct_present_flag
     if r.read_bit()? == 0 {
-        return Ok(None);
+        return Ok(());
     }
     r.read_bit()?; // motion_vectors_over_pic_boundaries_flag
     for _ in 0..4 {
@@ -323,7 +351,8 @@ fn parse_vui_reorder(r: &mut BitstreamReader<'_>) -> Result<Option<usize>, Video
             value: i64::from(buffering),
         });
     }
-    Ok(Some(reorder as usize))
+    vui.reorder_depth = reorder as usize;
+    Ok(())
 }
 
 fn skip_hrd(r: &mut BitstreamReader<'_>) -> Result<(), VideoError> {
