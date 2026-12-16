@@ -29,20 +29,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `yscv-pipeline`, `camera-face-tool` and their dependent
   examples. The `yolo_detect` example runs ONNX object detection.
   Existing releases remain available for projects using the previous APIs.
-
-- **Breaking:** ONNX loading and execution now use an explicit builder and compiled artifact. `OnnxLoader::{load,from_bytes,from_model}` plus `.decode()` returns the canonical source `OnnxModel`; `.build()` returns the `OnnxExecutable` required by every CPU, GPU, and Metal execution API. The old `load_onnx_model*` functions and implicit model rebuilding are removed. IR optimization is enabled by default and can be disabled per build with `OptimizationLevel::Disabled`; `YSCV_ONNX_OPTIMIZE_OFF=1` applies only when no explicit level is selected. `optimize_onnx_graph` and `OnnxModel::apply_ir` are removed: optimization results exist only in the built executable and are never written back into source models. Internal pseudo-ops and runtime prepacks no longer overwrite decoded ONNX source; export still defuses manually constructed HardSwish, SiLU, and Relu pseudo-ops. **Breaking:** `OnnxNode::op_type` and IR operator identities now use the shared `OnnxOp` enum instead of `String`; known operators have typed variants and unknown/custom operators round-trip losslessly through `OnnxOp::Other`.
-- **Error enums no longer derive `PartialEq`/`Eq`** — `KernelError`,
-  `AutogradError`, `OptimError`, `ModelError`, `ImgProcError`, `VideoError`,
-  `DetectError`, `EvalError`, `OnnxError` and `RecognizeError`, so that they can
-  carry the underlying `io::Error` / parser error as their `source()`. They stay
-  `Clone`. Compare errors with `matches!` instead of `==`. `TensorError` and
-  `TrackError` are unchanged.
+- **Breaking ONNX API change.** Replace `load_onnx_model*` with
+  `OnnxLoader::load(path).build()?` or `OnnxLoader::from_bytes(bytes).build()?`.
+  All runners accept a compiled `OnnxExecutable`. To edit the source graph,
+  call `decode()?`, then rebuild using `OnnxLoader::from_model(&source).build()?`.
+  This replaces `optimize_onnx_graph` and `OnnxModel::apply_ir`.
+  Optimizations run by default and leave the source graph unchanged.
+  Set `OptimizationLevel::Disabled` to skip graph passes. The environment
+  override `YSCV_ONNX_OPTIMIZE_OFF=1` applies only without an explicit level.
+  `OnnxNode::op_type` and IR operators
+  use `OnnxOp`, with `OnnxOp::Other` preserving unknown operator names.
+  See the [migration guide](docs/api-stability.md#migrating-from-020).
+- **Error comparisons.** `KernelError`, `ImgProcError`, `VideoError`,
+  `DetectError` and `OnnxError` retain the underlying error as a source.
+  They still implement `Clone` but no longer derive `PartialEq` or `Eq`.
+  Use `matches!` to check a variant. `TensorError` still supports equality.
 - **`yscv-kernels` / `yscv-tensor` errors are typed.** `KernelError::{Gpu, Rknn,
   UnsupportedOperation, LayoutConversion}` and `TensorError::UnsupportedOperation`
   message strings are replaced by typed variants (a failed RKNN call carries
   `func` + `status`; I/O sources are kept behind `Arc`). RKNN slot auto-recovery
   now decides on the status code instead of message text.
-  `AutogradError::BackendError` is removed; `PoolError` derives `thiserror::Error`.
+  `PoolError` derives `thiserror::Error`.
 - **`OnnxError` is typed.** `DecodeFailed`, `ShapeMismatch` and `GpuKernel` are
   removed. Tensor, kernel and IR errors nest unchanged through the `Tensor`,
   `Kernel` and `Ir` variants (`IrError` is now public), and a failure inside a CPU
@@ -56,40 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Io` (keeps the `io::Error`, including errno from failed V4L2 / framebuffer /
   serial ioctls) and `Camera`. `RgaError`, `DrmError` and `MppError` drop their
   `String` variants; `RtError` derives `thiserror::Error`.
-- **`ModelError` is typed.** `OnnxExport`, `TransportError`,
-  `CheckpointSerialization`, `SafeTensorsParse`, `SafeTensorsIo`,
-  `DatasetLoadIo` and `Invalid{Augmentation,Mixup,CutMix}Argument` are replaced by
-  typed variants (`Io`, `Json`, `Truncated`, `InvalidArgument`, `InvalidRange`,
-  safetensors / transport / hub families) that keep their sources; `OnnxError`
-  nests through `Onnx`. `DataLoader` worker errors now arrive unchanged instead
-  of as `DatasetLoadIo`.
 - **`ImgProcError` I/O variants are typed.** `Io`, `ImageDecode` and
   `ImageEncode` carry `path: PathBuf` and an `Arc` source instead of a message;
   `UnsupportedFormat::path` is a `PathBuf`; new `ImageBufferSize`.
-- **`RecognizeError` nests its sources.** `Serialization` wraps
-  `Arc<serde_json::Error>`, `Io` carries the `path` and `Arc<io::Error>`, and a
-  new transparent `Tensor(TensorError)` replaces stringified tensor errors.
-- **`EvalError` dataset errors are typed.** Adapter failures carry a public
-  `DatasetFormatError` (record kind + index, parse/CSV/XML/JSON sources) inside
-  `InvalidDatasetFormat`, or the new `InvalidDatasetFile { path }` for per-file
-  label formats. I/O and JSON errors hold `PathBuf` + `Arc` sources;
-  `InvalidThresholdEntry` is split into four typed threshold variants.
-- **`yscv-pipeline` errors are typed.** `Error::Other`, `Error::Kernel(String)`,
-  `ConfigError::InvalidField` and `ConfigError::ModelInvalid` are replaced by
-  variants carrying the task, path and offending value. `Kernel` and `Onnx` wrap
-  the backend error via `#[from]`, so `source()` reaches the original error. The
-  ONNX→RKNN cache path no longer has to be valid UTF-8.
-- **`CliError::Message` is replaced by typed variants** (`yscv::cli`) carrying
-  `&'static str` flag names and the std parse error as source. Run-time failures
-  (device not found, missing report path, failed diagnostics, benchmark
-  regression) move to `AppError`. `CliError` no longer derives `Eq`.
-- **More errors convert with `?`.** `serde_json::Error` converts into
-  `RecognizeError` and `DatasetFormatError`, and `rayon::ThreadPoolBuildError`
-  into `KernelError` and `OnnxError` (each wraps the source in an `Arc`).
-  `EvalError` deliberately has no `From<serde_json::Error>`: it has several JSON
-  variants that differ by context.
-- **`yscv-quantize`** argument and calibration-sample errors are typed and keep
-  their `serde_json` / `TensorError` / `OnnxError` sources.
+- **Thread pool errors.** `KernelError` and `OnnxError` implement
+  `From<rayon::ThreadPoolBuildError>` and retain the original error in an `Arc`.
 
 ### Fixed
 
@@ -151,25 +129,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through the output queue, and flushes delayed MP4 frames. The MP4 reader can
   restart on software if a hardware backend fails before its first frame.
 
-- **Softmax Collapse in `log_softmax` and in the autograd softmax gradients.**
-  The denominator included the argmax's `exp(0) == 1`, which rounds the non-max
-  mass away once the logit margin passes ~16.6 in f32: `log_softmax(z_max)`
-  collapsed to `0`, and the backward pass zeroed the dominant gradient while the
-  non-max gradients stayed positive, so gradients no longer summed to zero.
-  `log_softmax_last_dim` (scalar, NEON, SSE, AVX, AVX512) now re-sums the non-max
-  logits and uses `ln_1p` whenever the fast sum is dominated by the argmax — only
-  those confident rows pay for the extra pass, so throughput is unchanged. The
-  softmax and log-softmax backward passes recover the dominant entry as the
-  negated sum of the rest, which stays accurate down to exponent underflow.
-  Matches Barron, Gnanapragasam & Tschannen, *A Fix for Softmax and
+- **Log-softmax precision.** For a dominant logit, adding small exponential
+  terms to 1 can round their contribution away in f32. The scalar, NEON,
+  SSE, AVX and AVX-512 paths of `log_softmax_last_dim` now sum those terms
+  separately and use `ln_1p` to preserve the dominant log-probability.
+  See Barron, Gnanapragasam & Tschannen, *A Fix for Softmax and
   Cross-Entropy* (2026).
-- **`Graph::log_softmax` no longer floors log-probabilities at `1e-12`.** It
-  computed `ln(softmax(x).max(1e-12))`, clamping every log-probability at -27.63
-  and disagreeing with the kernel; it now calls the `yscv-kernels`
-  log-softmax kernel (or the bound backend's), so forward values, the autograd
-  backward pass and `softmax` all use the same definition.
-- **`yscv-model`**: `inspect_weights` no longer panics on a weight file whose
-  header is truncated; it returns `ModelError::Truncated` like `load_weights`.
 
 ## [0.2.0] — 2026-10-01
 
