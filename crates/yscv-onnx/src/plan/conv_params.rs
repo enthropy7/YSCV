@@ -100,6 +100,7 @@ pub(super) fn resolve_conv_params(
             let is_pointwise = kh_w == 1 && kw_w == 1 && group == 1;
 
             Some(ConvParams {
+                ordered_weights: None,
                 stride_h: strides[0] as usize,
                 stride_w: strides.get(1).copied().unwrap_or(1) as usize,
                 pad_top: pt,
@@ -120,4 +121,61 @@ pub(super) fn resolve_conv_params(
             })
         })
         .collect()
+}
+
+// @enthropy7, 2026-12-16. Immutable ordered convolution weights. Keep the
+// source alive so an input override can never alias a prior allocation.
+#[derive(Debug)]
+pub(crate) struct OrderedWeights {
+    pub source: Tensor,
+    pub reordered: Vec<f32>,
+    pub panels: Vec<Option<std::sync::Arc<yscv_kernels::PackedB>>>,
+}
+
+impl OrderedWeights {
+    pub const PANEL: usize = 128;
+
+    pub fn from_khwc(weight: &Tensor) -> Option<Self> {
+        let &[kh, kw, ic, oc] = weight.shape() else {
+            return None;
+        };
+        if weight.is_empty() || (kh == 1 && kw == 1 && ic <= Self::PANEL) {
+            return None;
+        }
+        let reordered = Self::reorder(weight.data(), ic, oc);
+        let kernel = if reordered.is_empty() {
+            weight.data()
+        } else {
+            &reordered
+        };
+        let panels = Self::pack(kernel, oc);
+        Some(Self {
+            source: weight.clone(),
+            reordered,
+            panels,
+        })
+    }
+
+    pub fn reorder(data: &[f32], ic: usize, oc: usize) -> Vec<f32> {
+        if ic == 1 || data.len() == ic * oc {
+            return Vec::new();
+        }
+        let mut reordered = Vec::with_capacity(data.len());
+        for c in 0..ic {
+            for tap in data.chunks_exact(ic * oc) {
+                reordered.extend_from_slice(&tap[c * oc..(c + 1) * oc]);
+            }
+        }
+        reordered
+    }
+
+    pub fn pack(kernel: &[f32], oc: usize) -> Vec<Option<std::sync::Arc<yscv_kernels::PackedB>>> {
+        kernel
+            .chunks(Self::PANEL * oc)
+            .map(|slice| {
+                let depth = slice.len() / oc;
+                (depth >= 16 && oc >= 8).then(|| yscv_kernels::pack_b_for_session(slice, depth, oc))
+            })
+            .collect()
+    }
 }

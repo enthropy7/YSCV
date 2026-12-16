@@ -1009,3 +1009,43 @@ fn matmul_reused_rhs_observes_interior_updates() {
         }
     }
 }
+
+// @enthropy7, 2026-12-16. Compact panel strides must also cover the
+// final partial microtile and the tails of multi-block matrices.
+#[test]
+fn compact_session_panels_match_integer_products() {
+    let m = 37;
+    let data = |len| (0..len).map(|i| (i % 7) as f32 - 3.).collect::<Vec<_>>();
+    for (k, n) in [
+        (27, 16),
+        (128, 8),
+        (33, 33),
+        (269, 37),
+        (35, 269),
+        (129, 64),
+    ] {
+        let a = data(m * k);
+        let b = data(k * n);
+        let packed = crate::pack_b_for_session(&b, k, n);
+        if n <= 16 {
+            assert_eq!(packed.data.len(), k * n);
+        }
+        let mut c = vec![0.; m * n];
+        crate::matmul_2d_slices_fused_maybe_packed(
+            &a,
+            m,
+            k,
+            if n <= 16 { &[] } else { &b },
+            n,
+            &mut c,
+            Some(&packed),
+            crate::GemmEpilogue::new(None, Activation::None),
+            ParallelMatmulConfig::default(),
+            None,
+        );
+        for (i, &v) in c.iter().enumerate() {
+            let expected: f32 = (0..k).map(|j| a[i / n * k + j] * b[j * n + i % n]).sum();
+            assert_eq!(v, expected, "index {i} for k={k}, n={n}");
+        }
+    }
+}

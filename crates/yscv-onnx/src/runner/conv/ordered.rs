@@ -1,8 +1,8 @@
 //! Channel-first CPU reduction order for Conv -> QuantizeLinear. @enthropy7, 2026-12-16.
 use super::*;
-use crate::plan::ConvParams;
+use crate::plan::{ConvParams, OrderedWeights};
 
-const PANEL: usize = 128;
+const PANEL: usize = OrderedWeights::PANEL;
 const TILE: usize = 384;
 
 pub(super) fn conv(
@@ -47,12 +47,45 @@ pub(super) fn conv(
     };
     let oh = size(h, p.pad_top, p.pad_bottom, kh, p.stride_h).ok_or_else(bad_shape)?;
     let ow = size(w, p.pad_left, p.pad_right, kw, p.stride_w).ok_or_else(bad_shape)?;
+    if p.group > 1 {
+        // The depthwise kernel already visits taps in row order. Start
+        // at zero so FMA rounds once per tap, then add the bias last.
+        let permuted;
+        let kernel = if khwc {
+            weight
+        } else {
+            permuted = weight.permute(&[2, 3, 0, 1])?;
+            &permuted
+        };
+        let mut out = yscv_kernels::depthwise_conv2d_nhwc_padded(
+            x,
+            kernel,
+            None,
+            p.stride_h,
+            p.stride_w,
+            p.pad_top,
+            p.pad_left,
+            p.pad_bottom,
+            p.pad_right,
+        )?;
+        if let Some(b) = bias {
+            for row in out.data_mut().chunks_exact_mut(oc) {
+                for (v, add) in row.iter_mut().zip(b.data()) {
+                    *v += add;
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut out = Tensor::zeros(vec![batch, oh, ow, oc])?;
     let image = x.data();
-    // Flatten OIHW to a matrix before transposing. Pointwise and
-    // multiplier-one depthwise prepacked weights already have this order.
+    // Flatten OIHW to a matrix before transposing. Pointwise weights
+    // already have this order in the prepacked layout.
     let transposed;
-    let mut reordered;
+    let reordered;
+    let cached = p.ordered_weights.as_ref().filter(|w| {
+        khwc && std::ptr::eq(w.source.data(), weight.data()) && w.source.shape() == weight.shape()
+    });
     let kernel = if !khwc {
         transposed = weight
             .reshape(vec![oc, weight.len() / oc])?
@@ -60,40 +93,14 @@ pub(super) fn conv(
         transposed.data()
     } else if kh * kw == 1 || channels == 1 {
         weight.data()
+    } else if let Some(w) = cached {
+        &w.reordered
     } else {
-        reordered = Vec::with_capacity(weight.len());
-        for c in 0..channels {
-            for tap in weight.data().chunks_exact(channels * oc) {
-                reordered.extend_from_slice(&tap[c * oc..(c + 1) * oc]);
-            }
-        }
+        reordered = OrderedWeights::reorder(weight.data(), channels, oc);
         &reordered
     };
     let k = kernel.len() / oc;
     let bias = bias.map(Tensor::data);
-    if p.group > 1 {
-        for (pos, row) in out.data_mut().chunks_exact_mut(oc).enumerate() {
-            let n = pos / ow / oh;
-            let top = pos / ow % oh * p.stride_h;
-            let left = pos % ow * p.stride_w;
-            for (j, ws) in kernel.chunks_exact(oc).enumerate() {
-                let y = (top + j / kw).wrapping_sub(p.pad_top);
-                let x = (left + j % kw).wrapping_sub(p.pad_left);
-                if y < h && x < w {
-                    let base = ((n * h + y) * w + x) * ic;
-                    for ((sum, a), b) in row.iter_mut().zip(&image[base..]).zip(ws) {
-                        *sum += a * b;
-                    }
-                }
-            }
-            if let Some(b) = bias {
-                for (v, add) in row.iter_mut().zip(b) {
-                    *v += add;
-                }
-            }
-        }
-        return Ok(out);
-    }
     // A single contiguous panel is already an M by K matrix. Direct
     // GEMM can add the bias in its epilogue without reordering terms.
     if kh == 1 && kw == 1 && !p.has_padding && p.stride_h == 1 && p.stride_w == 1 && k <= PANEL {
@@ -115,14 +122,20 @@ pub(super) fn conv(
         return Ok(out);
     }
     let padding = vec![0.; ic];
-    let packed: Vec<_> = kernel
-        .chunks(PANEL * oc)
-        .map(|slice| {
-            let depth = slice.len() / oc;
-            (depth >= 32 && oc >= 16).then(|| yscv_kernels::pack_b_for_session(slice, depth, oc))
-        })
-        .collect();
-    let tile_size = TILE.min(batch * oh * ow).max(1);
+    let packed_now;
+    let packed = if let Some(w) = cached {
+        &w.panels
+    } else {
+        packed_now = OrderedWeights::pack(kernel, oc);
+        &packed_now
+    };
+    // Balance small feature maps across workers. Align boundaries to
+    // four-row microtiles and avoid splitting them into tiny GEMMs.
+    let pixels = batch * oh * ow;
+    let tiles = pixels
+        .div_ceil(TILE)
+        .next_multiple_of(rayon::current_num_threads());
+    let tile_size = pixels.div_ceil(tiles.max(1)).next_multiple_of(4).max(32);
     // Keep only one spatial tile in scratch. Each panel starts at zero;
     // combine partial products in order, then add the bias exactly once.
     out.data_mut()
@@ -189,18 +202,27 @@ pub(super) fn conv(
                         }
                     }
                     let len = rows.len();
+                    let panel = packed[start / PANEL].as_deref();
+                    // Use the packed kernel for narrow panels, including
+                    // the first 3×3 RGB layer. A dense row fallback can
+                    // round the product before the add near an int8 tie.
+                    let rhs = if panel.is_some() && (oc == 8 || (oc == 16 && depth == 27)) {
+                        &[][..]
+                    } else {
+                        &kernel[start * oc..(start + depth) * oc]
+                    };
                     yscv_kernels::matmul_2d_slices_fused_maybe_packed(
                         &lhs[..m * depth],
                         m,
                         depth,
-                        &kernel[start * oc..(start + depth) * oc],
+                        rhs,
                         oc,
                         if start == 0 {
                             rows
                         } else {
                             &mut partial[..len]
                         },
-                        packed[start / PANEL].as_deref(),
+                        panel,
                         yscv_kernels::GemmEpilogue::new(None, yscv_kernels::Activation::None),
                         yscv_kernels::ParallelMatmulConfig {
                             min_parallel_shared_dim: usize::MAX,
@@ -243,6 +265,7 @@ mod tests {
             group,
             is_depthwise: group > 1,
             ordered_qdq: true,
+            ordered_weights: None,
         }
     }
 
@@ -264,6 +287,24 @@ mod tests {
             let other = conv(&x, &packed, Some(&b), true, &p)?;
             assert_eq!(actual.shape(), &[2, 9, 8, 16]);
             assert_eq!(actual.data(), other.data());
+            if group == 1 {
+                let mut cached = p;
+                cached.ordered_weights =
+                    OrderedWeights::from_khwc(&packed).map(std::sync::Arc::new);
+                assert!(cached.ordered_weights.is_some());
+                let y = conv(&x, &packed, Some(&b), true, &cached)?;
+                assert_eq!(y.data(), actual.data());
+                // Replacing weights with the same shape must bypass the cached panels.
+                let zero = Tensor::zeros(packed.shape().to_vec())?;
+                let y = conv(&x, &zero, Some(&b), true, &cached)?;
+                assert!(
+                    y.data()
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .all(|row| row == b.data())
+                );
+            }
             for (i, &v) in actual.data().iter().enumerate() {
                 let (n, y, col, c) = (i / 16 / 8 / 9, i / 16 / 8 % 9, i / 16 % 8, i % 16);
                 let mut sum = b.data()[c];
@@ -279,6 +320,39 @@ mod tests {
                 assert_eq!(v, sum);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rgb_panel_keeps_the_fma_bit_before_rounding() -> Result<(), OnnxError> {
+        if cfg!(miri) || !yscv_cpu::host_cpu().features.x86_avx_fma() {
+            return Ok(());
+        }
+        // (1 + 2^-12)^2 - (1 + 2^-11) leaves 2^-24 in a fused
+        // multiply-add. Rounding the product first loses that bit.
+        let a = 1. + 1. / 4096.;
+        let mut pixels = vec![0.; 10 * 10 * 3];
+        for row in pixels.as_chunks_mut::<30>().0 {
+            row[0] = 1.;
+            row[3] = a;
+        }
+        let x = Tensor::from_vec(vec![1, 10, 10, 3], pixels)?;
+        let mut weights = vec![0.; 27 * 16];
+        weights[..16].fill(-(1. + 1. / 2048.));
+        weights[48..64].fill(a);
+        let w = Tensor::from_vec(vec![3, 3, 3, 16], weights)?;
+        let b = Tensor::from_vec(vec![16], vec![0.5; 16])?;
+        let p = ConvParams {
+            stride_w: 1,
+            pad_top: 0,
+            pad_left: 0,
+            pad_bottom: 0,
+            has_padding: false,
+            ..params(1)
+        };
+        let y = conv(&x, &w, Some(&b), true, &p)?;
+        assert_eq!(y.data()[0], 0.5 + 1. / 16_777_216.);
+        assert_eq!(y.data()[0].round_ties_even(), 1.);
         Ok(())
     }
 

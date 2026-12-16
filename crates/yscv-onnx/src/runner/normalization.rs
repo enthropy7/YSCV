@@ -77,21 +77,33 @@ pub(super) fn exec_softmax(
         // through a subsequent rounding boundary. Reuse one row of scratch.
         let width = x.shape()[ndim - 1];
         let mut result = Tensor::zeros(x.shape().to_vec())?;
-        let mut terms = vec![0.0; width];
-        for (src, dst) in x
-            .data()
-            .chunks_exact(width)
-            .zip(result.data_mut().chunks_exact_mut(width))
+        let normalize = |terms: &mut Vec<f64>, (src, dst): (&[f32], &mut [f32])| {
+            for (src, dst) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
+                let max = f64::from(src.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+                let mut sum = 0.;
+                for (term, &v) in terms.iter_mut().zip(src) {
+                    *term = (f64::from(v) - max).exp();
+                    sum += *term;
+                }
+                for (v, &term) in dst.iter_mut().zip(terms.iter()) {
+                    *v = (term / sum) as f32;
+                }
+            }
+        };
+        // Parallelize independent rows only. Sum each row in input order.
+        if !cfg!(miri)
+            && x.len() >= 65_536
+            && x.len() / width >= 2
+            && rayon::current_num_threads() > 1
         {
-            let max = f64::from(src.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-            let mut sum = 0.;
-            for (term, &v) in terms.iter_mut().zip(src) {
-                *term = (f64::from(v) - max).exp();
-                sum += *term;
-            }
-            for (v, &term) in dst.iter_mut().zip(&terms) {
-                *v = (term / sum) as f32;
-            }
+            use rayon::prelude::*;
+            let chunk = (8192 / width).max(1) * width;
+            x.data()
+                .par_chunks(chunk)
+                .zip(result.data_mut().par_chunks_mut(chunk))
+                .for_each_init(|| vec![0.; width], normalize);
+        } else {
+            normalize(&mut vec![0.; width], (x.data(), result.data_mut()));
         }
         Ok(result)
     };

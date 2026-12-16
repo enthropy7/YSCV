@@ -29,6 +29,7 @@ use crate::error::OnnxError;
 use crate::loader::{OnnxModel, OnnxNode};
 
 pub(crate) use build::build_runtime_index;
+pub(crate) use conv_params::OrderedWeights;
 use conv_params::resolve_conv_params;
 use kernels::resolve_conv_kernels;
 pub(crate) use kernels::{ConvShape, select_conv_kernel};
@@ -235,7 +236,7 @@ pub(crate) struct FusedPwDwPwReduceWeights {
 }
 
 /// Pre-computed Conv parameters parsed once at model load.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ConvParams {
     pub stride_h: usize,
     pub stride_w: usize,
@@ -251,12 +252,18 @@ pub(crate) struct ConvParams {
     pub is_pointwise: bool,
     /// @enthropy7, 2026-12-16: preserve channel-first accumulation before Q.
     pub ordered_qdq: bool,
+    pub ordered_weights: Option<std::sync::Arc<OrderedWeights>>,
 }
 
 /// Pre-compiled execution action for JIT dispatch.
 /// Built once at executable construction, eliminates per-inference NodeKind matching + layout checks.
 #[derive(Debug, Clone)]
 pub(crate) enum NodeAction {
+    /// Scalar Q followed by its sole DQ reader, with the integer rounding
+    /// retained and no observable intermediate.
+    QuantizeDequantize([usize; 2]),
+    /// Q → DQ → SiLU → Q → DQ, with SiLU spelled Sigmoid(x) * x.
+    QuantizedSilu([usize; 6]),
     /// Conv with pre-resolved params + activation.
     Conv {
         node_idx: usize,

@@ -48,7 +48,7 @@ pub(crate) fn build_runtime_index(
     let conv_weight = |name: &str| prepacked_conv.weight_for(name, &name_to_id, initializers);
     let conv_layout = |name: &str| prepacked_conv.layout_of(name, &name_to_id);
 
-    let conv_params = resolve_conv_params(nodes, &node_kinds, initializers);
+    let mut conv_params = resolve_conv_params(nodes, &node_kinds, initializers);
 
     /// Returns `true` when the Transpose node's `perm` attribute swaps
     /// only the last two axes of a rank-3 tensor (i.e. `[0, 2, 1]`).
@@ -287,9 +287,8 @@ pub(crate) fn build_runtime_index(
     // The single reader of `name` whose op is `op` and which reads `name` as
     // its first input; `None` if there is no such reader or more than one.
     //
-    // For the one matcher that walks *through* a fan-out: `QuantizedForkPair`
-    // exists precisely because the value it crosses has a side consumer, so
-    // `sole_consumer` cannot answer there.
+    // QuantizedForkPair and QuantizedSilu both cross a fan-out where
+    // `sole_consumer` cannot select the required input.
     let unique_consumer_of_op = |name: &str, op: &str| -> Option<usize> {
         let mut found = None;
         for &j in consumers.get(name)?.iter() {
@@ -1165,13 +1164,84 @@ pub(crate) fn build_runtime_index(
         "execution plan must hold one action per node"
     );
 
+    let model_outputs: FxHashSet<&str> = outputs.iter().map(|s| s.as_str()).collect();
+    // @enthropy7, 2026-12-16. Keep the two scalar transformations
+    // together only after the longer quantized chains have claimed nodes.
+    // The DQ parameters must already exist when Q executes.
+    for (i, q) in nodes.iter().enumerate() {
+        if q.op_type != "QuantizeLinear" || !matches!(execution_plan[i], NodeAction::Generic { .. })
+        {
+            continue;
+        }
+        let scalar = |node: &OnnxNode| {
+            (2..=3).contains(&node.inputs.len())
+                && node.outputs.len() == 1
+                && !node.outputs[0].is_empty()
+                && node.inputs[1..]
+                    .iter()
+                    .all(|name| initializers.get(name).is_some_and(|t| t.len() == 1))
+        };
+        if scalar(q)
+            && !q.outputs[0].contains("__qlinear_x_q")
+            && !model_outputs.contains(q.outputs[0].as_str())
+            && let Some(j) = sole_consumer(&q.outputs[0])
+            && j > i
+            && node_branches.get(i) == node_branches.get(j)
+            && matches!(execution_plan[j], NodeAction::Generic { .. })
+            && nodes[j].op_type == "DequantizeLinear"
+            && scalar(&nodes[j])
+            && nodes[j].inputs[0] == q.outputs[0]
+        {
+            execution_plan[i] = NodeAction::QuantizeDequantize([i, j]);
+            execution_plan[j] = NodeAction::Skip;
+        }
+    }
+
+    // A sigmoid and its product can stay in the same tile between two
+    // such pairs. Any exposed value or additional reader breaks the chain.
+    let hidden_output = |idx: usize| {
+        let [name] = nodes[idx].outputs.as_slice() else {
+            return None;
+        };
+        (!name.is_empty() && !model_outputs.contains(name.as_str())).then_some(name.as_str())
+    };
+    for i in 0..nodes.len() {
+        let NodeAction::QuantizeDequantize([_, dq]) = execution_plan[i] else {
+            continue;
+        };
+        if let Some(x) = hidden_output(dq)
+            && consumers.get(x).is_some_and(|c| c.len() == 2)
+            && let Some(sig) = unique_consumer_of_op(x, "Sigmoid")
+            && nodes[sig].inputs.len() == 1
+            && let Some(gate) = hidden_output(sig)
+            && let Some(mul) = sole_consumer(gate)
+            && nodes[mul].op_type == "Mul"
+            && nodes[mul].inputs.len() == 2
+            && nodes[mul].inputs.iter().any(|name| name == x)
+            && let Some(y) = hidden_output(mul)
+            && let Some(next) = sole_consumer(y)
+            && let NodeAction::QuantizeDequantize([_, last]) = execution_plan[next]
+            && nodes[next].inputs[0] == y
+            && [sig, mul]
+                .iter()
+                .all(|&id| matches!(execution_plan[id], NodeAction::Generic { .. }))
+            && [sig, mul, next]
+                .iter()
+                .all(|&id| node_branches.get(id) == node_branches.get(i))
+        {
+            execution_plan[i] = NodeAction::QuantizedSilu([i, dq, sig, mul, next, last]);
+            for idx in [sig, mul, next] {
+                execution_plan[idx] = NodeAction::Skip;
+            }
+        }
+    }
+
     // Post-pass: elide Transpose nodes whose every consumer is a
     // `FusedTransposeMatMul` that absorbed them. Counts the number of
     // fused actions pointing at each transpose and compares to the
     // transpose output's total graph-use count (input edges + model
     // output membership). When every consumer was absorbed, the
     // original Transpose does no useful work and becomes `Skip`.
-    let model_outputs: FxHashSet<&str> = outputs.iter().map(|s| s.as_str()).collect();
     let mut fused_refs: Vec<usize> = vec![0; nodes.len()];
     // Plan position of the last `FusedTransposeMatMul` referencing each
     // transpose idx. Used to mark exactly one variant as the cleanup
@@ -1285,25 +1355,17 @@ pub(crate) fn build_runtime_index(
         }
     }
 
-    // Load-time weight pre-packing. For every pointwise Conv (KH=KW=1,
-    // group=1) whose weight is already laid out KHWC, pre-pack the B-matrix
-    // in blocked-GEMM format and cache it by weight-tensor name. The execution
-    // plan looks it up per call and hands the shared `Arc<PackedB>` to the
-    // GEMM layer, skipping the runtime fingerprint cache and `pack_b_panel`.
-    //
-    // We can't prepack non-KHWC weights here because the runtime path re-
-    // permutes them to KHWC on first use (which would make the prepack stale).
-    // For the models we care about, `_with_khwc_once` has already normalized
-    // all pointwise Conv weights at model-load, so this check is typically
-    // true. Non-pointwise Convs go through 3×3 direct / im2col paths that
-    // don't consume packed B — prepack isn't useful there.
+    // Cache the KHWC matrix for pointwise Conv and the ordered K
+    // panels for explicit QDQ. A shared initializer needs only one
+    // copy of each layout. Dynamic weights are packed at execution.
+    let mut ordered_packs = FxHashMap::default();
     let mut prepacked_weights: FxHashMap<String, std::sync::Arc<yscv_kernels::PackedB>> =
         FxHashMap::default();
     for (i, node) in nodes.iter().enumerate() {
-        let Some(cp) = conv_params[i].as_ref() else {
+        let Some(cp) = conv_params[i].as_mut() else {
             continue;
         };
-        if !cp.is_pointwise {
+        if !cp.is_pointwise && !cp.ordered_qdq {
             continue;
         }
         let Some(w_name) = node.inputs.get(1) else {
@@ -1312,14 +1374,20 @@ pub(crate) fn build_runtime_index(
         if conv_layout(w_name) != ConvWeightLayout::Khwc {
             continue;
         }
-        if prepacked_weights.contains_key(w_name) {
-            continue;
-        }
         // The permuted copy, not the initializer: this packs the bytes the
         // GEMM will read, and the initializer is still ONNX-native OIHW.
         let Some(weight) = conv_weight(w_name) else {
             continue;
         };
+        if cp.ordered_qdq && cp.group == 1 {
+            cp.ordered_weights = ordered_packs
+                .entry(w_name.as_str())
+                .or_insert_with(|| OrderedWeights::from_khwc(weight).map(std::sync::Arc::new))
+                .clone();
+        }
+        if !cp.is_pointwise || prepacked_weights.contains_key(w_name) {
+            continue;
+        }
         // KHWC pointwise weight shape: [KH=1, KW=1, IC, OC]. k = IC, n = OC.
         let shape = weight.shape();
         if shape.len() != 4 || shape[0] != 1 || shape[1] != 1 {

@@ -67,6 +67,19 @@ by default. Set `YSCV_QDQ_ORDERED=0` before loading the model to compare
 latency and accuracy with the standard convolution kernels. Compare raw
 scores and coordinates before applying confidence thresholds or NMS.
 
+Reuse the executable across frames to keep constant convolution weights
+packed. The CPU runner divides output positions among workers. It
+preserves the reduction order within each dot product and adds bias
+after the last partial sum. With hardware FMA, a product and its
+addition can round together. This matters when an activation falls
+near a half-integer after scaling.
+
+For scalar scales and zero points, the runner can execute
+`QuantizeLinear → DequantizeLinear` in small blocks. Two such pairs can
+share a block across `Sigmoid(x) * x`. Each pair still rounds and clamps
+independently. Request an intermediate as a model output to inspect it.
+The runner keeps shared values available to their other consumers.
+
 The optimizer can turn symmetric activation pairs around `MatMul` into
 `QLinearMatMul`. It can also use `QLinearConv` for a single-consumer
 chain with symmetric output-channel weights and a compatible integer

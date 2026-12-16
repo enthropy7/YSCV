@@ -6,6 +6,17 @@ Use `dispatch_report()` for the full CPU dispatch snapshot, or
 `cpu_dispatch_report()` when you only need standalone single-op SIMD/backend
 paths.
 
+<!-- @enthropy7, 2026-12-16: describe packed matrix reuse. -->
+For a constant row-major weight matrix of shape `[K, N]`, call
+`pack_b_for_session(weights, k, n)` once. Pass the resulting `PackedB`
+to `matmul_2d_slices_fused_maybe_packed` for repeated products with
+the same matrix. Repack after changing the weights, even if the shape
+stays the same. Small matrices use a compact panel stride with padding
+for the last column tile. If the caller already splits work by row, pass
+an empty slice for the dense right operand and the matching pack to
+run each tile sequentially. Passing the original dense matrix lets the
+dispatcher choose between row and blocked kernels.
+
 <!-- @enthropy7, 2026-12-16: clarify GPU padding and shape contracts. -->
 GPU elementwise operations accept lengths that are not divisible by four.
 The backend pads device allocations to a whole four-lane vector. Tensor

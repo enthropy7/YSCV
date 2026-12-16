@@ -542,6 +542,10 @@ pub(super) fn matmul_2d_slices_fused(
 /// entirely and streams directly from the shared packed storage — eliminates
 /// B-packing from the hot path for static Conv kernel weights. Public so
 /// higher-level crates (ONNX loader) can route the pre-packed handle in.
+///
+/// With a matching pack, passing an empty `b` requests a sequential
+/// packed product. This is useful for callers that parallelize over
+/// spatial tiles and cannot use a row kernel that reads unpacked B.
 pub fn matmul_2d_slices_fused_maybe_packed(
     a: &[f32],
     m: usize,
@@ -558,6 +562,21 @@ pub fn matmul_2d_slices_fused_maybe_packed(
     debug_assert!(b.len() >= k * n || packed_b.is_some());
     debug_assert!(out.len() >= m * n);
     debug_assert!(packed_b.is_none_or(|p| p.matches(k, n)));
+
+    // @enthropy7, 2026-12-16. A packed-only operand cannot fall back
+    // to BLAS or a row kernel. Keep the usual dispatch for dense B.
+    if b.is_empty()
+        && k != 0
+        && n != 0
+        && let Some(packed) = packed_b
+    {
+        assert!(packed.matches(k, n));
+        assert!(a.len() / k >= m);
+        assert!(out.len() / n >= m);
+        blocked_gemm_sequential(a, b, out, m, k, n, epilogue, Some(packed));
+        note_matmul_kernel(MatmulKernel::BlockedMr4);
+        return;
+    }
 
     // Only route to BLAS for shapes where our custom blocked GEMM defers to
     // it (large square-ish GEMMs where packing wins). When `prefer_custom_gemm`

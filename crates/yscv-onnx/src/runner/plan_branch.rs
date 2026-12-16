@@ -43,6 +43,7 @@ pub(crate) fn execute_plan_branch(
     for (action_idx, action) in plan.iter().enumerate() {
         // Lookup the representative node index to check branch filter.
         let rep_idx = match action {
+            NodeAction::QuantizedSilu([idx, ..]) | NodeAction::QuantizeDequantize([idx, _]) => *idx,
             NodeAction::Skip => continue,
             NodeAction::Conv { node_idx, .. } | NodeAction::Generic { node_idx, .. } => *node_idx,
             NodeAction::FusedDwPw { dw_idx, .. } => *dw_idx,
@@ -1147,6 +1148,12 @@ pub(crate) fn execute_plan_branch(
                 }
             }
 
+            NodeAction::QuantizeDequantize(ids) => {
+                exec_quantize_dequantize(nodes, ids, env, remaining_uses, output_id_mask)?;
+            }
+            NodeAction::QuantizedSilu(ids) => {
+                exec_quantize_dequantize(nodes, ids, env, remaining_uses, output_id_mask)?;
+            }
             NodeAction::Generic { node_idx, kind } => {
                 let node = &nodes[*node_idx];
                 if *kind == NodeKind::Reshape
@@ -1179,7 +1186,9 @@ pub(crate) fn execute_plan_branch(
                     *conv_ns += elapsed;
                     *conv_count += 1;
                 }
-                NodeAction::Generic { .. } => {
+                NodeAction::Generic { .. }
+                | NodeAction::QuantizeDequantize(_)
+                | NodeAction::QuantizedSilu(_) => {
                     *other_ns += elapsed;
                     *other_count += 1;
                 }
@@ -1560,6 +1569,24 @@ pub(crate) fn execute_plan_branch(
                     };
                     (qconv.name.clone(), op.to_string(), in_sh, out_sh)
                 }
+                NodeAction::QuantizeDequantize([q, dq])
+                | NodeAction::QuantizedSilu([q, .., dq]) => {
+                    let shape = env
+                        .get(&nodes[*dq].outputs[0])
+                        .map(|t| t.shape().to_vec())
+                        .unwrap_or_default();
+                    let label = if matches!(action, NodeAction::QuantizedSilu(_)) {
+                        "QuantizedSilu"
+                    } else {
+                        "QuantizeDequantize"
+                    };
+                    (
+                        nodes[*q].name.clone(),
+                        label.to_string(),
+                        shape.clone(),
+                        shape,
+                    )
+                }
                 NodeAction::Generic { node_idx, .. } => {
                     let n = &nodes[*node_idx];
                     let in_sh = n
@@ -1589,6 +1616,8 @@ pub(crate) fn execute_plan_branch(
         // Early deallocation: static slice match covers fixed-arity variants.
         let covered_dyn: Vec<usize>;
         let covered_nodes: &[usize] = match action {
+            NodeAction::QuantizeDequantize(indices) => indices,
+            NodeAction::QuantizedSilu(indices) => indices,
             NodeAction::Conv { node_idx, .. } | NodeAction::Generic { node_idx, .. } => {
                 std::slice::from_ref(node_idx)
             }

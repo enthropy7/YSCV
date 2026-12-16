@@ -249,7 +249,7 @@ fn is_passthrough_op_with_kind(kind: NodeKind, op_type: &str) -> bool {
 /// Read once rather than per node per inference. The uncached form allocated a
 /// `String` for every node of every run purely to discover the variable was
 /// unset, which on a 200-node model is 200 allocations per inference.
-fn trace_shapes_enabled() -> bool {
+pub(super) fn trace_shapes_enabled() -> bool {
     use std::sync::OnceLock;
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {

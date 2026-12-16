@@ -84,6 +84,83 @@ fn quant_axis(
     Ok(axis)
 }
 
+// @enthropy7, 2026-12-16. Keep the same rounding, clamping and layout
+// as separate Q and DQ nodes, including when their scales differ.
+pub(super) fn exec_quantize_dequantize<const N: usize>(
+    nodes: &[OnnxNode],
+    ids: &[usize; N],
+    env: &mut TensorEnv,
+    remaining_uses: &[usize],
+    output_id_mask: &[bool],
+) -> Result<(), OnnxError> {
+    if !quant_int8_fast_enabled()
+        || crate::quantize::calibrate::calibration_active()
+        || super::layout::trace_shapes_enabled()
+    {
+        for &idx in ids {
+            let node = &nodes[idx];
+            execute_node_with_layout_kind(node, env, NodeKind::from_op_type(&node.op_type))?;
+        }
+        return Ok(());
+    }
+    let q = &nodes[ids[0]];
+    let dq = &nodes[ids[N - 1]];
+    let nhwc = env.is_nhwc(&q.inputs[0]);
+    let params = |i: usize| -> Result<_, OnnxError> {
+        let (s, z) = quant_params(&nodes[ids[i]], env)?;
+        Ok((s[0], z.map_or(0., |v| v[0])))
+    };
+    let (qs, qz) = params(0)?;
+    let (ds, dz) = params(1)?;
+    let tail = if N == 6 {
+        Some((params(4)?, params(5)?))
+    } else {
+        None
+    };
+    let can_take = env.resolve_id(&q.inputs[0]).is_some_and(|id| {
+        remaining_uses.get(id) == Some(&1) && output_id_mask.get(id) == Some(&false)
+    });
+    let mut out = if can_take {
+        env.remove(&q.inputs[0])
+            .ok_or_else(|| OnnxError::MissingInput {
+                node: q.name.clone(),
+                input: q.inputs[0].clone(),
+            })?
+    } else {
+        get_tensor(env, &q.name, &q.inputs[0])?.clone()
+    };
+    let run = |values: &mut [f32]| {
+        let mut buffer = [0.; 512];
+        for dst in values.chunks_mut(buffer.len()) {
+            let tmp = &mut buffer[..dst.len()];
+            yscv_kernels::quantize_linear_f32_to_f32_i8_dispatch(dst, qs, qz, tmp);
+            for (x, &v) in dst.iter_mut().zip(tmp.iter()) {
+                *x = (v - dz) * ds;
+            }
+            if let Some(((s, z), (deq, zero))) = tail {
+                yscv_kernels::sigmoid_slice_dispatch(dst, tmp);
+                for (v, &gate) in dst.iter_mut().zip(tmp.iter()) {
+                    *v *= gate;
+                }
+                yscv_kernels::quantize_linear_f32_to_f32_i8_dispatch(dst, s, z, tmp);
+                for (v, &quant) in dst.iter_mut().zip(tmp.iter()) {
+                    *v = (quant - zero) * deq;
+                }
+            }
+        }
+    };
+    if !cfg!(miri) && out.len() >= 65_536 && rayon::current_num_threads() > 1 {
+        out.data_mut().par_chunks_mut(16_384).for_each(run);
+    } else {
+        run(out.data_mut());
+    }
+    env.insert(dq.outputs[0].clone(), out);
+    if nhwc {
+        env.mark_nhwc(&dq.outputs[0]);
+    }
+    Ok(())
+}
+
 pub(super) fn exec_quantize_linear(node: &OnnxNode, env: &mut TensorEnv) -> Result<(), OnnxError> {
     let input = get_tensor(env, &node.name, &node.inputs[0])?;
     let (scale, zero) = quant_params(node, env)?;

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Fixed CPU rounding in narrow RGB and depthwise convolutions before
+  quantization on processors with fused multiply-add.
+- Reused packed convolution weights across frames and reduced temporary
+  storage for scalar quantization pairs and SiLU. Quantized Softmax
+  distributes independent rows across CPU workers.
+
 ## [0.3.0] — 2026-12-16
 
 ### Added

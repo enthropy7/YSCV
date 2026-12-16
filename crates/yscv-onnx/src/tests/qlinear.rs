@@ -2173,11 +2173,128 @@ fn qdq_softmax_preserves_probability_before_transpose() -> Result<(), Box<dyn st
         vec!["prob", "out"],
     );
     let model = OnnxLoader::from_bytes(&bytes).build()?;
-    let x = Tensor::from_vec(vec![1, 400], values)?;
-    let y = crate::OnnxRunner::new(&model)?.run(&[("x", &x)])?;
-    for (&prob, &reference) in y["prob"].data().iter().zip(&expected) {
-        assert!(prob.to_bits().abs_diff(reference.to_bits()) <= 1);
+    for rows in [1, 167] {
+        let x = Tensor::from_vec(vec![rows, 400], values.repeat(rows))?;
+        let y = crate::OnnxRunner::with_threads(&model, 2)?.run(&[("x", &x)])?;
+        for (&prob, &reference) in y["prob"].data().iter().zip(expected.iter().cycle()) {
+            assert!(prob.to_bits().abs_diff(reference.to_bits()) <= 1);
+        }
+        assert_eq!(y["out"].shape(), &[400, rows]);
     }
-    assert_eq!(y["out"].shape(), &[400, 1]);
+    Ok(())
+}
+
+// @enthropy7, 2026-12-16. Requesting the intermediate values forces
+// execution of the original operations and gives an independent reference.
+#[test]
+fn qdq_tiled_silu_preserves_shared_values_and_rounding() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::NodeAction;
+    let _guard = lock_shared_state();
+    let build = |outputs| {
+        let bytes = build_minimal_onnx_model(
+            vec![
+                qdq_node("Add", &["x", "z"], "source"),
+                qdq_node("QuantizeLinear", &["source", "s", "a"], "q"),
+                qdq_node("DequantizeLinear", &["q", "t", "b"], "d"),
+                qdq_node("Sigmoid", &["d"], "gate"),
+                qdq_node("Mul", &["gate", "d"], "act"),
+                qdq_node("QuantizeLinear", &["act", "t", "b"], "q2"),
+                qdq_node("DequantizeLinear", &["q2", "s", "a"], "y"),
+            ],
+            vec![
+                scalar_init("s", 0.5),
+                scalar_init("t", 0.125),
+                scalar_init("a", -3.),
+                scalar_init("b", 7.),
+                scalar_init("z", 0.),
+            ],
+            vec!["x"],
+            outputs,
+        );
+        OnnxLoader::from_bytes(&bytes).build()
+    };
+    let reference = build(vec!["source", "q", "d", "gate", "act", "q2", "y"])?;
+    let len = if cfg!(miri) { 17 } else { 65_539 };
+    let values = (0..len).map(|i| (i % 601) as f32 * 0.25 - 75.).collect();
+    let x = Tensor::from_vec(vec![1, len], values)?;
+    let expected = crate::OnnxRunner::new(&reference)?.run(&[("x", &x)])?;
+    for outputs in [
+        vec!["y"],
+        vec!["source", "y"],
+        vec!["gate", "y"],
+        vec!["q", "y"],
+        vec!["d", "y"],
+        vec!["act", "y"],
+    ] {
+        let model = build(outputs.clone())?;
+        let plan = &model.runtime_index.execution_plan;
+        assert_eq!(
+            plan.iter()
+                .any(|a| matches!(a, NodeAction::QuantizedSilu(_))),
+            outputs[0] == "y" || outputs[0] == "source"
+        );
+        if outputs[0] == "q" {
+            assert!(
+                plan.iter()
+                    .any(|a| matches!(a, NodeAction::QuantizeDequantize(_)))
+            );
+        }
+        let runner = crate::OnnxRunner::with_threads(&model, 2)?;
+        let result = runner.run(&[("x", &x)])?;
+        for name in outputs {
+            assert_eq!(result[name].shape(), expected[name].shape());
+            assert!(
+                result[name]
+                    .data()
+                    .iter()
+                    .zip(expected[name].data())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(x.data(), expected["source"].data());
+    Ok(())
+}
+
+// @enthropy7, 2026-12-16. Branches with a shared initializer reuse
+// one ordered pack while reading independent activations.
+#[test]
+fn qdq_ordered_panels_follow_the_weight_initializer() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = lock_shared_state();
+    let bytes = build_minimal_onnx_model(
+        vec![
+            qdq_node("Conv", &["x", "w"], "a"),
+            qdq_node("Conv", &["y", "w"], "b"),
+            qdq_node("QuantizeLinear", &["a", "s"], "qa"),
+            qdq_node("QuantizeLinear", &["b", "s"], "qb"),
+        ],
+        vec![
+            vec_init("w", vec![16, 3, 3, 3], vec![1.; 16 * 27]),
+            scalar_init("s", 1.),
+        ],
+        vec!["x", "y"],
+        vec!["qa", "qb"],
+    );
+    let model = OnnxLoader::from_bytes(&bytes).build()?;
+    let packs: Vec<_> = model
+        .runtime_index
+        .conv_params
+        .iter()
+        .flatten()
+        .filter_map(|p| p.ordered_weights.as_ref())
+        .collect();
+    if std::env::var("YSCV_QDQ_ORDERED").as_deref() == Ok("0") {
+        assert!(packs.is_empty());
+    } else {
+        assert_eq!(packs.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(packs[0], packs[1]));
+        assert!(packs[0].panels[0].is_some());
+    }
+    let x = Tensor::from_vec(vec![1, 3, 10, 10], vec![1.; 300])?;
+    let y = Tensor::from_vec(vec![1, 3, 10, 10], vec![2.; 300])?;
+    let result = crate::OnnxRunner::new(&model)?.run(&[("x", &x), ("y", &y)])?;
+    assert_eq!(result["qa"].data(), &[27.; 16 * 64]);
+    assert_eq!(result["qb"].data(), &[54.; 16 * 64]);
     Ok(())
 }

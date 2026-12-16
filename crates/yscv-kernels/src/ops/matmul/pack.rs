@@ -300,8 +300,8 @@ pub(super) fn pack_b_panel_nr12(
 pub struct PackedB {
     /// Contiguous storage: blocks laid out in (pc_idx, jc_idx) row-major order.
     pub(crate) data: Vec<f32>,
-    /// `block_slots` floats per block — equals `div_ceil(NC, NR) * KC * NR`.
-    /// Same value for NR=32: `(NC_MR12 / NR32) * KC * NR32 == div_ceil(NC, NR) * KC * NR`.
+    /// Fixed stride in floats between packed panels. For small operands
+    /// only the last column microtile needs padding.
     pub(crate) block_slots: usize,
     /// Number of column-blocks (`div_ceil(N, NC)`).
     pub(crate) num_jc: usize,
@@ -436,7 +436,10 @@ pub fn hgemm_6x16_neon(
 pub(super) fn full_pack_b(b: &[f32], k: usize, n: usize) -> PackedB {
     let num_pc = div_ceil(k, KC);
     let num_jc = div_ceil(n, NC);
-    let block_slots = div_ceil(NC, NR) * KC * NR;
+    // @enthropy7, 2026-12-16. A single short K or N block never
+    // needs the full KC by NC capacity. NR32 packs require n % 32 == 0,
+    // so the same stride fits both layouts.
+    let block_slots = div_ceil(n.min(NC), NR) * k.min(KC) * NR;
     let total = num_pc * num_jc * block_slots;
     // Zero-filled allocation — `pack_b_panel` below overwrites every slot,
     // the pre-zero is just a safety pre-condition for `clippy::uninit_vec`.
@@ -466,9 +469,8 @@ pub(super) fn full_pack_b(b: &[f32], k: usize, n: usize) -> PackedB {
     }
 
     // On x86_64 AVX-512F hosts, also pre-pack in NR=32 format for the
-    // MR=12×NR=32 path when the shape qualifies. `block_slots` is identical
-    // for NR=32 (`(NC_MR12/NR32)*KC*NR32 = 256*KC`) so we reuse the same
-    // block indexing. Pre-packing here eliminates per-inference B packing in
+    // MR=12×NR=32 path when the shape qualifies. Both formats use
+    // the same stride for complete NR32 tiles. Pre-packing avoids repeated work in
     // `blocked_gemm_*_mr12`, which was the cause of the P1.5 regression.
     #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
     let data_nr32 = {

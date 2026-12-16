@@ -165,13 +165,14 @@ enabled, the default plan can apply a single composite multiplier after
 accumulation. A per-channel bias must use the product of the activation
 and weight scales. Shared convolution outputs stay in floating point.
 
-Runtime A/B knob for quantized ONNX execution. By default yscv folds
-matching `DequantizeLinear -> [Relu] -> QuantizeLinear` boundaries into a
-single quant-domain action and records those executions in
-`quant_runtime_stats()`. Set `YSCV_QUANT_INT8_FAST=0` to force the explicit
-Q/DQ boundary path while leaving standard `QLinearConv` / `QLinearMatMul`
-kernels enabled. This is a debug/measurement escape hatch, not a production
-tuning flag.
+The default also combines eligible `DequantizeLinear → [Relu] →
+QuantizeLinear` boundaries. Use `quant_runtime_stats()` to count these
+operations. Scalar `QuantizeLinear → DequantizeLinear` pairs with
+constant parameters can reuse a temporary block, including across SiLU.
+Calibration and shape tracing execute these pairs one node at a time.
+
+Set `YSCV_QUANT_INT8_FAST=0` to compare against separate Q/DQ operations.
+Explicit `QLinearConv` and `QLinearMatMul` nodes remain enabled.
 
 ### `metal-backend` on macOS
 
