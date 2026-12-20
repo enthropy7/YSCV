@@ -97,6 +97,8 @@ fn u8_resizers_keep_shape_edges_and_fixed_point_interpolation() {
     // are multiples of four, so fixed-point horizontal interpolation is exact.
     for (h, w, c, oh, ow) in [
         (2, 2, 1, 3, 3),
+        (3, 5, 1, 5, 17),
+        (3, 7, 1, 5, 25),
         (9, 65, 1, 5, 33),
         (9, 34, 1, 17, 23),
         (9, 17, 3, 17, 33),

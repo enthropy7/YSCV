@@ -52,3 +52,8 @@ The separable 5×5 Gaussian filter replicates the edge pixels.
 cargo test -p yscv-imgproc
 cargo bench -p yscv-imgproc --bench imgproc_ops
 ```
+
+Byte grayscale rounds the Q8 sum with RGB weights 77, 150 and 29.
+The 3×3 median takes the fifth sorted sample. Sobel magnitude uses the
+larger absolute derivative plus half the smaller one, saturated at 255.
+These formulas also apply to vector blocks and partial rows.

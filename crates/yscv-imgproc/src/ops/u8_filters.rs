@@ -227,7 +227,8 @@ fn morph_3x3_separable(input: &ImageU8, is_dilate: bool) -> Option<ImageU8> {
     let mut out = vec![0u8; h * w];
 
     #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             if is_dilate {
@@ -253,7 +254,8 @@ fn morph_3x3_separable(input: &ImageU8, is_dilate: bool) -> Option<ImageU8> {
     }
 
     #[cfg(target_arch = "x86_64")]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             if is_dilate {
@@ -664,11 +666,11 @@ unsafe fn morph_row_avx2<const IS_DILATE: bool>(
             dst as *mut __m256i,
             cmp::<IS_DILATE>(cmp::<IS_DILATE>(h_t, h_m), h_b),
         );
-        x = 1; // Next chunk starts at x=1
+        x = 32;
     }
 
     // Main loop: loads at x-1, x, x+1 are all safe
-    while x + 32 <= main_end + 1 {
+    while x < main_end {
         let left_t = _mm256_loadu_si256(top.add(x - 1) as *const __m256i);
         let center_t = _mm256_loadu_si256(top.add(x) as *const __m256i);
         let right_t = _mm256_loadu_si256(top.add(x + 1) as *const __m256i);
@@ -1136,7 +1138,7 @@ unsafe fn grayscale_u8_avx2(src: &[u8], dst: &mut [u8], total: usize) -> usize {
     use std::arch::x86_64::*;
 
     let zero = _mm256_setzero_si256();
-    let coeff_rg = _mm256_set1_epi16((150i16 << 8) | 77); // G=150, R=77 in maddubs order
+    let coeff_rg = _mm256_set1_epi16((22 << 8) | 77);
     let coeff_b = _mm256_set1_epi16(29);
     let round = _mm256_set1_epi16(128);
 
@@ -1222,10 +1224,16 @@ unsafe fn grayscale_u8_avx2(src: &[u8], dst: &mut [u8], total: usize) -> usize {
         let rg_lo = _mm256_unpacklo_epi8(r, g); // [r0,g0, r1,g1, ...r7,g7 | r16,g16, ...]
         let rg_hi = _mm256_unpackhi_epi8(r, g);
 
-        // maddubs: treats first arg as u8, second as i8
-        // result_lo[i] = r[2i]*77 + g[2i]*150 (as u16)
-        let acc_lo = _mm256_maddubs_epi16(rg_lo, coeff_rg);
-        let acc_hi = _mm256_maddubs_epi16(rg_hi, coeff_rg);
+        // maddubs uses signed weights and saturates its pair sum. Split
+        // 150*G into 22*G + 128*G, keeping the pair below i16::MAX.
+        let acc_lo = _mm256_add_epi16(
+            _mm256_maddubs_epi16(rg_lo, coeff_rg),
+            _mm256_slli_epi16(_mm256_unpacklo_epi8(g, zero), 7),
+        );
+        let acc_hi = _mm256_add_epi16(
+            _mm256_maddubs_epi16(rg_hi, coeff_rg),
+            _mm256_slli_epi16(_mm256_unpackhi_epi8(g, zero), 7),
+        );
 
         // Add blue contribution: widen b to u16 and multiply by 29
         let b_lo = _mm256_unpacklo_epi8(b, zero);
@@ -1244,11 +1252,8 @@ unsafe fn grayscale_u8_avx2(src: &[u8], dst: &mut [u8], total: usize) -> usize {
         let gray_hi = _mm256_srli_epi16(acc_hi, 8);
         let packed = _mm256_packus_epi16(gray_lo, gray_hi);
 
-        // packus interleaves 128-bit lanes: need to fix order with permute
-        // packus gives: [lo0..lo7, hi0..hi7 | lo8..lo15, hi8..hi15]
-        // We want: [lo0..lo7, lo8..lo15, hi0..hi7, hi8..hi15]
-        let result = _mm256_permute4x64_epi64(packed, 0b11_01_10_00);
-        _mm256_storeu_si256(dp.add(x) as *mut __m256i, result);
+        // Lane-local packing reverses the lane-local unpack above.
+        _mm256_storeu_si256(dp.add(x) as *mut __m256i, packed);
         x += 32;
     }
 
@@ -1397,7 +1402,7 @@ unsafe fn grayscale_u8_sse(src: &[u8], dst: &mut [u8], total: usize) -> usize {
 
 /// SSE median row — sorting network with min/max on 3×3 neighborhood.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
+#[target_feature(enable = "sse2")]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn median_row_sse(
     row0: *const u8,
@@ -1439,6 +1444,10 @@ unsafe fn median_row_sse(
         sort2(&mut v3, &mut v4);
         sort2(&mut v6, &mut v7);
 
+        // The middle candidate is the median of all three row medians.
+        sort2(&mut v1, &mut v4);
+        sort2(&mut v4, &mut v7);
+        sort2(&mut v1, &mut v4);
         // Max of mins
         v3 = _mm_max_epu8(v0, v3);
         v3 = _mm_max_epu8(v3, v6);
@@ -1504,7 +1513,12 @@ unsafe fn sobel_row_sse(
                 _mm_slli_epi16(_mm_unpacklo_epi8(t_c, zero), 1),
             ),
         );
-        let abs_lo = _mm_add_epi16(_mm_abs_epi16(gx_lo), _mm_abs_epi16(gy_lo));
+        let ax = _mm_abs_epi16(gx_lo);
+        let ay = _mm_abs_epi16(gy_lo);
+        let abs_lo = _mm_add_epi16(
+            _mm_max_epi16(ax, ay),
+            _mm_srli_epi16(_mm_min_epi16(ax, ay), 1),
+        );
 
         // Process high 8 pixels
         let gx_hi = _mm_sub_epi16(
@@ -1527,7 +1541,12 @@ unsafe fn sobel_row_sse(
                 _mm_slli_epi16(_mm_unpackhi_epi8(t_c, zero), 1),
             ),
         );
-        let abs_hi = _mm_add_epi16(_mm_abs_epi16(gx_hi), _mm_abs_epi16(gy_hi));
+        let ax = _mm_abs_epi16(gx_hi);
+        let ay = _mm_abs_epi16(gy_hi);
+        let abs_hi = _mm_add_epi16(
+            _mm_max_epi16(ax, ay),
+            _mm_srli_epi16(_mm_min_epi16(ax, ay), 1),
+        );
 
         _mm_storeu_si128(dst.add(x) as *mut __m128i, _mm_packus_epi16(abs_lo, abs_hi));
         x += 16;
@@ -1597,7 +1616,9 @@ unsafe fn sobel_row_neon(
                 vshlq_n_s16::<1>(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(t_c)))),
             ),
         );
-        let abs_lo = vreinterpretq_u16_s16(vqaddq_s16(vabsq_s16(gx_lo), vabsq_s16(gy_lo)));
+        let ax = vreinterpretq_u16_s16(vabsq_s16(gx_lo));
+        let ay = vreinterpretq_u16_s16(vabsq_s16(gy_lo));
+        let abs_lo = vaddq_u16(vmaxq_u16(ax, ay), vshrq_n_u16::<1>(vminq_u16(ax, ay)));
 
         // Process high 8 pixels
         let gx_hi = vsubq_s16(
@@ -1632,7 +1653,9 @@ unsafe fn sobel_row_neon(
                 vshlq_n_s16::<1>(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(t_c)))),
             ),
         );
-        let abs_hi = vreinterpretq_u16_s16(vqaddq_s16(vabsq_s16(gx_hi), vabsq_s16(gy_hi)));
+        let ax = vreinterpretq_u16_s16(vabsq_s16(gx_hi));
+        let ay = vreinterpretq_u16_s16(vabsq_s16(gy_hi));
+        let abs_hi = vaddq_u16(vmaxq_u16(ax, ay), vshrq_n_u16::<1>(vminq_u16(ax, ay)));
 
         // Pack u16 → u8 with saturation and store
         let result = vcombine_u8(vqmovn_u16(abs_lo), vqmovn_u16(abs_hi));
@@ -1665,7 +1688,8 @@ pub fn gaussian_blur_3x3_u8(input: &ImageU8) -> Option<ImageU8> {
     // Direct 3×3 gaussian [1,2,1]×[1,2,1]/16 — no intermediate buffer.
     // Same approach as morph: vextq for horizontal shifts, GCD for parallelism.
     #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             gauss_3x3_direct_neon(src, &mut out, h, w);
@@ -1674,7 +1698,8 @@ pub fn gaussian_blur_3x3_u8(input: &ImageU8) -> Option<ImageU8> {
     }
 
     #[cfg(target_arch = "x86_64")]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             gauss_3x3_direct_sse(src, &mut out, h, w);
@@ -1903,7 +1928,8 @@ pub fn box_blur_3x3_u8(input: &ImageU8) -> Option<ImageU8> {
     let mut out = vec![0u8; h * w];
 
     #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
         // SAFETY: (category 1) NEON guaranteed by feature detection; src/out same h*w allocation.
         unsafe {
             box_3x3_direct_neon(src, &mut out, h, w);
@@ -2475,7 +2501,7 @@ unsafe fn box_v_u16_neon(
 // ============================================================================
 
 /// 3x3 Sobel gradient magnitude on single-channel u8 image.
-/// Returns gradient magnitude clamped to `[0, 255]`.
+/// Uses `max(|gx|, |gy|) + min(|gx|, |gy|)/2`, clamped to `[0, 255]`.
 pub fn sobel_3x3_magnitude_u8(input: &ImageU8) -> Option<ImageU8> {
     if input.channels() != 1 {
         return None;
@@ -2684,6 +2710,9 @@ fn median_row_scalar(
         cas!(0, 1);
         cas!(3, 4);
         cas!(6, 7);
+        cas!(1, 4);
+        cas!(4, 7);
+        cas!(1, 4);
         // Max of mins (v[0], v[3], v[6] are sorted-row mins)
         v[3] = v[0].max(v[3]);
         v[3] = v[3].max(v[6]);
@@ -2785,6 +2814,9 @@ unsafe fn median_u8_neon_row(
         cas(&mut a3, &mut a4);
         cas(&mut a6, &mut a7);
 
+        cas(&mut a1, &mut a4);
+        cas(&mut a4, &mut a7);
+        cas(&mut a1, &mut a4);
         a3 = vmaxq_u8(a0, a3);
         a3 = vmaxq_u8(a3, a6);
         a5 = vminq_u8(a2, a5);

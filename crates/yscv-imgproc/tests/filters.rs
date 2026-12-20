@@ -127,7 +127,7 @@ fn gaussian_zero_padding_and_sobel_are_checked_at_edges_and_odd_widths() {
 
 #[test]
 fn color_conversions_cover_small_parallel_and_simd_tail_shapes() {
-    for (h, w) in [(1, 1), (1, 7), (3, 5), (24, 257)] {
+    for (h, w) in [(1, 1), (1, 7), (3, 5), (17, 257), (24, 257)] {
         let data: Vec<f32> = (0..h * w * 3)
             .map(|i| (i * 19 % 251) as f32 / 255.0)
             .collect();
@@ -174,14 +174,23 @@ fn byte_image(h: usize, w: usize, c: usize) -> ImageU8 {
 
 #[test]
 fn byte_filters_match_scalar_windows_and_preserve_borders() {
-    for (h, w) in [(3, 32), (9, 64), (65, 96)] {
+    for (h, w) in [
+        (1, 1),
+        (3, 7),
+        (3, 32),
+        (9, 35),
+        (9, 64),
+        (65, 67),
+        (65, 96),
+    ] {
         let input = byte_image(h, w, 1);
         let src = input.data();
         let dilated = dilate_3x3_u8(&input).expect("dilation");
         let eroded = erode_3x3_u8(&input).expect("erosion");
         let gaussian = gaussian_blur_3x3_u8(&input).expect("Gaussian");
         let mean = box_blur_3x3_u8(&input).expect("box");
-
+        let median = median_blur_3x3_u8(&input).expect("median");
+        let sobel = sobel_3x3_magnitude_u8(&input).expect("Sobel");
         for i in 0..src.len() {
             let (y, x) = (i / w, i % w);
             let mut window = [0i32; 9];
@@ -200,6 +209,18 @@ fn byte_filters_match_scalar_windows_and_preserve_borders() {
             );
             if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
                 assert_eq!(i32::from(mean.data()[i]), window.iter().sum::<i32>() / 9);
+                let ax = dot([-1, 0, 1, -2, 0, 2, -1, 0, 1]).abs();
+                let ay = dot([-1, -2, -1, 0, 0, 0, 1, 2, 1]).abs();
+                assert_eq!(
+                    i32::from(sobel.data()[i]),
+                    (ax.max(ay) + ax.min(ay) / 2).min(255)
+                );
+                window.sort_unstable();
+                assert_eq!(i32::from(median.data()[i]), window[4]);
+            } else {
+                let edge = if h < 3 || w < 3 { src[i] } else { 0 };
+                assert_eq!(median.data()[i], edge);
+                assert_eq!(sobel.data()[i], edge);
             }
             assert_eq!(
                 i32::from(dilated.data()[i]),
@@ -215,7 +236,7 @@ fn byte_filters_match_scalar_windows_and_preserve_borders() {
 
 #[test]
 fn byte_grayscale_uses_rounded_fixed_point_luma() {
-    for (h, w) in [(1, 7), (3, 9)] {
+    for (h, w) in [(1, 7), (3, 9), (9, 35), (501, 1001)] {
         let input = byte_image(h, w, 3);
         let gray = grayscale_u8(&input).expect("RGB");
         for (i, &[r, g, b]) in input.data().as_chunks::<3>().0.iter().enumerate() {
