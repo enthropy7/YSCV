@@ -135,7 +135,9 @@ fn cpu_backend_normalization_and_softmax_match_scalar_formulas()
     let lse = backend.logsumexp_last_dim(&x)?;
     let expected_lse: Vec<_> = x
         .data()
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|r| r.iter().map(|&v| f64::from(v).exp()).sum::<f64>().ln())
         .collect();
     let logs: Vec<_> = x
