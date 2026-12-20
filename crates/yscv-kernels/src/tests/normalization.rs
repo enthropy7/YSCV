@@ -493,19 +493,67 @@ fn parallel_softmax_outputs_match_sequential_execution() -> Result<(), KernelErr
 }
 
 #[test]
-fn nhwc_bias_restarts_at_each_row_with_and_without_relu() {
-    use crate::core::ops::simd::{bias_add_nhwc_dispatch, bias_relu_nhwc_dispatch};
+fn parallel_softmax_overwrites_every_row_including_the_tail() -> Result<(), KernelError> {
+    use crate::{log_softmax_last_dim_out_with_config, softmax_last_dim_out_with_config};
+    let config = ParallelElementwiseConfig {
+        min_parallel_elements: 1,
+    };
+    for width in [17, 256, 259] {
+        let shape = vec![513, width];
+        let input = Tensor::from_vec(
+            shape.clone(),
+            (0..513 * width).map(|i| (i / width) as f32 * 4.0).collect(),
+        )?;
+        let mut out = Tensor::zeros(shape)?;
+        for (apply, expected) in [
+            (
+                softmax_last_dim_out_with_config
+                    as fn(
+                        &Tensor,
+                        &mut Tensor,
+                        ParallelElementwiseConfig,
+                    ) -> Result<(), KernelError>,
+                1. / width as f32,
+            ),
+            (log_softmax_last_dim_out_with_config, -(width as f32).ln()),
+        ] {
+            out.data_mut().fill(f32::NAN);
+            apply(&input, &mut out, config)?;
+            for &value in out.data() {
+                assert!(
+                    value.to_bits().abs_diff(expected.to_bits()) <= 1,
+                    "{value} vs {expected}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nhwc_bias_restarts_at_each_row_for_fused_activations() {
+    use crate::core::ops::simd::{
+        bias_add_nhwc_dispatch, bias_relu_nhwc_dispatch, bias_silu_nhwc_dispatch,
+    };
     for width in [3, 8, 17, 32, 65] {
         let bias: Vec<_> = (0..width).map(|i| (i % 5) as f32 * 0.25).collect();
         let data: Vec<_> = (0..3 * width).map(|i| (i % 7) as f32 * 0.25 - 1.).collect();
         let mut add = data.clone();
         let mut relu = data.clone();
+        let mut silu = data.clone();
         bias_add_nhwc_dispatch(&mut add, &bias, 3, width);
         bias_relu_nhwc_dispatch(&mut relu, &bias, 3, width);
+        bias_silu_nhwc_dispatch(&mut silu, &bias, 3, width);
         for (i, &x) in data.iter().enumerate() {
             let z = x + bias[i % width];
             assert_eq!(add[i], z);
             assert_eq!(relu[i], z.max(0.));
+            let expected = z * (1. / (1. + (-z).exp()));
+            assert!(
+                silu[i].to_bits().abs_diff(expected.to_bits()) <= 1,
+                "{} vs {expected}",
+                silu[i]
+            );
         }
     }
 }

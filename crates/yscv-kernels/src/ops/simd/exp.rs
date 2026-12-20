@@ -17,16 +17,16 @@ use std::arch::x86::{
     __m128, __m256, _mm_add_ps, _mm_castsi128_ps, _mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_loadu_ps,
     _mm_max_ps, _mm_min_ps, _mm_mul_ps, _mm_set1_epi32, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps,
     _mm_sub_ps, _mm256_add_ps, _mm256_castsi256_ps, _mm256_cvtepi32_ps, _mm256_cvtps_epi32,
-    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_epi32,
-    _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_ps,
+    _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128, __m256, _mm_add_ps, _mm_castsi128_ps, _mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_loadu_ps,
     _mm_max_ps, _mm_min_ps, _mm_mul_ps, _mm_set1_epi32, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps,
     _mm_sub_ps, _mm256_add_ps, _mm256_castsi256_ps, _mm256_cvtepi32_ps, _mm256_cvtps_epi32,
-    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_epi32,
-    _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_ps,
+    _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -49,7 +49,7 @@ use super::{SimdDispatchPath, dispatch_path};
 //
 // Uses the classic range-reduction approach:
 //   exp(x) = 2^n * exp(r)  where  n = round(x / ln2), r = x - n*ln2
-// Then exp(r) is approximated with a degree-4 polynomial on [-ln2/2, ln2/2].
+// Then exp(r) is approximated with a degree-7 polynomial on [-ln2/2, ln2/2].
 
 /// Schraudolph 1999 bit-trick exp for SSE: exp(x) ~ reinterpret(int(x * 2^23/ln2) + 127*2^23).
 /// WHY: ~3x faster than polynomial, ~1e-3 accuracy is sufficient for sigmoid/tanh where 1/(1+exp) dampens error.
@@ -74,10 +74,7 @@ pub(crate) unsafe fn fast_exp_bittrick_sse(x: __m128) -> __m128 {
     _mm_castsi128_ps(_mm_add_epi32(val, offset))
 }
 
-/// Polynomial exp for SSE: range-reduction + fitted degree-4 polynomial (~1e-5).
-/// for standalone exp (softmax, etc.) where precision matters more.
-/// WHY fitted degree-4: stays inside the existing 1e-5 relative error gate
-/// while saving another multiply/add over degree-5 Taylor.
+/// Range-reduced exponential for SSE. The constant term makes exp(0) exact.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -88,11 +85,14 @@ pub(crate) unsafe fn fast_exp_sse(x: __m128) -> __m128 {
     let ln2_lo = _mm_set1_ps(-2.121_944_4e-4); // lower bits of ln(2)
 
     // Polynomial coefficients (Taylor series for exp(r) on [-ln2/2, ln2/2])
-    let c0 = _mm_set1_ps(1.000_000_1);
-    let c1 = _mm_set1_ps(0.999_971_3);
-    let c2 = _mm_set1_ps(0.499_990_85);
-    let c3 = _mm_set1_ps(0.167_781_98);
-    let c4 = _mm_set1_ps(0.041_894_704);
+    let c0 = _mm_set1_ps(1.0);
+    let c1 = _mm_set1_ps(1.0);
+    let c2 = _mm_set1_ps(0.5);
+    let c3 = _mm_set1_ps(1.0 / 6.0);
+    let c4 = _mm_set1_ps(1.0 / 24.0);
+    let c5 = _mm_set1_ps(1.0 / 120.0);
+    let c6 = _mm_set1_ps(1.0 / 720.0);
+    let c7 = _mm_set1_ps(1.0 / 5040.0);
 
     // Clamp input to prevent overflow/underflow
     let x = _mm_max_ps(_mm_set1_ps(-88.0), _mm_min_ps(_mm_set1_ps(88.0), x));
@@ -109,8 +109,10 @@ pub(crate) unsafe fn fast_exp_sse(x: __m128) -> __m128 {
         _mm_mul_ps(n_f, ln2_lo),
     );
 
-    // Polynomial: c0 + r*(c1 + r*(c2 + r*(c3 + r*c4)))
-    let mut poly = c4;
+    let mut poly = c7;
+    poly = _mm_add_ps(c6, _mm_mul_ps(r, poly));
+    poly = _mm_add_ps(c5, _mm_mul_ps(r, poly));
+    poly = _mm_add_ps(c4, _mm_mul_ps(r, poly));
     poly = _mm_add_ps(c3, _mm_mul_ps(r, poly));
     poly = _mm_add_ps(c2, _mm_mul_ps(r, poly));
     poly = _mm_add_ps(c1, _mm_mul_ps(r, poly));
@@ -131,7 +133,7 @@ pub(crate) unsafe fn fast_exp_sse(x: __m128) -> __m128 {
 }
 
 /// Lower-degree exp for sigmoid/tanh paths. Range reduction keeps tanh error
-/// below the existing 2e-3 gate while avoiding the standalone-exp degree-6 cost.
+/// below the existing 2e-3 gate while avoiding the standalone-exp degree-7 cost.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -175,23 +177,19 @@ pub(crate) unsafe fn fast_exp_sigmoid_sse(x: __m128) -> __m128 {
 #[target_feature(enable = "avx")]
 #[inline]
 pub(crate) unsafe fn fast_exp_bittrick_avx(x: __m256) -> __m256 {
+    // AVX lacks the packed 256-bit integer add. Retain the exact
+    // post-conversion integer offset in each SSE2 half.
     #[cfg(target_arch = "x86")]
-    use std::arch::x86::{_mm256_add_epi32, _mm256_cvtps_epi32, _mm256_set1_epi32};
+    use std::arch::x86::{_mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_set_m128};
     #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::{_mm256_add_epi32, _mm256_cvtps_epi32, _mm256_set1_epi32};
-    let scale = _mm256_set1_ps(12102203.0); // WHY: 2^23/ln(2) maps float to IEEE 754 exponent field
-    let offset = _mm256_set1_epi32(1065353216); // WHY: 127*2^23 is the IEEE 754 exponent bias in integer form
-    let clamp_lo = _mm256_set1_ps(-87.0); // WHY: below this exp() produces denormals
-    let clamp_hi = _mm256_set1_ps(88.0); // WHY: above this exp() exceeds f32 max
-    let x_clamped = _mm256_max_ps(_mm256_min_ps(x, clamp_hi), clamp_lo);
-    let val = _mm256_cvtps_epi32(_mm256_mul_ps(x_clamped, scale));
-    _mm256_castsi256_ps(_mm256_add_epi32(val, offset))
+    use std::arch::x86_64::{_mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_set_m128};
+    _mm256_set_m128(
+        fast_exp_bittrick_sse(_mm256_extractf128_ps::<1>(x)),
+        fast_exp_bittrick_sse(_mm256_castps256_ps128(x)),
+    )
 }
 
-/// Polynomial exp for AVX: range-reduction + fitted degree-4 polynomial (~1e-5).
-/// for standalone exp (softmax, etc.) where precision matters more.
-/// WHY fitted degree-4: stays inside the existing 1e-5 relative error gate
-/// while saving another multiply/add over degree-5 Taylor.
+/// Range-reduced exponential for AVX. The constant term makes exp(0) exact.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -201,11 +199,14 @@ pub(crate) unsafe fn fast_exp_avx(x: __m256) -> __m256 {
     let ln2_hi = _mm256_set1_ps(0.693_359_4);
     let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4);
 
-    let c0 = _mm256_set1_ps(1.000_000_1);
-    let c1 = _mm256_set1_ps(0.999_971_3);
-    let c2 = _mm256_set1_ps(0.499_990_85);
-    let c3 = _mm256_set1_ps(0.167_781_98);
-    let c4 = _mm256_set1_ps(0.041_894_704);
+    let c0 = _mm256_set1_ps(1.0);
+    let c1 = _mm256_set1_ps(1.0);
+    let c2 = _mm256_set1_ps(0.5);
+    let c3 = _mm256_set1_ps(1.0 / 6.0);
+    let c4 = _mm256_set1_ps(1.0 / 24.0);
+    let c5 = _mm256_set1_ps(1.0 / 120.0);
+    let c6 = _mm256_set1_ps(1.0 / 720.0);
+    let c7 = _mm256_set1_ps(1.0 / 5040.0);
 
     let x = _mm256_max_ps(
         _mm256_set1_ps(-88.0),
@@ -221,21 +222,21 @@ pub(crate) unsafe fn fast_exp_avx(x: __m256) -> __m256 {
         _mm256_mul_ps(n_f, ln2_lo),
     );
 
-    let mut poly = c4;
+    let mut poly = c7;
+    poly = _mm256_add_ps(c6, _mm256_mul_ps(r, poly));
+    poly = _mm256_add_ps(c5, _mm256_mul_ps(r, poly));
+    poly = _mm256_add_ps(c4, _mm256_mul_ps(r, poly));
     poly = _mm256_add_ps(c3, _mm256_mul_ps(r, poly));
     poly = _mm256_add_ps(c2, _mm256_mul_ps(r, poly));
     poly = _mm256_add_ps(c1, _mm256_mul_ps(r, poly));
     poly = _mm256_add_ps(c0, _mm256_mul_ps(r, poly));
 
-    let bias = _mm256_set1_epi32(127);
-    let pow2n = {
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86::{_mm256_add_epi32, _mm256_slli_epi32};
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::{_mm256_add_epi32, _mm256_slli_epi32};
-        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(n_i, bias), 23))
-    };
-
+    // n + 127 and its power-of-two scaling are exact in f32. Convert
+    // the exponent bits with AVX, avoiding AVX2 integer shifts and adds.
+    let pow2n = _mm256_castsi256_ps(_mm256_cvtps_epi32(_mm256_mul_ps(
+        _mm256_add_ps(n_f, _mm256_set1_ps(127.)),
+        _mm256_set1_ps(8_388_608.),
+    )));
     _mm256_mul_ps(poly, pow2n)
 }
 
@@ -267,16 +268,12 @@ pub(crate) unsafe fn fast_exp_sigmoid_avx(x: __m256) -> __m256 {
     poly = _mm256_add_ps(_mm256_set1_ps(0.999_971_3), _mm256_mul_ps(r, poly));
     poly = _mm256_add_ps(_mm256_set1_ps(1.000_000_1), _mm256_mul_ps(r, poly));
 
-    let pow2n = {
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86::{_mm256_add_epi32, _mm256_slli_epi32};
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::{_mm256_add_epi32, _mm256_slli_epi32};
-        _mm256_castsi256_ps(_mm256_slli_epi32(
-            _mm256_add_epi32(n_i, _mm256_set1_epi32(127)),
-            23,
-        ))
-    };
+    // n + 127 and its power-of-two scaling are exact in f32. Convert
+    // the exponent bits with AVX, avoiding AVX2 integer shifts and adds.
+    let pow2n = _mm256_castsi256_ps(_mm256_cvtps_epi32(_mm256_mul_ps(
+        _mm256_add_ps(n_f, _mm256_set1_ps(127.)),
+        _mm256_set1_ps(8_388_608.),
+    )));
     _mm256_mul_ps(poly, pow2n)
 }
 
@@ -291,13 +288,17 @@ pub(crate) unsafe fn fast_exp_sigmoid_avx(x: __m256) -> __m256 {
 #[target_feature(enable = "avx512f")]
 pub(crate) unsafe fn fast_exp_avx512(x: __m512) -> __m512 {
     let ln2_inv = _mm512_set1_ps(std::f32::consts::LOG2_E);
-    let ln2 = _mm512_set1_ps(std::f32::consts::LN_2);
+    let ln2_hi = _mm512_set1_ps(0.693_359_4);
+    let ln2_lo = _mm512_set1_ps(-2.121_944_4e-4);
 
-    let c0 = _mm512_set1_ps(1.000_000_1);
-    let c1 = _mm512_set1_ps(0.999_971_3);
-    let c2 = _mm512_set1_ps(0.499_990_85);
-    let c3 = _mm512_set1_ps(0.167_781_98);
-    let c4 = _mm512_set1_ps(0.041_894_704);
+    let c0 = _mm512_set1_ps(1.0);
+    let c1 = _mm512_set1_ps(1.0);
+    let c2 = _mm512_set1_ps(0.5);
+    let c3 = _mm512_set1_ps(1.0 / 6.0);
+    let c4 = _mm512_set1_ps(1.0 / 24.0);
+    let c5 = _mm512_set1_ps(1.0 / 120.0);
+    let c6 = _mm512_set1_ps(1.0 / 720.0);
+    let c7 = _mm512_set1_ps(1.0 / 5040.0);
 
     let x = _mm512_max_ps(
         _mm512_set1_ps(-88.0),
@@ -308,9 +309,15 @@ pub(crate) unsafe fn fast_exp_avx512(x: __m512) -> __m512 {
     let n_i = _mm512_cvtps_epi32(n_f);
     let n_f = _mm512_cvtepi32_ps(n_i);
 
-    let r = _mm512_sub_ps(x, _mm512_mul_ps(n_f, ln2));
+    let r = _mm512_sub_ps(
+        _mm512_sub_ps(x, _mm512_mul_ps(n_f, ln2_hi)),
+        _mm512_mul_ps(n_f, ln2_lo),
+    );
 
-    let mut poly = c4;
+    let mut poly = c7;
+    poly = _mm512_fmadd_ps(r, poly, c6);
+    poly = _mm512_fmadd_ps(r, poly, c5);
+    poly = _mm512_fmadd_ps(r, poly, c4);
     poly = _mm512_fmadd_ps(r, poly, c3);
     poly = _mm512_fmadd_ps(r, poly, c2);
     poly = _mm512_fmadd_ps(r, poly, c1);
@@ -368,11 +375,14 @@ pub(crate) unsafe fn fast_exp_neon(x: float32x4_t) -> float32x4_t {
     let ln2_hi = vdupq_n_f32(0.693_359_4);
     let ln2_lo = vdupq_n_f32(-2.121_944_4e-4);
 
-    let c0 = vdupq_n_f32(1.000_000_1);
-    let c1 = vdupq_n_f32(0.999_971_3);
-    let c2 = vdupq_n_f32(0.499_990_85);
-    let c3 = vdupq_n_f32(0.167_781_98);
-    let c4 = vdupq_n_f32(0.041_894_704);
+    let c0 = vdupq_n_f32(1.0);
+    let c1 = vdupq_n_f32(1.0);
+    let c2 = vdupq_n_f32(0.5);
+    let c3 = vdupq_n_f32(1.0 / 6.0);
+    let c4 = vdupq_n_f32(1.0 / 24.0);
+    let c5 = vdupq_n_f32(1.0 / 120.0);
+    let c6 = vdupq_n_f32(1.0 / 720.0);
+    let c7 = vdupq_n_f32(1.0 / 5040.0);
 
     let x = vmaxq_f32(vdupq_n_f32(-88.0), vminq_f32(vdupq_n_f32(88.0), x));
 
@@ -382,7 +392,10 @@ pub(crate) unsafe fn fast_exp_neon(x: float32x4_t) -> float32x4_t {
 
     let r = vsubq_f32(vsubq_f32(x, vmulq_f32(n_f, ln2_hi)), vmulq_f32(n_f, ln2_lo));
 
-    let mut poly = c4;
+    let mut poly = c7;
+    poly = vfmaq_f32(c6, r, poly);
+    poly = vfmaq_f32(c5, r, poly);
+    poly = vfmaq_f32(c4, r, poly);
     poly = vfmaq_f32(c3, r, poly);
     poly = vfmaq_f32(c2, r, poly);
     poly = vfmaq_f32(c1, r, poly);
@@ -414,7 +427,7 @@ pub(crate) unsafe fn fast_exp_sigmoid_neon(x: float32x4_t) -> float32x4_t {
         vmulq_f32(vcvtq_f32_s32(n_i), vdupq_n_f32(std::f32::consts::LN_2)),
     );
     let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n_i, vdupq_n_s32(127))));
-    // minimax deg-4 (как fast_exp_neon): обрезанный кубический Тейлор давал
+    // minimax deg-4: обрезанный кубический Тейлор давал
     // ~6e-4 отн. ошибки, что заметно копится через десятки SiLU-слоёв
     let p = vfmaq_f32(vdupq_n_f32(0.167_781_98), r, vdupq_n_f32(0.041_894_704));
     let p = vfmaq_f32(vdupq_n_f32(0.499_990_85), r, p);
@@ -448,11 +461,14 @@ pub(crate) unsafe fn fast_exp_neon(x: float32x4_t) -> float32x4_t {
     let ln2_inv = vdupq_n_f32(std::f32::consts::LOG2_E);
     let ln2_hi = vdupq_n_f32(0.693_359_4);
     let ln2_lo = vdupq_n_f32(-2.121_944_4e-4);
-    let c0 = vdupq_n_f32(1.000_000_1);
-    let c1 = vdupq_n_f32(0.999_971_3);
-    let c2 = vdupq_n_f32(0.499_990_85);
-    let c3 = vdupq_n_f32(0.167_781_98);
-    let c4 = vdupq_n_f32(0.041_894_704);
+    let c0 = vdupq_n_f32(1.0);
+    let c1 = vdupq_n_f32(1.0);
+    let c2 = vdupq_n_f32(0.5);
+    let c3 = vdupq_n_f32(1.0 / 6.0);
+    let c4 = vdupq_n_f32(1.0 / 24.0);
+    let c5 = vdupq_n_f32(1.0 / 120.0);
+    let c6 = vdupq_n_f32(1.0 / 720.0);
+    let c7 = vdupq_n_f32(1.0 / 5040.0);
 
     let x = vmaxq_f32(vdupq_n_f32(-88.0), vminq_f32(vdupq_n_f32(88.0), x));
     let n_f = vmulq_f32(x, ln2_inv);
@@ -466,7 +482,10 @@ pub(crate) unsafe fn fast_exp_neon(x: float32x4_t) -> float32x4_t {
 
     let r = vsubq_f32(vsubq_f32(x, vmulq_f32(n_f, ln2_hi)), vmulq_f32(n_f, ln2_lo));
 
-    let mut poly = c4;
+    let mut poly = c7;
+    poly = vmlaq_f32(c6, r, poly);
+    poly = vmlaq_f32(c5, r, poly);
+    poly = vmlaq_f32(c4, r, poly);
     poly = vmlaq_f32(c3, r, poly);
     poly = vmlaq_f32(c2, r, poly);
     poly = vmlaq_f32(c1, r, poly);
@@ -513,7 +532,7 @@ pub(crate) unsafe fn fast_exp_sigmoid_neon(x: float32x4_t) -> float32x4_t {
 
 /// Fast exp approximation applied element-wise: `output[i] = exp(input[i])`.
 ///
-/// Uses a polynomial approximation (degree-4 minimax on [-88, 88]) that is
+/// Uses a polynomial approximation (degree 7 after range reduction) that is
 /// accurate to roughly 1e-4 relative error for the typical NN activation range.
 #[allow(unsafe_code, unreachable_code)]
 #[inline]
