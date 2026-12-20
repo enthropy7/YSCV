@@ -424,10 +424,18 @@ fn layer_norm_identity_handles_full_chunks_and_final_row() -> Result<(), KernelE
         let input = Tensor::from_vec(
             vec![65, width],
             (0..65 * width)
-                .map(|i| (i / width) as f32 + (i % 2) as f32)
+                .map(|i| {
+                    let row = i / width;
+                    row as f32 + ((i + row + row / 64) % 2) as f32
+                })
                 .collect(),
         )?;
-        let expected = [-0.5, 0.5].repeat(input.len() / 2);
+        let expected: Vec<_> = input
+            .data()
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v - (i / width) as f32 - 0.5)
+            .collect();
         for config in [
             ParallelElementwiseConfig::disabled(),
             ParallelElementwiseConfig {

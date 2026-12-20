@@ -108,7 +108,7 @@ fn cpu_backend_elementwise_and_default_methods_cover_small_and_broadcast_cases()
 fn cpu_backend_normalization_and_softmax_match_scalar_formulas()
 -> Result<(), Box<dyn std::error::Error>> {
     let backend = CpuBackend;
-    let x = tensor(&[2, 3], &[1.0, 2.0, 4.0, -1.0, 0.0, 2.0]);
+    let x = tensor(&[2, 3], &[1.0, 2.0, 4.0, -1.0, 2.0, 1.0]);
     let gamma = tensor(&[3], &[1.5, 0.5, 2.0]);
     let beta = tensor(&[3], &[0.1, -0.2, 0.3]);
     let mut expected = Vec::new();
@@ -131,24 +131,34 @@ fn cpu_backend_normalization_and_softmax_match_scalar_formulas()
     )?;
     close(ln.data(), &expected, 1e-6);
     let softmax = backend.softmax_last_dim(&x)?;
-    for row in softmax.data().as_chunks::<3>().0.iter() {
-        assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-6);
-        assert!(row.iter().all(|v| *v >= 0.0 && *v <= 1.0));
-    }
     let logsoft = backend.log_softmax_last_dim(&x)?;
     let lse = backend.logsumexp_last_dim(&x)?;
+    let expected_lse: Vec<_> = x
+        .data()
+        .chunks_exact(3)
+        .map(|r| r.iter().map(|&v| f64::from(v).exp()).sum::<f64>().ln())
+        .collect();
+    let logs: Vec<_> = x
+        .data()
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| f64::from(v) - expected_lse[i / 3])
+        .collect();
     close(
         lse.data(),
-        &[
-            4.0 + ((-3.0f32).exp() + (-2.0f32).exp() + 1.0).ln(),
-            2.0 + ((-3.0f32).exp() + (-2.0f32).exp() + 1.0).ln(),
-        ],
+        &expected_lse.iter().map(|&v| v as f32).collect::<Vec<_>>(),
         1e-6,
     );
-    for (i, row) in logsoft.data().as_chunks::<3>().0.iter().enumerate() {
-        let sum = row.iter().map(|v| v.exp()).sum::<f32>();
-        assert!((sum - 1.0).abs() < 1e-6, "row {i}: {sum}");
-    }
+    close(
+        softmax.data(),
+        &logs.iter().map(|v| v.exp() as f32).collect::<Vec<_>>(),
+        1e-6,
+    );
+    close(
+        logsoft.data(),
+        &logs.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+        1e-6,
+    );
     let bn_input = tensor(&[1, 1, 2, 2], &[2.0, 4.0, 4.0, 8.0]);
     let bn = backend.batch_norm2d_nhwc(
         &bn_input,
@@ -291,9 +301,15 @@ fn threaded_backend_covers_dispatch_thresholds_and_configuration_accessors()
             min_parallel_elements: 4096
         }
     );
-    for len in [1usize, 4095, 4096, 4097] {
-        let a = tensor(&[len], &vec![0.25; len]);
-        let b = tensor(&[len], &vec![0.75; len]);
+    for len in [1usize, 4095, 4096, 4097, 32_769] {
+        let a = tensor(
+            &[len],
+            &(0..len).map(|i| (i % 37) as f32 - 18.).collect::<Vec<_>>(),
+        );
+        let b = tensor(
+            &[len],
+            &(0..len).map(|i| (i % 23) as f32 - 11.).collect::<Vec<_>>(),
+        );
         assert_backend_parity(&forced.add(&a, &b)?, &CpuBackend.add(&a, &b)?);
         assert_backend_parity(&forced.relu(&a), &CpuBackend.relu(&a));
         assert_backend_parity(&disabled.add(&a, &b)?, &CpuBackend.add(&a, &b)?);

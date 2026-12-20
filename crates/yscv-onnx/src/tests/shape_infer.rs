@@ -332,23 +332,26 @@ fn infers_conv_dilation_unknown_spatial_and_zero_extent() {
             make_ints_attr("pads", vec![1, 0, 0, 0]),
         ],
     );
-    let inferred = infer_with_inputs(
-        vec![conv],
-        vec![tensor_proto("w", vec![5, 3, 3, 2], vec![0.0; 90])],
-        &[(
-            "x",
-            vec![Dim::Unknown, Dim::Known(3), Dim::Known(2), Dim::Known(1)],
-        )],
-    );
-    assert!(
-        inferred.diagnostics.is_empty(),
-        "{:?}",
-        inferred.diagnostics
-    );
-    assert_eq!(
-        inferred.shapes["y"].dims,
-        vec![Dim::Unknown, Dim::Known(5), Dim::Known(0), Dim::Known(0)]
-    );
+    for (h, w, oh, ow) in [
+        (Dim::Known(2), Dim::Known(1), Dim::Known(0), Dim::Known(0)),
+        (Dim::Known(10), Dim::Unknown, Dim::Known(4), Dim::Unknown),
+        (Dim::Unknown, Dim::Known(6), Dim::Unknown, Dim::Known(5)),
+    ] {
+        let inferred = infer_with_inputs(
+            vec![conv.clone()],
+            vec![tensor_proto("w", vec![5, 3, 3, 2], vec![0.0; 90])],
+            &[("x", vec![Dim::Unknown, Dim::Known(3), h, w])],
+        );
+        assert!(
+            inferred.diagnostics.is_empty(),
+            "{:?}",
+            inferred.diagnostics
+        );
+        assert_eq!(
+            inferred.shapes["y"].dims,
+            vec![Dim::Unknown, Dim::Known(5), oh, ow]
+        );
+    }
 }
 
 #[test]

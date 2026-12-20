@@ -885,7 +885,7 @@ fn qlinear_conv_rejects_weight_input_channel_mismatch() {
         vec![onnx::NodeProto {
             op_type: Some("QLinearConv".into()),
             name: Some("bad_channels".into()),
-            input: ["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp"]
+            input: ["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp", "b"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -902,8 +902,9 @@ fn qlinear_conv_rejects_weight_input_channel_mismatch() {
             scalar_init("w_zp", 0.0),
             scalar_init("y_s", 0.3),
             scalar_init("y_zp", 0.0),
+            vec_init("b", vec![3], vec![0.0; 3]),
         ],
-        vec!["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp"],
+        vec!["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp", "b"],
         vec!["y"],
     );
     let model = OnnxLoader::from_bytes(&bytes)
@@ -912,8 +913,9 @@ fn qlinear_conv_rejects_weight_input_channel_mismatch() {
         .expect("QLinearConv fixture");
     let result = run_onnx_model(&model, FxHashMap::default());
     assert!(
-        result.is_err(),
-        "incompatible input/weight channels must fail"
+        matches!(&result, Err(crate::OnnxError::AtNode { source, .. })
+          if matches!(**source, crate::OnnxError::Kernel(yscv_kernels::KernelError::ConvChannelMismatch { input_channels: 2, kernel_in_channels: 3 }))),
+        "unexpected result: {result:?}"
     );
 }
 

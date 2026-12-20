@@ -280,7 +280,13 @@ fn u8_color_histogram_and_clahe_cover_primary_and_large_buffers() {
     }
     let mapped = clahe_u8(&samples, 73, 56, 4, 5, 2.0);
     assert_eq!(mapped.len(), 73 * 56);
-    assert!(mapped.iter().any(|&v| v != 0));
+    assert_ne!(mapped, samples[..73 * 56]);
+    // All tiles have equal populations of two tones. Without clipping,
+    // subtracting the first CDF maps the endpoints to black and white.
+    let tones = [40, 100].repeat(2048);
+    assert_eq!(clahe_u8(&tones, 64, 64, 4, 4, 256.), [0, 255].repeat(2048));
+    // With clip=1, 254 excess counts fill bins 0..253. CDF_min=1.
+    assert_eq!(clahe_u8(&tones, 64, 64, 4, 4, 1.), [41, 102].repeat(2048));
     assert_eq!(clahe_u8(&samples[..4], 2, 2, 3, 3, 2.0), samples[..4]);
 }
 
