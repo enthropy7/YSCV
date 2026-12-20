@@ -811,6 +811,110 @@ fn qlinear_conv_per_channel_and_asymmetric_paths() {
     // Path 4, asymmetric depthwise falls to the per-element integer path.
     check_qlinear_conv_ref(6, 6, 6, 6, 3, 3, 1, 1, 1, 6, 4, true, false);
     check_qlinear_conv_ref(6, 6, 9, 9, 5, 5, 2, 2, 1, 6, 3, true, false); // 5×5 stride 2
+    // human9000, 2026-12-20. Grouped rectangular kernel with per-channel scales.
+    check_qlinear_conv_ref(4, 6, 7, 6, 3, 2, 1, 1, 1, 2, -4, true, false);
+}
+
+#[test]
+fn qlinear_conv_nonzero_weight_zero_point_uses_integer_correction() {
+    let _guard = lock_shared_state();
+    let x_codes = [-3.0_f32, 4.0, 10.0, 20.0];
+    let w_codes = [5.0_f32, -6.0];
+    let x_zero = 2.0_f32;
+    let w_zero = 1.0_f32;
+    let y_zero = -3.0_f32;
+    let x_scale = 0.125_f32;
+    let w_scale = 0.25_f32;
+    let y_scale = 0.5_f32;
+    let bias_codes = [2.0_f32, -3.0];
+    let bytes = build_minimal_onnx_model(
+        vec![onnx::NodeProto {
+            op_type: Some("QLinearConv".into()),
+            name: Some("asymmetric_weights".into()),
+            input: ["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp", "b"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            output: vec!["y".into()],
+            attribute: vec![make_ints_attr("kernel_shape", vec![1, 1])],
+            ..Default::default()
+        }],
+        vec![
+            vec_init("x", vec![1, 1, 2, 2], x_codes.to_vec()),
+            scalar_init("x_s", x_scale),
+            scalar_init("x_zp", x_zero),
+            vec_init("w", vec![2, 1, 1, 1], w_codes.to_vec()),
+            scalar_init("w_s", w_scale),
+            scalar_init("w_zp", w_zero),
+            scalar_init("y_s", y_scale),
+            scalar_init("y_zp", y_zero),
+            vec_init("b", vec![2], bias_codes.to_vec()),
+        ],
+        vec!["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp", "b"],
+        vec!["y"],
+    );
+    let model = OnnxLoader::from_bytes(&bytes)
+        .optimization_level(OptimizationLevel::Disabled)
+        .build()
+        .expect("QLinearConv fixture");
+    crate::runner::reset_quant_runtime_stats();
+    let result = run_onnx_model(&model, FxHashMap::default()).expect("QLinearConv fixture");
+    let stats = crate::runner::quant_runtime_stats();
+    assert_eq!(stats.qlinear_conv_fast, 1);
+    assert_eq!(stats.qlinear_conv_fallback, 0);
+
+    let mut expected = Vec::new();
+    for (o, &weight) in w_codes.iter().enumerate() {
+        for &x in &x_codes {
+            let acc = (x - x_zero) * (weight - w_zero) + bias_codes[o];
+            expected.push(
+                (acc * x_scale * w_scale / y_scale + y_zero)
+                    .round_ties_even()
+                    .clamp(-128.0, 127.0),
+            );
+        }
+    }
+    assert_eq!(result["y"].shape(), &[1, 2, 2, 2]);
+    assert_eq!(result["y"].data(), expected);
+}
+
+#[test]
+fn qlinear_conv_rejects_weight_input_channel_mismatch() {
+    let _guard = lock_shared_state();
+    let bytes = build_minimal_onnx_model(
+        vec![onnx::NodeProto {
+            op_type: Some("QLinearConv".into()),
+            name: Some("bad_channels".into()),
+            input: ["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            output: vec!["y".into()],
+            attribute: vec![make_ints_attr("kernel_shape", vec![1, 1])],
+            ..Default::default()
+        }],
+        vec![
+            vec_init("x", vec![1, 2, 2, 2], vec![1.0; 8]),
+            scalar_init("x_s", 0.1),
+            scalar_init("x_zp", 0.0),
+            vec_init("w", vec![3, 3, 1, 1], vec![1.0; 9]),
+            scalar_init("w_s", 0.2),
+            scalar_init("w_zp", 0.0),
+            scalar_init("y_s", 0.3),
+            scalar_init("y_zp", 0.0),
+        ],
+        vec!["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp"],
+        vec!["y"],
+    );
+    let model = OnnxLoader::from_bytes(&bytes)
+        .optimization_level(OptimizationLevel::Disabled)
+        .build()
+        .expect("QLinearConv fixture");
+    let result = run_onnx_model(&model, FxHashMap::default());
+    assert!(
+        result.is_err(),
+        "incompatible input/weight channels must fail"
+    );
 }
 
 /// MatMulInteger symmetric fast path: rank-2, both zero-points 0,
