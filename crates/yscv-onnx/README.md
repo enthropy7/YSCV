@@ -213,3 +213,7 @@ for a float32 comparison.
 cargo test -p yscv-onnx
 cargo test -p yscv-onnx --doc
 ```
+
+For two-dimensional QLinearConv, the integer grouped convolution path
+accounts for both dilation axes when computing output sizes and sampling
+input taps. Bias is optional on the float fallback as well.

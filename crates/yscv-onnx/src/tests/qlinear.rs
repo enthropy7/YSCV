@@ -813,6 +813,8 @@ fn qlinear_conv_per_channel_and_asymmetric_paths() {
     check_qlinear_conv_ref(6, 6, 9, 9, 5, 5, 2, 2, 1, 6, 3, true, false); // 5×5 stride 2
     // human9000, 2026-12-20. Grouped rectangular kernel with per-channel scales.
     check_qlinear_conv_ref(4, 6, 7, 6, 3, 2, 1, 1, 1, 2, -4, true, false);
+    check_qlinear_conv_ref(2, 3, 7, 6, 3, 2, 1, 1, 2, 1, -4, true, false);
+    check_qlinear_conv_ref(6, 6, 7, 9, 3, 3, 1, 2, 2, 6, 0, true, false);
 }
 
 #[test]
@@ -881,42 +883,45 @@ fn qlinear_conv_nonzero_weight_zero_point_uses_integer_correction() {
 #[test]
 fn qlinear_conv_rejects_weight_input_channel_mismatch() {
     let _guard = lock_shared_state();
-    let bytes = build_minimal_onnx_model(
-        vec![onnx::NodeProto {
-            op_type: Some("QLinearConv".into()),
-            name: Some("bad_channels".into()),
-            input: ["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp", "b"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            output: vec!["y".into()],
-            attribute: vec![make_ints_attr("kernel_shape", vec![1, 1])],
-            ..Default::default()
-        }],
-        vec![
-            vec_init("x", vec![1, 2, 2, 2], vec![1.0; 8]),
-            scalar_init("x_s", 0.1),
-            scalar_init("x_zp", 0.0),
-            vec_init("w", vec![3, 3, 1, 1], vec![1.0; 9]),
-            scalar_init("w_s", 0.2),
-            scalar_init("w_zp", 0.0),
-            scalar_init("y_s", 0.3),
-            scalar_init("y_zp", 0.0),
-            vec_init("b", vec![3], vec![0.0; 3]),
-        ],
-        vec!["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp", "b"],
-        vec!["y"],
-    );
-    let model = OnnxLoader::from_bytes(&bytes)
-        .optimization_level(OptimizationLevel::Disabled)
-        .build()
-        .expect("QLinearConv fixture");
-    let result = run_onnx_model(&model, FxHashMap::default());
-    assert!(
-        matches!(&result, Err(crate::OnnxError::AtNode { source, .. })
+    for with_bias in [false, true] {
+        let mut inputs = vec!["x", "x_s", "x_zp", "w", "w_s", "w_zp", "y_s", "y_zp"];
+        if with_bias {
+            inputs.push("b");
+        }
+        let bytes = build_minimal_onnx_model(
+            vec![onnx::NodeProto {
+                op_type: Some("QLinearConv".into()),
+                name: Some("bad_channels".into()),
+                input: inputs.iter().copied().map(str::to_owned).collect(),
+                output: vec!["y".into()],
+                attribute: vec![make_ints_attr("kernel_shape", vec![1, 1])],
+                ..Default::default()
+            }],
+            vec![
+                vec_init("x", vec![1, 2, 2, 2], vec![1.0; 8]),
+                scalar_init("x_s", 0.1),
+                scalar_init("x_zp", 0.0),
+                vec_init("w", vec![3, 3, 1, 1], vec![1.0; 9]),
+                scalar_init("w_s", 0.2),
+                scalar_init("w_zp", 0.0),
+                scalar_init("y_s", 0.3),
+                scalar_init("y_zp", 0.0),
+                vec_init("b", vec![3], vec![0.0; 3]),
+            ],
+            inputs,
+            vec!["y"],
+        );
+        let model = OnnxLoader::from_bytes(&bytes)
+            .optimization_level(OptimizationLevel::Disabled)
+            .build()
+            .expect("QLinearConv fixture");
+        let result = run_onnx_model(&model, FxHashMap::default());
+        assert!(
+            matches!(&result, Err(crate::OnnxError::AtNode { source, .. })
           if matches!(**source, crate::OnnxError::Kernel(yscv_kernels::KernelError::ConvChannelMismatch { input_channels: 2, kernel_in_channels: 3 }))),
-        "unexpected result: {result:?}"
-    );
+            "unexpected result: {result:?}"
+        );
+    }
 }
 
 /// MatMulInteger symmetric fast path: rank-2, both zero-points 0,
