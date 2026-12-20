@@ -27,7 +27,6 @@ license-file = "LICENSE"
 version = "0.3.0"
 authors = ["yscv contributors"]
 rust-version = "1.94"
-description = "Rust ONNX inference, tensor kernels, image processing, video I/O and object detection"
 repository = "https://github.com/enthropy7/yscv"
 categories = ["computer-vision", "science", "algorithms", "multimedia"]
 keywords = ["computer-vision", "deep-learning", "image-processing", "onnx", "video"]
