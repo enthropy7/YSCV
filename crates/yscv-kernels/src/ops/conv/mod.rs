@@ -288,7 +288,7 @@ fn apply_conv_activation_inplace(data: &mut [f32], activation: Activation) {
 }
 
 #[inline]
-fn apply_conv_activation_scalar(x: f32, activation: Activation) -> f32 {
+pub(super) fn apply_conv_activation_scalar(x: f32, activation: Activation) -> f32 {
     match activation {
         Activation::None => x,
         Activation::Relu => x.max(0.0),

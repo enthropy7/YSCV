@@ -197,39 +197,47 @@ fn streaming_bottlenecks_match_three_sequential_convolutions()
             } else {
                 fused_pw_expand_dw_pw_reduce_5x5
             };
-            run(FusedPwDwPwReduce {
-                input: &input,
-                pw_expand_weight: &expand,
-                pw_expand_bias: bias.then_some(&eb),
-                dw_weight: dw.data(),
-                dw_bias: bias.then_some(db.data()),
-                pw_reduce_weight_packed: &packed,
-                pw_reduce_bias: packed_bias.as_deref(),
-                residual: skip.then_some(&residual),
-                output: &mut output,
-                batch: n,
-                in_h: h,
-                in_w: w,
-                c_in: ci,
-                c_exp: ce,
-                c_out: co,
-                c_out_padded: padded,
-                stride,
-                pw_expand_activation: Activation::Relu,
-                dw_activation: Activation::Relu,
-                pw_reduce_activation: Activation::None,
-                thread_pool: bias.then_some(&pool),
-            });
-            for (p, pixel) in intermediate.data().chunks_exact(ce).enumerate() {
-                for (o, weights) in reduce.chunks_exact(ce).enumerate() {
-                    let dot: f32 = pixel.iter().zip(weights).map(|(x, w)| x * w).sum();
-                    let i = p * co + o;
-                    let expected =
-                        dot + if bias { rb[o] } else { 0. } + if skip { residual[i] } else { 0. };
-                    assert_eq!(
-                        output[i], expected,
-                        "size={size}, ce={ce}, co={co}, index={i}"
-                    );
+            for activation in [Activation::None, Activation::Relu] {
+                run(FusedPwDwPwReduce {
+                    input: &input,
+                    pw_expand_weight: &expand,
+                    pw_expand_bias: bias.then_some(&eb),
+                    dw_weight: dw.data(),
+                    dw_bias: bias.then_some(db.data()),
+                    pw_reduce_weight_packed: &packed,
+                    pw_reduce_bias: packed_bias.as_deref(),
+                    residual: skip.then_some(&residual),
+                    output: &mut output,
+                    batch: n,
+                    in_h: h,
+                    in_w: w,
+                    c_in: ci,
+                    c_exp: ce,
+                    c_out: co,
+                    c_out_padded: padded,
+                    stride,
+                    pw_expand_activation: Activation::Relu,
+                    dw_activation: Activation::Relu,
+                    pw_reduce_activation: activation,
+                    thread_pool: bias.then_some(&pool),
+                });
+                for (p, pixel) in intermediate.data().chunks_exact(ce).enumerate() {
+                    for (o, weights) in reduce.chunks_exact(ce).enumerate() {
+                        let dot: f32 = pixel.iter().zip(weights).map(|(x, w)| x * w).sum();
+                        let i = p * co + o;
+                        let expected = dot
+                            + if bias { rb[o] } else { 0. }
+                            + if skip { residual[i] } else { 0. };
+                        assert_eq!(
+                            output[i],
+                            if activation == Activation::Relu {
+                                expected.max(0.)
+                            } else {
+                                expected
+                            },
+                            "size={size}, ce={ce}, co={co}, index={i}"
+                        );
+                    }
                 }
             }
         }

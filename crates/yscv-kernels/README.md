@@ -470,3 +470,6 @@ The two-thread ReLU benchmark dispatches through the `ThreadedCpuBackend`'s
 dedicated Rayon pool. The sequential ReLU case disables parallel dispatch
 for the same input. An installed inference scope takes precedence when
 running ReLU inside that scope.
+
+Streaming 3×3 and 5×5 bottlenecks add the residual before applying the
+final activation, including when output channels require padding.
