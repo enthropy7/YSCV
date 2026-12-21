@@ -45,7 +45,7 @@
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use super::conv::{Activation, apply_conv_activation_scalar};
+use super::conv::Activation;
 
 /// Per-phase profiler for the streaming PW-expand→DW→PW-reduce kernel, gated
 /// by `YSCV_DW_PROFILE=1`. Measures the real PW/DW/reduce split inside the
@@ -749,7 +749,8 @@ pub fn fused_pw_expand_dw_pw_reduce_3x3(args: FusedPwDwPwReduce<'_>) {
                 if pad_needed {
                     // PW reduce → scratch (c_out_padded-strided); residual
                     // can't be fed directly because its stride is c_out.
-                    // Defer activation until after adding the unpadded skip.
+                    // We fold residual into the output AFTER the strided
+                    // copy-out.
                     pointwise_nx16_direct_rows(
                         &dw_row_scratch[..],
                         pw_reduce_weight_packed,
@@ -759,11 +760,7 @@ pub fn fused_pw_expand_dw_pw_reduce_3x3(args: FusedPwDwPwReduce<'_>) {
                         out_w,
                         c_exp,
                         c_out_padded,
-                        if res_row_slice.is_some() {
-                            Activation::None
-                        } else {
-                            pw_reduce_act
-                        },
+                        pw_reduce_act,
                     );
                     if let Some(res_row) = res_row_slice {
                         for ow in 0..out_w {
@@ -772,10 +769,7 @@ pub fn fused_pw_expand_dw_pw_reduce_3x3(args: FusedPwDwPwReduce<'_>) {
                             let dst_off = ow * c_out;
                             let res_off = ow * c_out;
                             for oc in 0..c_out {
-                                final_row_slice[dst_off + oc] = apply_conv_activation_scalar(
-                                    src[oc] + res_row[res_off + oc],
-                                    pw_reduce_act,
-                                );
+                                final_row_slice[dst_off + oc] = src[oc] + res_row[res_off + oc];
                             }
                         }
                     } else {
@@ -1261,11 +1255,7 @@ pub fn fused_pw_expand_dw_pw_reduce_5x5(args: FusedPwDwPwReduce<'_>) {
                         out_w,
                         c_exp,
                         c_out_padded,
-                        if res_row_slice.is_some() {
-                            Activation::None
-                        } else {
-                            pw_reduce_act
-                        },
+                        pw_reduce_act,
                     );
                     if let Some(res_row) = res_row_slice {
                         for ow in 0..out_w {
@@ -1273,10 +1263,7 @@ pub fn fused_pw_expand_dw_pw_reduce_5x5(args: FusedPwDwPwReduce<'_>) {
                                 &out_row_scratch[ow * c_out_padded..ow * c_out_padded + c_out];
                             let dst_off = ow * c_out;
                             for oc in 0..c_out {
-                                final_row_slice[dst_off + oc] = apply_conv_activation_scalar(
-                                    src[oc] + res_row[dst_off + oc],
-                                    pw_reduce_act,
-                                );
+                                final_row_slice[dst_off + oc] = src[oc] + res_row[dst_off + oc];
                             }
                         }
                     } else {

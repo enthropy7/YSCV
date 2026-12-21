@@ -470,10 +470,3 @@ The two-thread ReLU benchmark dispatches through the `ThreadedCpuBackend`'s
 dedicated Rayon pool. The sequential ReLU case disables parallel dispatch
 for the same input. An installed inference scope takes precedence when
 running ReLU inside that scope.
-
-Streaming 3×3 and 5×5 bottlenecks add the residual before applying the
-final activation, including when output channels require padding.
-
-The SIMD exponential used by softmax and fused NHWC bias + SiLU uses
-a degree-seven polynomial after range reduction. Its constant term is
-exactly one so uniform logits have the same weight in vector and tail lanes.

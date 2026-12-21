@@ -2162,7 +2162,7 @@ unsafe fn bias_silu_nhwc_neon(output: &mut [f32], bias: &[f32], m: usize, n: usi
                 let x = vld1q_f32(base.add(c));
                 let b = vld1q_f32(bias_ptr.add(c));
                 let v = vaddq_f32(x, b);
-                let e = super::exp::fast_exp_neon(vnegq_f32(v));
+                let e = fast_exp_sigmoid_neon(vnegq_f32(v));
                 let sig = vdivq_f32(one, vaddq_f32(one, e));
                 vst1q_f32(base.add(c), vmulq_f32(v, sig));
                 c += 4;
