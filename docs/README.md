@@ -5,6 +5,8 @@ start with the [API changes](api-stability.md#migrating-from-020).
 
 ## Start with a task
 
+<!-- human9000, 2026-12-21. Link the kernel regression register. -->
+
 | Goal | Start here | Next |
 |---|---|---|
 | Try YSCV without a model file | [Quickstart](../QUICKSTART.md) | [In-memory ONNX example](../crates/yscv-onnx/README.md#run-a-model-from-memory) |
@@ -14,6 +16,7 @@ start with the [API changes](api-stability.md#migrating-from-020).
 | Capture a camera or use a hardware codec | [Feature guide](feature-flags.md) | [Rockchip H.264 encoding](../crates/yscv-video-mpp/README.md) |
 | Optimize an application | [Performance measurements](performance-benchmarks.md) | [CPU kernels](onnx-cpu-kernels.md) and [runtime settings](env-vars.md) |
 | Choose an accelerator | [wgpu](gpu-backend-guide.md) or [Apple MPSGraph](mpsgraph-guide.md) | [Rockchip edge deployment](edge-deployment.md) |
+| Check a suspected numerical regression | [Known kernel regressions](known-kernel-regressions.md) | [Reproduction steps](known-kernel-regressions.md#reproduce-the-failures) |
 | Investigate a failure | [Troubleshooting](troubleshooting.md) | [Configuration and profiling](env-vars.md) |
 
 ## Examples and reference
