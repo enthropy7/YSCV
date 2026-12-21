@@ -407,3 +407,105 @@ fn rms_norm_scales_by_gamma() {
     let expected: Vec<f32> = vec![2.0 / rms, 4.0 / rms, 6.0 / rms, 8.0 / rms];
     assert_slice_close(out.data(), &expected, 1e-4);
 }
+
+// human9000, 2026-12-20. Check row boundaries in parallel and vectorized paths.
+#[test]
+fn layer_norm_identity_handles_full_chunks_and_final_row() -> Result<(), KernelError> {
+    for width in [254, 256, 258] {
+        let gamma = Tensor::ones(vec![width])?;
+        let beta = Tensor::zeros(vec![width])?;
+        let params = LayerNormLastDimParams {
+            gamma: &gamma,
+            beta: &beta,
+            epsilon: 0.75,
+        };
+        // Each row has a different mean and variance 1/4. The denominator
+        // is exactly one, independent of the order of the reduction.
+        let input = Tensor::from_vec(
+            vec![65, width],
+            (0..65 * width)
+                .map(|i| {
+                    let row = i / width;
+                    row as f32 + ((i + row + row / 64) % 2) as f32
+                })
+                .collect(),
+        )?;
+        let expected: Vec<_> = input
+            .data()
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v - (i / width) as f32 - 0.5)
+            .collect();
+        for config in [
+            ParallelElementwiseConfig::disabled(),
+            ParallelElementwiseConfig {
+                min_parallel_elements: 1,
+            },
+        ] {
+            let out = layer_norm_last_dim_with_config(&input, params, config)?;
+            assert_eq!(out.shape(), input.shape());
+            assert_eq!(out.data(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_softmax_outputs_match_sequential_execution() -> Result<(), KernelError> {
+    use crate::{log_softmax_last_dim_out_with_config, softmax_last_dim_out_with_config};
+    let config = ParallelElementwiseConfig {
+        min_parallel_elements: 1,
+    };
+    for width in [17, 256, 259] {
+        let shape = vec![513, width];
+        let input = Tensor::from_vec(
+            shape.clone(),
+            (0..513 * width)
+                .map(|i| ((i * 13 + i / width) % 31) as f32 - 15.)
+                .collect(),
+        )?;
+        let mut out = Tensor::zeros(shape)?;
+        for (apply, expected) in [
+            (
+                softmax_last_dim_out_with_config
+                    as fn(
+                        &Tensor,
+                        &mut Tensor,
+                        ParallelElementwiseConfig,
+                    ) -> Result<(), KernelError>,
+                crate::softmax_last_dim_with_config(&input, ParallelElementwiseConfig::disabled())?,
+            ),
+            (
+                log_softmax_last_dim_out_with_config,
+                crate::log_softmax_last_dim_with_config(
+                    &input,
+                    ParallelElementwiseConfig::disabled(),
+                )?,
+            ),
+        ] {
+            out.data_mut().fill(f32::NAN);
+            apply(&input, &mut out, config)?;
+            assert_eq!(out.shape(), expected.shape());
+            assert_eq!(out.data(), expected.data());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nhwc_bias_restarts_at_each_row_with_and_without_relu() {
+    use crate::core::ops::simd::{bias_add_nhwc_dispatch, bias_relu_nhwc_dispatch};
+    for width in [3, 8, 17, 32, 65] {
+        let bias: Vec<_> = (0..width).map(|i| (i % 5) as f32 * 0.25).collect();
+        let data: Vec<_> = (0..3 * width).map(|i| (i % 7) as f32 * 0.25 - 1.).collect();
+        let mut add = data.clone();
+        let mut relu = data.clone();
+        bias_add_nhwc_dispatch(&mut add, &bias, 3, width);
+        bias_relu_nhwc_dispatch(&mut relu, &bias, 3, width);
+        for (i, &x) in data.iter().enumerate() {
+            let z = x + bias[i % width];
+            assert_eq!(add[i], z);
+            assert_eq!(relu[i], z.max(0.));
+        }
+    }
+}

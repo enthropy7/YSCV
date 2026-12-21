@@ -767,7 +767,8 @@ fn resize_bilinear_u8_1ch_fused(
         let b = sx_arr[ox];
         base16[g] = b;
         let max_idx = sx1_arr[ox + 15];
-        if max_idx - b >= 32 {
+        // Both lookup vectors must fit even when only their first bytes are selected.
+        if max_idx - b >= 32 || b as usize + 32 > w {
             use_tbl2 = false;
             break;
         }
@@ -791,7 +792,7 @@ fn resize_bilinear_u8_1ch_fused(
             let b = sx_arr[ox];
             base8[g] = b;
             let max_idx = sx1_arr[ox + 7];
-            if max_idx - b >= 16 {
+            if max_idx - b >= 16 || b as usize + 16 > w {
                 use_tbl1_tail = false;
                 break;
             }

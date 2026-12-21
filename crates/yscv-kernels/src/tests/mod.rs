@@ -2,6 +2,7 @@ mod attention;
 mod conv2d;
 mod conv3d;
 mod deformable_conv;
+mod depthwise;
 mod elementwise;
 mod embedding;
 mod gpu_ops;

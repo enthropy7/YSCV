@@ -501,7 +501,20 @@ pub(crate) fn exec_qlinear_conv(node: &OnnxNode, env: &mut TensorEnv) -> Result<
                 return Ok(());
             }
         }
-        if group >= 1 && dilations == [1, 1] {
+        let [dh, dw] = dilations.as_slice() else {
+            return Err(OnnxError::InvalidAttribute {
+                node: node.name.clone(),
+                attr: "dilations",
+            });
+        };
+        if *dh <= 0 || *dw <= 0 {
+            return Err(OnnxError::InvalidAttribute {
+                node: node.name.clone(),
+                attr: "dilations",
+            });
+        }
+        let (dh, dw) = (*dh as usize, *dw as usize);
+        if group >= 1 {
             let pads =
                 crate::runner::get_attr_ints(node, Attr::Pads).unwrap_or_else(|| vec![0, 0, 0, 0]);
             let strides =
@@ -529,9 +542,28 @@ pub(crate) fn exec_qlinear_conv(node: &OnnxNode, env: &mut TensorEnv) -> Result<
                     pads[3] as usize,
                 );
                 let (sh, sw) = (strides[0] as usize, strides[1] as usize);
-                let oh = (ih + pt + pb - kh) / sh + 1;
-                let ow = (iw + pl + pr - kw) / sw + 1;
-                if x_zp == 0.0
+                // The direct grouped loop supports dilation. Packed depthwise
+                // kernels assume neighboring taps are contiguous.
+                let extent = |size: usize, before, after, k: usize, dilation, stride| {
+                    let kernel = k.checked_sub(1)?.checked_mul(dilation)?.checked_add(1)?;
+                    size.checked_add(before)?
+                        .checked_add(after)?
+                        .checked_sub(kernel)?
+                        .checked_div(stride)?
+                        .checked_add(1)
+                };
+                let (Some(oh), Some(ow)) = (
+                    extent(ih, pt, pb, kh, dh, sh),
+                    extent(iw, pl, pr, kw, dw, sw),
+                ) else {
+                    return Err(OnnxError::InvalidAttribute {
+                        node: node.name.clone(),
+                        attr: "convolution geometry",
+                    });
+                };
+                if dh == 1
+                    && dw == 1
+                    && x_zp == 0.0
                     && w_zp_all_zero
                     && c_per_g == 1
                     && c_out == group_usize
@@ -602,7 +634,7 @@ pub(crate) fn exec_qlinear_conv(node: &OnnxNode, env: &mut TensorEnv) -> Result<
                     crate::runner::note_qlinear_conv_fast();
                     return Ok(());
                 }
-                if x_zp == 0.0
+                if dh == 1 && dw == 1 && x_zp == 0.0
                     && w_zp_all_zero
                     && c_per_g == 1
                     && c_out == group_usize
@@ -723,8 +755,8 @@ pub(crate) fn exec_qlinear_conv(node: &OnnxNode, env: &mut TensorEnv) -> Result<
                                     let src_c = c_base + ci;
                                     for ky in 0..kh {
                                         for kx in 0..kw {
-                                            let ih_i = oh_i * sh + ky;
-                                            let iw_i = ow_i * sw + kx;
+                                            let ih_i = oh_i * sh + ky * dh;
+                                            let iw_i = ow_i * sw + kx * dw;
                                             if ih_i >= pt
                                                 && ih_i < pt + ih
                                                 && iw_i >= pl
@@ -786,8 +818,7 @@ pub(crate) fn exec_qlinear_conv(node: &OnnxNode, env: &mut TensorEnv) -> Result<
     };
     // The f32 `exec_conv` fallback expects NCHW. If the activation arrived
     // NHWC, transpose it (and use NCHW dims/shape). This resets the stream to
-    // NCHW — acceptable since the fallback only fires for the rare shapes the
-    // integer fast paths decline (e.g. dilated convs).
+    // NCHW for shapes the integer paths decline.
     let (deq_x, x_shape_nchw): (Vec<f32>, Vec<usize>) = if x_is_nhwc && x_shape.len() == 4 {
         let (n_n, h, w, c) = (x_shape[0], x_shape[1], x_shape[2], x_shape[3]);
         let mut nchw = vec![0f32; deq_x_raw.len()];
@@ -824,10 +855,10 @@ pub(crate) fn exec_qlinear_conv(node: &OnnxNode, env: &mut TensorEnv) -> Result<
     let deq_x_t = Tensor::from_vec(x_shape_nchw, deq_x)?;
     let deq_w_t = Tensor::from_vec(w.shape().to_vec(), deq_w)?;
 
-    let float_node = OnnxNode {
+    let mut float_node = OnnxNode {
         name: node.name.clone(),
         op_type: "Conv".into(),
-        inputs: vec!["__qx".into(), "__qw".into(), "__qb".into()],
+        inputs: vec!["__qx".into(), "__qw".into()],
         outputs: vec!["__qconv_out".into()],
         attributes: node.attributes.clone(),
     };
@@ -843,9 +874,11 @@ pub(crate) fn exec_qlinear_conv(node: &OnnxNode, env: &mut TensorEnv) -> Result<
             .map(|(o, &v)| v * x_scale * w_scale[if w_per_channel { o } else { 0 }])
             .collect();
         let deq_bias_t = Tensor::from_vec(b.shape().to_vec(), deq_bias)?;
+        float_node.inputs.push("__qb".into());
         env.insert("__qb".into(), deq_bias_t);
     }
     exec_conv(&float_node, env, yscv_kernels::Activation::None)?;
+    crate::runner::ensure_nchw(env, "__qconv_out")?;
     let float_out = env
         .remove("__qconv_out")
         .ok_or_else(|| OnnxError::MissingInput {
