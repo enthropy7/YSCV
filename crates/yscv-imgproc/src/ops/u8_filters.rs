@@ -227,7 +227,8 @@ fn morph_3x3_separable(input: &ImageU8, is_dilate: bool) -> Option<ImageU8> {
     let mut out = vec![0u8; h * w];
 
     #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             if is_dilate {
@@ -253,7 +254,8 @@ fn morph_3x3_separable(input: &ImageU8, is_dilate: bool) -> Option<ImageU8> {
     }
 
     #[cfg(target_arch = "x86_64")]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             if is_dilate {
@@ -664,11 +666,11 @@ unsafe fn morph_row_avx2<const IS_DILATE: bool>(
             dst as *mut __m256i,
             cmp::<IS_DILATE>(cmp::<IS_DILATE>(h_t, h_m), h_b),
         );
-        x = 1; // Next chunk starts at x=1
+        x = 32;
     }
 
     // Main loop: loads at x-1, x, x+1 are all safe
-    while x + 32 <= main_end + 1 {
+    while x < main_end {
         let left_t = _mm256_loadu_si256(top.add(x - 1) as *const __m256i);
         let center_t = _mm256_loadu_si256(top.add(x) as *const __m256i);
         let right_t = _mm256_loadu_si256(top.add(x + 1) as *const __m256i);
@@ -1397,7 +1399,7 @@ unsafe fn grayscale_u8_sse(src: &[u8], dst: &mut [u8], total: usize) -> usize {
 
 /// SSE median row — sorting network with min/max on 3×3 neighborhood.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
+#[target_feature(enable = "sse2")]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn median_row_sse(
     row0: *const u8,
@@ -1665,7 +1667,8 @@ pub fn gaussian_blur_3x3_u8(input: &ImageU8) -> Option<ImageU8> {
     // Direct 3×3 gaussian [1,2,1]×[1,2,1]/16 — no intermediate buffer.
     // Same approach as morph: vextq for horizontal shifts, GCD for parallelism.
     #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             gauss_3x3_direct_neon(src, &mut out, h, w);
@@ -1674,7 +1677,8 @@ pub fn gaussian_blur_3x3_u8(input: &ImageU8) -> Option<ImageU8> {
     }
 
     #[cfg(target_arch = "x86_64")]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.ssse3 {
         // SAFETY: ISA guard (feature detection) above.
         unsafe {
             gauss_3x3_direct_sse(src, &mut out, h, w);
@@ -1903,7 +1907,8 @@ pub fn box_blur_3x3_u8(input: &ImageU8) -> Option<ImageU8> {
     let mut out = vec![0u8; h * w];
 
     #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", feature = "neon-v7")))]
-    if !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
+    // The rolling window loads and stores whole vectors, including its last block.
+    if w.is_multiple_of(16) && !cfg!(miri) && yscv_cpu::host_cpu().features.neon {
         // SAFETY: (category 1) NEON guaranteed by feature detection; src/out same h*w allocation.
         unsafe {
             box_3x3_direct_neon(src, &mut out, h, w);

@@ -350,3 +350,42 @@ fn concat_dynamic_batch() {
         assert_eq!(out.shape(), &[batch, 5]);
     }
 }
+
+// human9000, 2026-12-20. Reuse a conditional graph across broadcast shapes.
+#[test]
+fn where_recomputes_broadcast_shape_for_each_run() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = build_minimal_onnx_model(
+        vec![onnx::NodeProto {
+            name: Some("choose".into()),
+            op_type: Some("Where".into()),
+            input: vec!["mask".into(), "x".into(), "fallback".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        }],
+        vec![],
+        vec!["mask", "x", "fallback"],
+        vec!["y"],
+    );
+    let model = OnnxLoader::from_bytes(&bytes).build()?;
+    for (rows, cols) in [(2, 3), (5, 1), (3, 17)] {
+        let mask: Vec<_> = (0..rows).map(|i| (i % 2) as f32).collect();
+        let data: Vec<_> = (0..cols).map(|i| i as f32).collect();
+        let out = run_onnx_model(
+            &model,
+            FxHashMap::from_iter([
+                ("mask".into(), Tensor::from_vec(vec![rows, 1], mask)?),
+                ("x".into(), Tensor::from_vec(vec![1, cols], data.clone())?),
+                ("fallback".into(), Tensor::scalar(-1.)),
+            ]),
+        )?;
+        assert_eq!(out["y"].shape(), &[rows, cols]);
+        for (i, row) in out["y"].data().chunks_exact(cols).enumerate() {
+            if i % 2 == 0 {
+                assert_eq!(row, vec![-1.; cols]);
+            } else {
+                assert_eq!(row, data);
+            }
+        }
+    }
+    Ok(())
+}

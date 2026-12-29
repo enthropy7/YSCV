@@ -17,16 +17,16 @@ use std::arch::x86::{
     __m128, __m256, _mm_add_ps, _mm_castsi128_ps, _mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_loadu_ps,
     _mm_max_ps, _mm_min_ps, _mm_mul_ps, _mm_set1_epi32, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps,
     _mm_sub_ps, _mm256_add_ps, _mm256_castsi256_ps, _mm256_cvtepi32_ps, _mm256_cvtps_epi32,
-    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_epi32,
-    _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_ps,
+    _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     __m128, __m256, _mm_add_ps, _mm_castsi128_ps, _mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_loadu_ps,
     _mm_max_ps, _mm_min_ps, _mm_mul_ps, _mm_set1_epi32, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps,
     _mm_sub_ps, _mm256_add_ps, _mm256_castsi256_ps, _mm256_cvtepi32_ps, _mm256_cvtps_epi32,
-    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_epi32,
-    _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_ps,
+    _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -175,17 +175,16 @@ pub(crate) unsafe fn fast_exp_sigmoid_sse(x: __m128) -> __m128 {
 #[target_feature(enable = "avx")]
 #[inline]
 pub(crate) unsafe fn fast_exp_bittrick_avx(x: __m256) -> __m256 {
+    // AVX lacks the packed 256-bit integer add. Retain the exact
+    // post-conversion integer offset in each SSE2 half.
     #[cfg(target_arch = "x86")]
-    use std::arch::x86::{_mm256_add_epi32, _mm256_cvtps_epi32, _mm256_set1_epi32};
+    use std::arch::x86::{_mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_set_m128};
     #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::{_mm256_add_epi32, _mm256_cvtps_epi32, _mm256_set1_epi32};
-    let scale = _mm256_set1_ps(12102203.0); // WHY: 2^23/ln(2) maps float to IEEE 754 exponent field
-    let offset = _mm256_set1_epi32(1065353216); // WHY: 127*2^23 is the IEEE 754 exponent bias in integer form
-    let clamp_lo = _mm256_set1_ps(-87.0); // WHY: below this exp() produces denormals
-    let clamp_hi = _mm256_set1_ps(88.0); // WHY: above this exp() exceeds f32 max
-    let x_clamped = _mm256_max_ps(_mm256_min_ps(x, clamp_hi), clamp_lo);
-    let val = _mm256_cvtps_epi32(_mm256_mul_ps(x_clamped, scale));
-    _mm256_castsi256_ps(_mm256_add_epi32(val, offset))
+    use std::arch::x86_64::{_mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_set_m128};
+    _mm256_set_m128(
+        fast_exp_bittrick_sse(_mm256_extractf128_ps::<1>(x)),
+        fast_exp_bittrick_sse(_mm256_castps256_ps128(x)),
+    )
 }
 
 /// Polynomial exp for AVX: range-reduction + fitted degree-4 polynomial (~1e-5).
@@ -227,15 +226,12 @@ pub(crate) unsafe fn fast_exp_avx(x: __m256) -> __m256 {
     poly = _mm256_add_ps(c1, _mm256_mul_ps(r, poly));
     poly = _mm256_add_ps(c0, _mm256_mul_ps(r, poly));
 
-    let bias = _mm256_set1_epi32(127);
-    let pow2n = {
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86::{_mm256_add_epi32, _mm256_slli_epi32};
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::{_mm256_add_epi32, _mm256_slli_epi32};
-        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(n_i, bias), 23))
-    };
-
+    // n + 127 and its power-of-two scaling are exact in f32. Convert
+    // the exponent bits with AVX, avoiding AVX2 integer shifts and adds.
+    let pow2n = _mm256_castsi256_ps(_mm256_cvtps_epi32(_mm256_mul_ps(
+        _mm256_add_ps(n_f, _mm256_set1_ps(127.)),
+        _mm256_set1_ps(8_388_608.),
+    )));
     _mm256_mul_ps(poly, pow2n)
 }
 
@@ -267,16 +263,12 @@ pub(crate) unsafe fn fast_exp_sigmoid_avx(x: __m256) -> __m256 {
     poly = _mm256_add_ps(_mm256_set1_ps(0.999_971_3), _mm256_mul_ps(r, poly));
     poly = _mm256_add_ps(_mm256_set1_ps(1.000_000_1), _mm256_mul_ps(r, poly));
 
-    let pow2n = {
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86::{_mm256_add_epi32, _mm256_slli_epi32};
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::{_mm256_add_epi32, _mm256_slli_epi32};
-        _mm256_castsi256_ps(_mm256_slli_epi32(
-            _mm256_add_epi32(n_i, _mm256_set1_epi32(127)),
-            23,
-        ))
-    };
+    // n + 127 and its power-of-two scaling are exact in f32. Convert
+    // the exponent bits with AVX, avoiding AVX2 integer shifts and adds.
+    let pow2n = _mm256_castsi256_ps(_mm256_cvtps_epi32(_mm256_mul_ps(
+        _mm256_add_ps(n_f, _mm256_set1_ps(127.)),
+        _mm256_set1_ps(8_388_608.),
+    )));
     _mm256_mul_ps(poly, pow2n)
 }
 

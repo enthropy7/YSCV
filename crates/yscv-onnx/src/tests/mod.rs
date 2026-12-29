@@ -1,4 +1,5 @@
 mod calibration;
+mod conv_fused_exec;
 mod conv_pool;
 mod dynamic_shapes;
 mod elementwise;
