@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "yscv-cpu"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "yscv-fuzz"
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "yscv-imgproc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "rayon",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "yscv-kernels"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cblas-sys",
  "cc",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "yscv-onnx"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "yscv-tensor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rayon",
  "thiserror",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "yscv-threadpool"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-deque",
  "libc",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "yscv-video"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "bytes",
